@@ -5,6 +5,7 @@ import {
   defineStableChannelIngressIdentity,
 } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { createChannelPairingController } from "openclaw/plugin-sdk/channel-pairing";
+import { resolveEffectiveAllowFromLists } from "openclaw/plugin-sdk/channel-policy";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { isDangerousNameMatchingEnabled } from "openclaw/plugin-sdk/dangerous-name-runtime";
 import { resolveInboundRouteEnvelopeBuilderWithRuntime } from "openclaw/plugin-sdk/inbound-envelope";
@@ -140,6 +141,35 @@ function routeDescriptorsForIrcGroup(params: {
   );
 }
 
+function resolveIrcConversationId(message: IrcInboundMessage): string {
+  if (!message.isGroup) {
+    return message.senderNick;
+  }
+  return message.target.startsWith("#") || message.target.startsWith("&")
+    ? message.target
+    : `#${message.target}`;
+}
+
+function resolveIrcEffectiveAllowlists(params: {
+  configAllowFrom: string[];
+  configGroupAllowFrom: string[];
+  storeAllowList: string[];
+  dmPolicy: string;
+}): {
+  effectiveAllowFrom: string[];
+  effectiveGroupAllowFrom: string[];
+} {
+  const { effectiveAllowFrom, effectiveGroupAllowFrom } = resolveEffectiveAllowFromLists({
+    allowFrom: params.configAllowFrom,
+    groupAllowFrom: params.configGroupAllowFrom,
+    storeAllowFrom: params.storeAllowList,
+    dmPolicy: params.dmPolicy,
+    // IRC intentionally requires explicit groupAllowFrom; do not fallback to allowFrom.
+    groupAllowFromFallbackToAllowFrom: false,
+  });
+  return { effectiveAllowFrom, effectiveGroupAllowFrom };
+}
+
 async function deliverIrcReply(params: {
   payload: OutboundReplyPayload;
   cfg: CoreConfig;
@@ -220,11 +250,8 @@ export async function handleIrcInbound(params: {
     surface: CHANNEL_ID,
   });
   const hasControlCommand = core.channel.text.hasControlCommand(rawBody, config as OpenClawConfig);
-  const channelTarget =
-    message.target.startsWith("#") || message.target.startsWith("&")
-      ? message.target
-      : `#${message.target}`;
-  const peerId = message.isGroup ? channelTarget : message.senderNick;
+  const peerId = resolveIrcConversationId(message);
+  const channelTarget = message.isGroup ? peerId : message.senderNick;
   const { route, buildEnvelope } = resolveInboundRouteEnvelopeBuilderWithRuntime({
     cfg: config as OpenClawConfig,
     channel: CHANNEL_ID,
@@ -239,8 +266,9 @@ export async function handleIrcInbound(params: {
   const mentionRegexes = core.channel.mentions.resolveMentionPatternsEnabled({
     cfg: config as OpenClawConfig,
     provider: CHANNEL_ID,
-    conversationId: message.target,
+    conversationId: peerId,
     agentId: route.agentId,
+    providerPolicy: account.config.mentionPatternPolicy,
   })
     ? core.channel.mentions.buildMentionRegexes(config as OpenClawConfig, route.agentId)
     : [];
@@ -443,3 +471,8 @@ export async function handleIrcInbound(params: {
     },
   });
 }
+
+export const __testing = {
+  resolveIrcConversationId,
+  resolveIrcEffectiveAllowlists,
+};
