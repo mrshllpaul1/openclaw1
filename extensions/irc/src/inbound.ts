@@ -472,7 +472,9 @@ export async function handleIrcInbound(params: {
   });
 }
 
-export const __testing = {
+export const testing = {
   resolveIrcConversationId,
   resolveIrcEffectiveAllowlists,
 };
+
+export { testing as __testing };
