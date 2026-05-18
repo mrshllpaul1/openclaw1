@@ -2553,13 +2553,14 @@ export async function runEmbeddedAttempt(
         cwd: effectiveWorkspace,
         agentDir,
         cfg: params.config,
+        agentId: sessionAgentId,
         pluginMetadataSnapshot,
         contextTokenBudget: params.contextTokenBudget,
       });
       const piAutoCompactionGuardArgs = {
         settingsManager,
         contextEngineInfo: activeContextEngine?.info,
-        compactionMode: resolveEffectiveCompactionMode(params.config),
+        compactionMode: resolveEffectiveCompactionMode(params.config, sessionAgentId),
         silentOverflowProneProvider: isSilentOverflowProneModel({
           provider: params.provider,
           modelId: params.modelId,
@@ -2574,6 +2575,7 @@ export async function runEmbeddedAttempt(
         cfg: params.config,
         sessionManager,
         workspaceDir: effectiveWorkspace,
+        agentId: sessionAgentId,
         provider: params.provider,
         modelId: params.modelId,
         model: params.model,
@@ -2593,6 +2595,7 @@ export async function runEmbeddedAttempt(
       applyPiCompactionSettingsFromConfig({
         settingsManager,
         cfg: params.config,
+        agentId: sessionAgentId,
         contextTokenBudget: params.contextTokenBudget,
       });
       applyPiAutoCompactionGuard(piAutoCompactionGuardArgs);
