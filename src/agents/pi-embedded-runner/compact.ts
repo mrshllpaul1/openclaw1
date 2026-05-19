@@ -365,6 +365,7 @@ function resolveCompactionAgentId(params: CompactEmbeddedPiSessionParams): strin
   return resolveSessionAgentIds({
     sessionKey: params.sandboxSessionKey ?? params.sessionKey,
     config: params.config,
+    agentId: params.agentId,
   }).sessionAgentId;
 }
 
@@ -513,6 +514,7 @@ async function compactEmbeddedPiSessionDirectOnce(
   const earlyAgentIds = resolveSessionAgentIds({
     sessionKey: params.sessionKey,
     config: params.config,
+    agentId: params.agentId,
   });
   const resolvedCompactionTarget = resolveEmbeddedCompactionTarget({
     config: params.config,
@@ -528,10 +530,6 @@ async function compactEmbeddedPiSessionDirectOnce(
   const modelConfigProvider = resolvedCompactionTarget.provider ?? DEFAULT_PROVIDER;
   const modelId = resolvedCompactionTarget.model ?? DEFAULT_MODEL;
   const authProfileId = resolvedCompactionTarget.authProfileId;
-  const earlyAgentIds = resolveSessionAgentIds({
-    sessionKey: params.sessionKey,
-    config: params.config,
-  });
   const runtimeHarnessPolicy = resolveAgentHarnessPolicy({
     provider: modelConfigProvider,
     modelId,
@@ -879,6 +877,7 @@ async function compactEmbeddedPiSessionDirectOnce(
     const { defaultAgentId, sessionAgentId } = resolveSessionAgentIds({
       sessionKey: params.sessionKey,
       config: params.config,
+      agentId: params.agentId,
     });
     // Resolve channel-specific message actions for system prompt
     const channelActions = runtimeChannel
