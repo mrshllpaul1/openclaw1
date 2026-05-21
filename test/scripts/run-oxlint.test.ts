@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import fs, { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createOxlintShards,
@@ -13,6 +15,9 @@ import {
   shouldPrepareExtensionPackageBoundaryArtifacts,
   shouldRunNativeTypeAwareOxlint,
 } from "../../scripts/run-oxlint.mjs";
+import { createScriptTestHarness } from "./test-helpers.js";
+
+const { createTempDir } = createScriptTestHarness();
 
 describe("run-oxlint", () => {
   it("prepares extension package boundary artifacts for normal lint runs", () => {
@@ -321,5 +326,26 @@ describe("run-oxlint", () => {
       skippedTargets: [],
       skippedConfigs: [],
     });
+  });
+
+  it("does not create local heavy-check temp directories when sharded oxlint is refused", () => {
+    const tmpDir = path.join(createTempDir("openclaw-run-oxlint-refused-"), "heavy-tmp");
+    const result = spawnSync(process.execPath, ["scripts/run-oxlint-shards.mjs"], {
+      cwd: path.resolve("."),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CI: "",
+        GITHUB_ACTIONS: "",
+        OPENCLAW_LOCAL_CHECK_MODE: "",
+        OPENCLAW_LOCAL_HEAVY_CHECK_TMPDIR: tmpDir,
+      },
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "Refusing to start sharded type-aware oxlint on this local host",
+    );
+    expect(fs.existsSync(tmpDir)).toBe(false);
   });
 });
