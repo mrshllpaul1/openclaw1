@@ -63,6 +63,7 @@ import {
 } from "../../sessions/user-turn-transcript.js";
 import { asOptionalRecord } from "../../shared/record-coerce.js";
 import { uniqueStrings } from "../../shared/string-normalization.js";
+import type { FastMode } from "../../shared/string-coerce.js";
 import { deliveryContextFromSession } from "../../utils/delivery-context.shared.js";
 import {
   stripInlineDirectiveTagsForDisplay,
@@ -2360,7 +2361,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       sessionId?: string;
       message: string;
       thinking?: string;
-      fastMode?: boolean;
+      fastMode?: FastMode;
       deliver?: boolean;
       originatingChannel?: string;
       originatingTo?: string;
