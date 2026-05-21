@@ -75,6 +75,8 @@ export type GetReplyOptions = {
   thinkingLevelOverride?: string;
   /** One-shot fast-mode override for this run; does not persist to the session. */
   fastModeOverride?: FastMode;
+  /** One-shot fast:auto cutoff override for this run, in seconds. */
+  fastModeAutoSecondsOverride?: number;
   /** Controls bootstrap workspace context injection (default: full). */
   bootstrapContextMode?: "full" | "lightweight";
   /** If true, suppress tool error warning payloads for this run. */
