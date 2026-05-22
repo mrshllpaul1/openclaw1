@@ -917,7 +917,7 @@ the Server-side compaction accordion below.
     - **Chat/UI:** `/fast status|auto|on|off`
     - **Config:** `agents.defaults.models["<provider>/<model>"].params.fastMode`
 
-    When enabled, OpenClaw maps fast mode to OpenAI priority processing (`service_tier = "priority"`). Existing `service_tier` values are preserved, and fast mode does not rewrite `reasoning` or `text.verbosity`. `fastMode: "auto"` starts new model calls fast for the first `params.fast_seconds` seconds of a run, then starts later retry, fallback, tool-result, or continuation calls without fast mode.
+    When enabled, OpenClaw maps fast mode to OpenAI priority processing (`service_tier = "priority"`). Existing `service_tier` values are preserved, and fast mode does not rewrite `reasoning` or `text.verbosity`. `fastMode: "auto"` starts new model calls fast for the first 60 seconds of a run, then starts later retry, fallback, tool-result, or continuation calls without fast mode.
 
     ```json5
     {
