@@ -31,6 +31,7 @@ import {
   formatChannelProgressDraftText,
   isChannelProgressDraftWorkToolName,
   mergeChannelProgressDraftLine,
+  resolveChannelProgressDraftKeepLog,
   resolveChannelProgressDraftMaxLines,
   resolveChannelStreamingBlockEnabled,
   resolveChannelStreamingPreviewNativeToolProgress,
@@ -88,6 +89,7 @@ import {
   buildTelegramGroupFrom,
   buildTelegramInboundOriginTarget,
   buildGroupLabel,
+  buildTelegramThreadParams,
   buildTypingThreadParams,
   getTelegramTextParts,
   resolveTelegramReplyId,
@@ -897,10 +899,19 @@ export const dispatchTelegramMessage = async ({
   };
   const answerLane = lanes.answer;
   const reasoningLane = lanes.reasoning;
-  const streamToolProgressEnabled =
-    Boolean(answerLane.stream) && resolveChannelStreamingPreviewToolProgress(telegramCfg);
-  const nativeToolProgressDraft =
+  const streamToolProgressEnabled = resolveChannelStreamingPreviewToolProgress(telegramCfg);
+  const streamToolProgressDraftEnabled = Boolean(answerLane.stream) && streamToolProgressEnabled;
+  const keepProgressLogAfterFinal =
+    streamMode === "progress" && resolveChannelProgressDraftKeepLog(telegramCfg);
+  const canSendStandaloneProgressLog =
+    streamMode === "progress" &&
     streamToolProgressEnabled &&
+    keepProgressLogAfterFinal &&
+    !canStreamAnswerDraft &&
+    !isRoomEvent;
+  const nativeToolProgressDraft =
+    streamToolProgressDraftEnabled &&
+    !keepProgressLogAfterFinal &&
     !isRoomEvent &&
     !isGroup &&
     threadSpec.scope === "dm" &&
@@ -917,6 +928,7 @@ export const dispatchTelegramMessage = async ({
       : undefined;
   let streamToolProgressSuppressed = false;
   let streamToolProgressLines: Array<string | ChannelProgressDraftLine> = [];
+  const standaloneProgressLogTexts = new Set<string>();
   let lastAnswerPartialText = "";
   let activeAnswerDraftIsToolProgressOnly = false;
   function resetAnswerToolProgressDraft() {
@@ -965,9 +977,6 @@ export const dispatchTelegramMessage = async ({
     line?: string | ChannelProgressDraftLine,
     options?: { toolName?: string; startImmediately?: boolean },
   ) => {
-    if (!answerLane.stream) {
-      return false;
-    }
     if (answerLane.finalized || finalAnswerDeliveryStarted || finalAnswerDelivered) {
       return false;
     }
@@ -982,8 +991,33 @@ export const dispatchTelegramMessage = async ({
     if (streamMode !== "progress" && !streamToolProgressEnabled) {
       return false;
     }
+    if (!answerLane.stream) {
+      if (!canSendStandaloneProgressLog || !normalized) {
+        return false;
+      }
+      const progressText = formatProgressAsMarkdownCode(normalized);
+      if (standaloneProgressLogTexts.has(progressText)) {
+        return false;
+      }
+      standaloneProgressLogTexts.add(progressText);
+      const rendered = renderStreamText(progressText);
+      const threadParams = buildTelegramThreadParams(threadSpec) ?? {};
+      const replyParams =
+        draftReplyToMessageId != null
+          ? {
+              ...threadParams,
+              reply_to_message_id: draftReplyToMessageId,
+              allow_sending_without_reply: true,
+            }
+          : threadParams;
+      await bot.api.sendMessage(chatId, rendered.text, {
+        ...replyParams,
+        parse_mode: rendered.parseMode,
+      });
+      return true;
+    }
     const shouldUpdateProgressLines =
-      streamToolProgressEnabled && !streamToolProgressSuppressed && Boolean(normalized);
+      streamToolProgressDraftEnabled && !streamToolProgressSuppressed && Boolean(normalized);
     if (!shouldUpdateProgressLines && streamMode !== "progress") {
       return false;
     }
@@ -1124,6 +1158,32 @@ export const dispatchTelegramMessage = async ({
     streamToolProgressSuppressed = true;
     streamToolProgressLines = [];
     return true;
+  };
+  type PreparedProgressLogState = "none" | "cleared" | "retained";
+  const prepareProgressLogBeforeFinalAnswer = async (): Promise<PreparedProgressLogState> => {
+    nativeToolProgressDraft?.stop();
+    if (!activeAnswerDraftIsToolProgressOnly) {
+      return "none";
+    }
+    if (!keepProgressLogAfterFinal) {
+      await rotateAnswerLaneAfterToolProgress();
+      return "cleared";
+    }
+    await answerLane.stream?.stop();
+    resetAnswerToolProgressDraft();
+    streamToolProgressSuppressed = true;
+    streamToolProgressLines = [];
+    return "retained";
+  };
+  const retainProgressLogAfterMessageToolReply = async () => {
+    if (!keepProgressLogAfterFinal || !activeAnswerDraftIsToolProgressOnly) {
+      return;
+    }
+    await answerLane.stream?.stop();
+    answerLane.finalized = true;
+    resetAnswerToolProgressDraft();
+    streamToolProgressSuppressed = true;
+    streamToolProgressLines = [];
   };
   const prepareAnswerLaneForText = async () => {
     nativeToolProgressDraft?.stop();
@@ -1554,9 +1614,8 @@ export const dispatchTelegramMessage = async ({
       payload: ReplyPayload,
       text: string,
     ): Promise<LaneDeliveryResult> => {
-      if (activeAnswerDraftIsToolProgressOnly) {
-        await rotateAnswerLaneAfterToolProgress();
-      } else {
+      const preparedProgressLog = await prepareProgressLogBeforeFinalAnswer();
+      if (preparedProgressLog === "none") {
         await answerLane.stream?.clear();
         resetDraftLaneState(answerLane);
       }
@@ -1761,16 +1820,20 @@ export const dispatchTelegramMessage = async ({
                             continue;
                           }
                         }
-                        if (
-                          canRepresentAsTransientProgress &&
-                          streamMode === "progress" &&
-                          answerLane.stream
-                        ) {
-                          // Progress-mode streams render tool status in the
-                          // live draft. Do not also emit text-only tool output
-                          // as answer text, or simple commands duplicate and
-                          // restart the progress draft.
-                          continue;
+                        if (streamMode === "progress") {
+                          if (await pushStreamToolProgress(segment.update.text, {
+                            startImmediately: true,
+                          })) {
+                            blockDelivered = true;
+                            continue;
+                          }
+                          if (canRepresentAsTransientProgress && answerLane.stream) {
+                            // Progress-mode streams render tool status in the
+                            // live draft. Do not also emit text-only tool output
+                            // as answer text, or simple commands duplicate and
+                            // restart the progress draft.
+                            continue;
+                          }
                         }
                         await prepareAnswerLaneForToolProgress();
                       }
@@ -1817,7 +1880,18 @@ export const dispatchTelegramMessage = async ({
                     }
                     if (split.suppressedReasoningOnly) {
                       let delivered = false;
+                      let preparedProgressLog: PreparedProgressLogState = "none";
                       if (reply.hasMedia) {
+                        if (info.kind === "final") {
+                          if (streamMode === "progress") {
+                            preparedProgressLog = await prepareProgressLogBeforeFinalAnswer();
+                          } else {
+                            await rotateAnswerLaneAfterToolProgress();
+                          }
+                          await answerLane.stream?.stop();
+                          await reasoningLane.stream?.stop();
+                          reasoningStepState.resetForNextStep();
+                        }
                         const payloadWithoutSuppressedReasoning =
                           typeof effectivePayload.text === "string"
                             ? { ...effectivePayload, text: "" }
@@ -1827,6 +1901,9 @@ export const dispatchTelegramMessage = async ({
                         });
                       }
                       if (info.kind === "final" && delivered) {
+                        if (preparedProgressLog === "retained") {
+                          answerLane.finalized = true;
+                        }
                         finalAnswerDelivered = true;
                       }
                       if (info.kind === "final") {
@@ -1836,8 +1913,13 @@ export const dispatchTelegramMessage = async ({
                       return;
                     }
 
+                    let preparedProgressLog: PreparedProgressLogState = "none";
                     if (info.kind === "final") {
-                      await rotateAnswerLaneAfterToolProgress();
+                      if (streamMode === "progress") {
+                        preparedProgressLog = await prepareProgressLogBeforeFinalAnswer();
+                      } else {
+                        await rotateAnswerLaneAfterToolProgress();
+                      }
                       await answerLane.stream?.stop();
                       await reasoningLane.stream?.stop();
                       reasoningStepState.resetForNextStep();
@@ -1853,6 +1935,9 @@ export const dispatchTelegramMessage = async ({
                       durable: info.kind === "final",
                     });
                     if (info.kind === "final" && delivered) {
+                      if (preparedProgressLog === "retained") {
+                        answerLane.finalized = true;
+                      }
                       finalAnswerDelivered = true;
                     }
                     if (info.kind === "final") {
@@ -1941,9 +2026,14 @@ export const dispatchTelegramMessage = async ({
                         enqueueDraftLaneEvent(async () => {
                           reasoningStepState.resetForNextStep();
                           streamToolProgressSuppressed = false;
-                          streamToolProgressLines = [];
                           if (answerLane.finalized) {
+                            streamToolProgressLines = [];
                             await rotateLaneForNewMessage(answerLane);
+                          } else if (
+                            streamMode !== "progress" ||
+                            !activeAnswerDraftIsToolProgressOnly
+                          ) {
+                            streamToolProgressLines = [];
                           }
                         })
                     : undefined,
@@ -1952,13 +2042,16 @@ export const dispatchTelegramMessage = async ({
                         enqueueDraftLaneEvent(async () => {
                           splitReasoningOnNextStream = reasoningLane.hasStreamedMessage;
                           streamToolProgressSuppressed = false;
-                          streamToolProgressLines = [];
+                          if (streamMode !== "progress" || !activeAnswerDraftIsToolProgressOnly) {
+                            streamToolProgressLines = [];
+                          }
                         })
                     : undefined,
                   suppressDefaultToolProgressMessages:
                     !streamDeliveryEnabled || Boolean(answerLane.stream),
+                  forceToolResultProgress: streamMode === "progress" && streamToolProgressEnabled,
                   allowProgressCallbacksWhenSourceDeliverySuppressed:
-                    !isRoomEvent && Boolean(answerLane.stream),
+                    !isRoomEvent && (Boolean(answerLane.stream) || canSendStandaloneProgressLog),
                   onToolStart: async (payload) => {
                     const toolName = payload.name?.trim();
                     const progressPromise = pushStreamToolProgress(
@@ -2024,6 +2117,13 @@ export const dispatchTelegramMessage = async ({
                       }),
                     );
                   },
+                  onToolResult: async (payload) => {
+                    const text = payload.text?.trim();
+                    if (!text) {
+                      return;
+                    }
+                    await pushStreamToolProgress(text, { startImmediately: true });
+                  },
                   onCommandOutput: async (payload) => {
                     if (payload.phase !== "end") {
                       return;
@@ -2078,8 +2178,12 @@ export const dispatchTelegramMessage = async ({
         return;
       }
       ({ queuedFinal } = turnResult.dispatchResult);
+      const deliveredViaToolMessage =
+        (turnResult.dispatchResult.counts?.tool ?? 0) > 0 &&
+        (turnResult.dispatchResult.counts?.final ?? 0) === 0;
       suppressSilentReplyFallback =
-        turnResult.dispatchResult.sourceReplyDeliveryMode === "message_tool_only";
+        turnResult.dispatchResult.sourceReplyDeliveryMode === "message_tool_only" ||
+        deliveredViaToolMessage;
     } catch (err) {
       dispatchError = err;
       runtime.error?.(danger(`telegram dispatch failed: ${String(err)}`));
@@ -2087,6 +2191,9 @@ export const dispatchTelegramMessage = async ({
       progressDraftGate.cancel();
       await draftLaneEventQueue;
       nativeToolProgressDraft?.stop();
+      if (suppressSilentReplyFallback) {
+        await retainProgressLogAfterMessageToolReply();
+      }
       const lanesToCleanup: Array<{ laneName: LaneName; lane: DraftLaneState }> = [
         { laneName: "answer", lane: answerLane },
         { laneName: "reasoning", lane: reasoningLane },
