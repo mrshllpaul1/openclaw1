@@ -1,17 +1,22 @@
 import fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DoctorPrompter } from "../commands/doctor-prompter.js";
+import { CORE_HEALTH_CHECKS } from "./doctor-core-checks.js";
 import {
+  createDoctorHealthContribution,
+  resolveDoctorContributionHealthChecks,
   resolveDoctorHealthContributions,
   shouldSkipLegacyUpdateDoctorConfigWrite,
 } from "./doctor-health-contributions.js";
 
 const mocks = vi.hoisted(() => ({
   maybeRunConfiguredPluginInstallReleaseStep: vi.fn(),
-  registerCoreHealthChecks: vi.fn(),
   registerBundledHealthChecks: vi.fn(),
   runDoctorHealthRepairs: vi.fn(),
   listHealthChecks: vi.fn(),
+  noteChromeMcpBrowserReadiness: vi.fn(),
+  detectLegacyClawdBrowserProfileResidue: vi.fn(),
+  maybeArchiveLegacyClawdBrowserProfileResidue: vi.fn(),
   resolveAgentWorkspaceDir: vi.fn(() => "/tmp/openclaw-workspace"),
   resolveDefaultAgentId: vi.fn(() => "default"),
   note: vi.fn(),
@@ -32,10 +37,6 @@ vi.mock("../commands/doctor/shared/release-configured-plugin-installs.js", () =>
   maybeRunConfiguredPluginInstallReleaseStep: mocks.maybeRunConfiguredPluginInstallReleaseStep,
 }));
 
-vi.mock("./doctor-core-checks.js", () => ({
-  registerCoreHealthChecks: mocks.registerCoreHealthChecks,
-}));
-
 vi.mock("./bundled-health-checks.js", () => ({
   registerBundledHealthChecks: mocks.registerBundledHealthChecks,
 }));
@@ -46,6 +47,12 @@ vi.mock("./doctor-repair-flow.js", () => ({
 
 vi.mock("./health-check-registry.js", () => ({
   listHealthChecks: mocks.listHealthChecks,
+}));
+
+vi.mock("../commands/doctor-browser.js", () => ({
+  noteChromeMcpBrowserReadiness: mocks.noteChromeMcpBrowserReadiness,
+  detectLegacyClawdBrowserProfileResidue: mocks.detectLegacyClawdBrowserProfileResidue,
+  maybeArchiveLegacyClawdBrowserProfileResidue: mocks.maybeArchiveLegacyClawdBrowserProfileResidue,
 }));
 
 vi.mock("../agents/agent-scope.js", () => ({
@@ -113,7 +120,6 @@ function buildDoctorPrompter(shouldRepair: boolean): DoctorPrompter {
 describe("doctor health contributions", () => {
   beforeEach(() => {
     mocks.maybeRunConfiguredPluginInstallReleaseStep.mockReset();
-    mocks.registerCoreHealthChecks.mockReset();
     mocks.registerBundledHealthChecks.mockReset();
     mocks.runDoctorHealthRepairs.mockReset();
     mocks.runDoctorHealthRepairs.mockResolvedValue({
@@ -130,9 +136,18 @@ describe("doctor health contributions", () => {
     });
     mocks.listHealthChecks.mockReset();
     mocks.listHealthChecks.mockReturnValue([
-      { id: "core/doctor/shell-completion" },
-      { id: "core/doctor/unrelated" },
+      { id: "core/doctor/shell-completion", kind: "core" },
+      { id: "plugin/example/unrelated", kind: "plugin" },
     ]);
+    mocks.noteChromeMcpBrowserReadiness.mockReset();
+    mocks.noteChromeMcpBrowserReadiness.mockResolvedValue(undefined);
+    mocks.detectLegacyClawdBrowserProfileResidue.mockReset();
+    mocks.detectLegacyClawdBrowserProfileResidue.mockReturnValue(null);
+    mocks.maybeArchiveLegacyClawdBrowserProfileResidue.mockReset();
+    mocks.maybeArchiveLegacyClawdBrowserProfileResidue.mockResolvedValue({
+      changes: [],
+      warnings: [],
+    });
     mocks.resolveAgentWorkspaceDir.mockReset();
     mocks.resolveAgentWorkspaceDir.mockReturnValue("/tmp/openclaw-workspace");
     mocks.resolveDefaultAgentId.mockReset();
@@ -249,6 +264,235 @@ describe("doctor health contributions", () => {
     expect(ids.indexOf("doctor:skills")).toBeLessThan(ids.indexOf("doctor:write-config"));
   });
 
+  it("keeps implemented core health checks owned by ordered doctor contributions", async () => {
+    const coreIds = CORE_HEALTH_CHECKS.map((check) => check.id);
+    const contributionIds = resolveDoctorHealthContributions().flatMap(
+      (entry) => entry.healthCheckIds,
+    );
+    const contributionChecks = await resolveDoctorContributionHealthChecks();
+
+    expect(new Set(contributionIds)).toEqual(new Set(coreIds));
+    expect(contributionIds).toHaveLength(coreIds.length);
+    expect(contributionChecks.map((check) => check.id)).toEqual(contributionIds);
+  });
+
+  it("uses legacy run when a contribution also declares structured health", async () => {
+    const legacyRun = vi.fn();
+    const healthChecks = {
+      description: "test legacy precedence",
+      detect: vi.fn(async () => []),
+    };
+    const contribution = createDoctorHealthContribution({
+      id: "doctor:test-legacy-wins",
+      label: "Test legacy wins",
+      healthChecks,
+      run: legacyRun,
+    });
+    const ctx = {
+      cfg: {},
+      cfgForPersistence: {},
+      configResult: { cfg: {} },
+      sourceConfigValid: true,
+      prompter: buildDoctorPrompter(true),
+      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+      options: {},
+      configPath: "/tmp/fake-openclaw.json",
+    } as Parameters<(typeof contribution)["run"]>[0];
+
+    await contribution.run(ctx);
+
+    expect(legacyRun).toHaveBeenCalledWith(ctx);
+    expect(mocks.runDoctorHealthRepairs).not.toHaveBeenCalled();
+    expect(contribution.healthCheckIds).toEqual(["core/doctor/test-legacy-wins"]);
+    expect(contribution.healthChecks).toMatchObject([
+      {
+        id: "core/doctor/test-legacy-wins",
+        kind: "core",
+        source: "doctor",
+      },
+    ]);
+  });
+
+  it("lets structured health own execution when legacy run is omitted", async () => {
+    const healthChecks = {
+      description: "test structured run",
+      detect: vi.fn(async () => []),
+    };
+    mocks.runDoctorHealthRepairs.mockResolvedValue({
+      config: { updated: true },
+      findings: [],
+      remainingFindings: [],
+      changes: ["changed from structured health"],
+      warnings: ["structured warning"],
+      diffs: [],
+      effects: [],
+      checksRun: 1,
+      checksRepaired: 1,
+      checksValidated: 0,
+    });
+    const contribution = createDoctorHealthContribution({
+      id: "doctor:test-structured-run",
+      label: "Test structured run",
+      healthChecks,
+    });
+    const ctx = {
+      cfg: {},
+      cfgForPersistence: {},
+      configResult: { cfg: {} },
+      sourceConfigValid: true,
+      prompter: buildDoctorPrompter(true),
+      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+      options: {},
+      configPath: "/tmp/fake-openclaw.json",
+    } as Parameters<(typeof contribution)["run"]>[0];
+
+    await contribution.run(ctx);
+
+    expect(mocks.runDoctorHealthRepairs).toHaveBeenCalledWith(expect.any(Object), {
+      checks: contribution.healthChecks,
+      dryRun: false,
+    });
+    expect(ctx.cfg).toEqual({ updated: true });
+    expect(ctx.cfgForPersistence).toEqual({});
+    expect(ctx.runtime.error).toHaveBeenCalledWith("structured warning");
+    expect(ctx.runtime.log).toHaveBeenCalledWith("changed from structured health");
+  });
+
+  it("renders findings from structured health when legacy run is omitted", async () => {
+    const healthChecks = {
+      description: "test structured findings",
+      detect: vi.fn(async () => []),
+    };
+    mocks.runDoctorHealthRepairs.mockResolvedValue({
+      config: {},
+      findings: [
+        {
+          checkId: "core/doctor/test-structured-findings",
+          severity: "warning",
+          message: "structured finding needs attention",
+          path: "openclaw.json",
+          line: 12,
+          fixHint: "run openclaw doctor --fix",
+        },
+      ],
+      remainingFindings: [],
+      changes: [],
+      warnings: [],
+      diffs: [],
+      effects: [],
+      checksRun: 1,
+      checksRepaired: 0,
+      checksValidated: 0,
+    });
+    const contribution = createDoctorHealthContribution({
+      id: "doctor:test-structured-findings",
+      label: "Test structured findings",
+      healthChecks,
+    });
+    const ctx = {
+      cfg: {},
+      cfgForPersistence: {},
+      configResult: { cfg: {} },
+      sourceConfigValid: true,
+      prompter: buildDoctorPrompter(false),
+      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+      options: {},
+      configPath: "/tmp/fake-openclaw.json",
+    } as Parameters<(typeof contribution)["run"]>[0];
+
+    await contribution.run(ctx);
+
+    expect(ctx.runtime.log).toHaveBeenCalledWith(
+      "[warning] core/doctor/test-structured-findings openclaw.json:12 - structured finding needs attention",
+    );
+    expect(ctx.runtime.log).toHaveBeenCalledWith("  fix: run openclaw doctor --fix");
+  });
+
+  it("runs structured-only contributions in dry-run mode when doctor is not repairing", async () => {
+    const healthChecks = {
+      description: "test structured dry-run",
+      detect: vi.fn(async () => []),
+    };
+    const contribution = createDoctorHealthContribution({
+      id: "doctor:test-structured-dry-run",
+      label: "Test structured dry-run",
+      healthChecks,
+    });
+    const ctx = {
+      cfg: {},
+      cfgForPersistence: {},
+      configResult: { cfg: {} },
+      sourceConfigValid: true,
+      prompter: buildDoctorPrompter(false),
+      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+      options: {},
+      configPath: "/tmp/fake-openclaw.json",
+    } as Parameters<(typeof contribution)["run"]>[0];
+
+    await contribution.run(ctx);
+
+    expect(mocks.runDoctorHealthRepairs).toHaveBeenCalledWith(expect.any(Object), {
+      checks: contribution.healthChecks,
+      dryRun: true,
+    });
+  });
+
+  it("requires explicit health check ids for multi-check contributions", () => {
+    expect(() =>
+      createDoctorHealthContribution({
+        id: "doctor:test-multiple-checks",
+        label: "Test multiple checks",
+        healthChecks: [
+          {
+            description: "first",
+            detect: vi.fn(async () => []),
+          },
+          {
+            description: "second",
+            detect: vi.fn(async () => []),
+          },
+        ],
+      }),
+    ).toThrow("must specify health check ids when it declares multiple healthChecks");
+  });
+
+  it("repairs browser residue before browser readiness notes", async () => {
+    const calls: string[] = [];
+    mocks.runDoctorHealthRepairs.mockImplementation(async () => {
+      calls.push("repair");
+      return {
+        config: {},
+        findings: [],
+        remainingFindings: [],
+        changes: [],
+        warnings: [],
+        diffs: [],
+        effects: [],
+        checksRun: 1,
+        checksRepaired: 1,
+        checksValidated: 0,
+      };
+    });
+    mocks.noteChromeMcpBrowserReadiness.mockImplementation(async () => {
+      calls.push("note");
+    });
+    const contribution = requireDoctorContribution("doctor:browser");
+    const ctx = {
+      cfg: {},
+      cfgForPersistence: {},
+      configResult: { cfg: {} },
+      sourceConfigValid: true,
+      prompter: buildDoctorPrompter(true),
+      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+      options: {},
+      configPath: "/tmp/fake-openclaw.json",
+    } as Parameters<(typeof contribution)["run"]>[0];
+
+    await contribution.run(ctx);
+
+    expect(calls).toEqual(["repair", "note"]);
+  });
+
   it("runs structured repairs before legacy skill repairs and config writes", () => {
     const ids = resolveDoctorHealthContributions().map((entry) => entry.id);
 
@@ -261,7 +505,7 @@ describe("doctor health contributions", () => {
     );
   });
 
-  it("keeps legacy positional shell completion out of the broad structured repair pass", async () => {
+  it("keeps core doctor repairs out of the extension repair pass", async () => {
     const contribution = requireDoctorContribution("doctor:structured-health-repairs");
     const ctx = {
       cfg: {},
@@ -278,7 +522,7 @@ describe("doctor health contributions", () => {
     await contribution.run(ctx);
 
     expect(mocks.runDoctorHealthRepairs).toHaveBeenCalledWith(expect.any(Object), {
-      checks: [{ id: "core/doctor/unrelated" }],
+      checks: [{ id: "plugin/example/unrelated", kind: "plugin" }],
     });
   });
 
