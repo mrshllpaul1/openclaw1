@@ -173,8 +173,9 @@ const CREDENTIAL_URL_PARAMS =
   /[?&](token|access_token|api_key|apikey|secret|password|auth|key|credential)=/i;
 
 function isCredentialShaped(value: string): boolean {
+  const lower = value.toLowerCase();
   for (const prefix of CREDENTIAL_PREFIXES) {
-    if (value.startsWith(prefix)) {
+    if (lower.startsWith(prefix.toLowerCase())) {
       return true;
     }
   }
@@ -192,7 +193,7 @@ const CREDENTIAL_REDACT_PATTERN = new RegExp(
   "(?:" +
     CREDENTIAL_PREFIXES.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") +
     ")[A-Za-z0-9_\\-.+/=]{4,}",
-  "g",
+  "gi",
 );
 
 function redactCredentials(text: string): string {
@@ -274,12 +275,25 @@ export function extractMessageTextForIdentifiers(message: unknown): string {
   return parts.join("\n");
 }
 
+// Scan budget: cap total extracted text to avoid unbounded synchronous work on
+// large transcripts with big tool arguments/results.
+const MAX_EXTRACTION_CHARS = 500_000;
+
 export function extractIdentifiersFromMessages(messages: unknown[]): string[] {
-  const text = messages
-    .map((msg) => extractMessageTextForIdentifiers(msg))
-    .filter(Boolean)
-    .join("\n");
-  return extractOpaqueIdentifiers(text);
+  const parts: string[] = [];
+  let totalChars = 0;
+  for (const msg of messages) {
+    const text = extractMessageTextForIdentifiers(msg);
+    if (!text) continue;
+    if (totalChars + text.length > MAX_EXTRACTION_CHARS) {
+      const remaining = MAX_EXTRACTION_CHARS - totalChars;
+      if (remaining > 0) parts.push(text.slice(0, remaining));
+      break;
+    }
+    parts.push(text);
+    totalChars += text.length;
+  }
+  return extractOpaqueIdentifiers(parts.join("\n"));
 }
 
 export function computeLostIdentifiers(sourceIdentifiers: string[], summary: string): string[] {

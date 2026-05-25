@@ -1009,6 +1009,37 @@ describe("compaction-safeguard recent-turn preservation", () => {
     expect(identifiers).toContain("DEADBEEF12345678");
   });
 
+  it("filters uppercase auth-scheme credential fragments case-insensitively", () => {
+    const identifiers = extractOpaqueIdentifiers(
+      [
+        "auth BEARER abcdef1234567890 done",
+        "token SK-PROJ-1234567890ABCDEF rest",
+        "safe commit deadbeef12345678",
+      ].join("\n"),
+    );
+    // Uppercase BEARER and SK-PROJ fragments must be redacted
+    expect(identifiers.some((id) => id.includes("ABCDEF1234567890"))).toBe(false);
+    expect(identifiers.some((id) => id.includes("1234567890ABCDEF"))).toBe(false);
+    // Legitimate identifier preserved
+    expect(identifiers).toContain("DEADBEEF12345678");
+  });
+
+  it("bounds extraction to MAX_EXTRACTION_CHARS budget", () => {
+    // Create messages that exceed 500k chars total
+    const bigContent = "x".repeat(200_000) + " deadbeef12345678";
+    const messages = [
+      { role: "user", content: bigContent },
+      { role: "user", content: bigContent },
+      { role: "user", content: bigContent }, // this pushes past 500k
+      { role: "user", content: "id aabbccdd11223344" }, // should be truncated away
+    ];
+    const ids = extractIdentifiersFromMessages(messages);
+    // First two messages fit within budget, third is partially included
+    expect(ids.length).toBeLessThanOrEqual(50);
+    // The last message should not be reached
+    expect(ids.some((id) => id.includes("AABBCCDD11223344"))).toBe(false);
+  });
+
   it("filters ordinary short numbers and trims wrapped punctuation", () => {
     const identifiers = extractOpaqueIdentifiers(
       "Year 2026 count 42 port 18789 ticket 123456 URL https://example.com/a, path /tmp/x.log, and tiny /a with prose on/off.",
