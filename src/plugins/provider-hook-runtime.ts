@@ -9,6 +9,7 @@ import {
 } from "./plugin-cache-primitives.js";
 import { resolvePluginControlPlaneFingerprint } from "./plugin-control-plane-context.js";
 import { resolveProviderConfigApiOwnerHint } from "./provider-config-owner.js";
+import { setProviderErrorPluginResolverForRuntime } from "./provider-error-runtime.js";
 import { isPluginProvidersLoadInFlight, resolvePluginProviders } from "./providers.runtime.js";
 import type { PluginRegistry } from "./registry-types.js";
 import {
@@ -290,6 +291,14 @@ export function resolveProviderHookPlugin(params: {
     }).find((candidate) => matchesProviderId(candidate, params.provider))
   );
 }
+
+setProviderErrorPluginResolverForRuntime((params) =>
+  params.provider
+    ? [resolveProviderHookPlugin({ ...params, provider: params.provider })].filter(
+        (plugin): plugin is ProviderPlugin => Boolean(plugin),
+      )
+    : resolveProviderPluginsForHooks(params),
+);
 
 export function resolveProviderRuntimePluginHandle(
   params: ProviderRuntimePluginLookupParams,

@@ -1,13 +1,96 @@
+import { createRequire } from "node:module";
+import { normalizeProviderId } from "../agents/provider-id.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import {
-  resolveProviderHookPlugin,
-  resolveProviderPluginsForHooks,
-} from "./provider-hook-runtime.js";
+import { getPluginRegistryState } from "./runtime-state.js";
 import type {
   ProviderErrorClassification,
   ProviderFailoverErrorContext,
   ProviderPlugin,
 } from "./types.js";
+
+type ProviderErrorPluginResolver = (params: {
+  provider?: string;
+  config?: OpenClawConfig;
+  workspaceDir?: string;
+  env?: NodeJS.ProcessEnv;
+}) => ProviderPlugin[];
+
+let providerErrorPluginResolver: ProviderErrorPluginResolver | undefined;
+let providerErrorPluginResolverLoadAttempted = false;
+const requireProviderHookRuntime = createRequire(import.meta.url);
+
+type ProviderHookRuntimeModule = {
+  resolveProviderHookPlugin: (params: {
+    provider: string;
+    config?: OpenClawConfig;
+    workspaceDir?: string;
+    env?: NodeJS.ProcessEnv;
+  }) => ProviderPlugin | undefined;
+  resolveProviderPluginsForHooks: (params: {
+    config?: OpenClawConfig;
+    workspaceDir?: string;
+    env?: NodeJS.ProcessEnv;
+  }) => ProviderPlugin[];
+};
+
+export function setProviderErrorPluginResolverForRuntime(
+  resolver: ProviderErrorPluginResolver,
+): void {
+  providerErrorPluginResolver = resolver;
+}
+
+function resolveProviderErrorPluginResolver(): ProviderErrorPluginResolver | undefined {
+  if (providerErrorPluginResolver || providerErrorPluginResolverLoadAttempted) {
+    return providerErrorPluginResolver;
+  }
+  providerErrorPluginResolverLoadAttempted = true;
+  try {
+    const hookRuntime = requireProviderHookRuntime(
+      "./provider-hook-runtime.js",
+    ) as unknown as ProviderHookRuntimeModule;
+    providerErrorPluginResolver = (params) =>
+      params.provider
+        ? [hookRuntime.resolveProviderHookPlugin({ ...params, provider: params.provider })].filter(
+            (plugin): plugin is ProviderPlugin => Boolean(plugin),
+          )
+        : hookRuntime.resolveProviderPluginsForHooks(params);
+  } catch {
+    providerErrorPluginResolver = undefined;
+  }
+  return providerErrorPluginResolver;
+}
+
+function matchesProviderId(provider: ProviderPlugin, providerId: string): boolean {
+  const normalized = normalizeProviderId(providerId);
+  if (!normalized) {
+    return false;
+  }
+  if (normalizeProviderId(provider.id) === normalized) {
+    return true;
+  }
+  return [...(provider.aliases ?? []), ...(provider.hookAliases ?? [])].some(
+    (alias) => normalizeProviderId(alias) === normalized,
+  );
+}
+
+function resolveLoadedProviderErrorPlugins(params: {
+  provider?: string;
+  workspaceDir?: string;
+}): ProviderPlugin[] {
+  const state = getPluginRegistryState();
+  if (!state?.activeRegistry) {
+    return [];
+  }
+  if (params.workspaceDir !== undefined && state.workspaceDir !== params.workspaceDir) {
+    return [];
+  }
+  const providers = state.activeRegistry.providers.map((entry) =>
+    Object.assign({}, entry.provider, { pluginId: entry.pluginId }),
+  );
+  return params.provider
+    ? providers.filter((provider) => matchesProviderId(provider, params.provider!))
+    : providers;
+}
 
 function resolveProviderErrorPlugins(params: {
   provider?: string;
@@ -15,11 +98,11 @@ function resolveProviderErrorPlugins(params: {
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
 }): ProviderPlugin[] {
-  return params.provider
-    ? [resolveProviderHookPlugin({ ...params, provider: params.provider })].filter(
-        (plugin): plugin is ProviderPlugin => Boolean(plugin),
-      )
-    : resolveProviderPluginsForHooks(params);
+  const loadedPlugins = resolveLoadedProviderErrorPlugins(params);
+  if (loadedPlugins.length > 0) {
+    return loadedPlugins;
+  }
+  return resolveProviderErrorPluginResolver()?.(params) ?? [];
 }
 
 function normalizeProviderErrorClassification(

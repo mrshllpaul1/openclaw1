@@ -128,9 +128,6 @@ export function classifyProviderPluginError(
   input: string | ProviderSpecificErrorContext,
 ): FailoverReason | null {
   const context = normalizeProviderSpecificErrorContext(input);
-  if (!context.provider) {
-    return null;
-  }
   return (
     classifyProviderFailoverReasonWithPlugin({
       provider: context.provider,
@@ -145,11 +142,14 @@ export function classifyProviderPluginError(
  */
 export function classifyProviderSpecificError(
   input: string | ProviderSpecificErrorContext,
+  opts?: { includePluginHooks?: boolean },
 ): FailoverReason | null {
   const context = normalizeProviderSpecificErrorContext(input);
-  const pluginReason = classifyProviderPluginError(context);
-  if (pluginReason) {
-    return pluginReason;
+  if (opts?.includePluginHooks !== false) {
+    const pluginReason = classifyProviderPluginError(context);
+    if (pluginReason) {
+      return pluginReason;
+    }
   }
   for (const pattern of PROVIDER_SPECIFIC_PATTERNS) {
     if (pattern.test.test(context.errorMessage)) {

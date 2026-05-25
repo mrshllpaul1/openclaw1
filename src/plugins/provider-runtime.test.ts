@@ -1413,19 +1413,19 @@ describe("provider-runtime", () => {
   it("prefers structured provider error descriptors before legacy failover hooks", () => {
     resolvePluginProvidersMock.mockReturnValue([
       {
-        id: "xai",
-        label: "xAI",
+        id: "demo-provider",
+        label: "Demo Provider",
         auth: [],
         classifyProviderError: ({ code }) =>
-          code === "SPENDING_LIMIT"
+          code === "ACCOUNT_SPEND_LIMIT"
             ? {
                 reason: "billing",
                 code,
-                userMessage: "Your xAI account has reached its spending limit.",
+                userMessage: "Your provider account has reached its spending limit.",
                 action: {
                   kind: "usage",
                   label: "Review usage",
-                  url: "https://grok.com/?_s=usage",
+                  url: "https://provider.example.com/usage",
                 },
               }
             : undefined,
@@ -1434,23 +1434,25 @@ describe("provider-runtime", () => {
     ]);
 
     const context = {
-      provider: "xai",
+      provider: "demo-provider",
       errorMessage: "Forbidden",
       status: 403,
-      code: "SPENDING_LIMIT",
+      code: "ACCOUNT_SPEND_LIMIT",
     };
 
-    expect(classifyProviderErrorWithPlugin({ provider: "xai", context })).toEqual({
+    expect(classifyProviderErrorWithPlugin({ provider: "demo-provider", context })).toEqual({
       reason: "billing",
-      code: "SPENDING_LIMIT",
-      userMessage: "Your xAI account has reached its spending limit.",
+      code: "ACCOUNT_SPEND_LIMIT",
+      userMessage: "Your provider account has reached its spending limit.",
       action: {
         kind: "usage",
         label: "Review usage",
-        url: "https://grok.com/?_s=usage",
+        url: "https://provider.example.com/usage",
       },
     });
-    expect(classifyProviderFailoverReasonWithPlugin({ provider: "xai", context })).toBe("billing");
+    expect(classifyProviderFailoverReasonWithPlugin({ provider: "demo-provider", context })).toBe(
+      "billing",
+    );
   });
 
   it("resolves stream wrapper hooks through hook-only aliases without provider ownership", () => {

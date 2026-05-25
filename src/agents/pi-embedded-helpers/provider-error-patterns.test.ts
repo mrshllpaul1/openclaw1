@@ -1,13 +1,13 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const hoisted = vi.hoisted(() => ({
   classifyProviderFailoverReasonWithPlugin: vi.fn(() => null),
   matchesProviderContextOverflowWithPlugin: vi.fn(() => false),
 }));
 
-vi.mock("../../plugins/provider-runtime.js", async () => {
-  const actual = await vi.importActual<typeof import("../../plugins/provider-runtime.js")>(
-    "../../plugins/provider-runtime.js",
+vi.mock("../../plugins/provider-error-runtime.js", async () => {
+  const actual = await vi.importActual<typeof import("../../plugins/provider-error-runtime.js")>(
+    "../../plugins/provider-error-runtime.js",
   );
   return {
     ...actual,
@@ -25,6 +25,13 @@ import {
   classifyProviderSpecificError,
   matchesProviderContextOverflow,
 } from "./provider-error-patterns.js";
+
+beforeEach(() => {
+  hoisted.classifyProviderFailoverReasonWithPlugin.mockReset();
+  hoisted.classifyProviderFailoverReasonWithPlugin.mockReturnValue(null);
+  hoisted.matchesProviderContextOverflowWithPlugin.mockReset();
+  hoisted.matchesProviderContextOverflowWithPlugin.mockReturnValue(false);
+});
 
 describe("matchesProviderContextOverflow", () => {
   it("skips provider hook dispatch for unrelated errors", () => {
@@ -108,6 +115,16 @@ describe("classifyProviderSpecificError", () => {
 
   it("returns null for unmatched errors", () => {
     expect(classifyProviderSpecificError("some random error")).toBeNull();
+  });
+
+  it("lets provider hooks classify providerless raw errors for compatibility", () => {
+    hoisted.classifyProviderFailoverReasonWithPlugin.mockReturnValueOnce("billing");
+
+    expect(classifyProviderSpecificError("raw provider account limit")).toBe("billing");
+    expect(hoisted.classifyProviderFailoverReasonWithPlugin).toHaveBeenCalledWith({
+      provider: undefined,
+      context: { errorMessage: "raw provider account limit" },
+    });
   });
 });
 

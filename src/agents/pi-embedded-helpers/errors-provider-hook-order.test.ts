@@ -12,7 +12,7 @@ vi.mock("./provider-error-patterns.js", async (importOriginal) => {
   };
 });
 
-import { classifyFailoverSignal } from "./errors.js";
+import { classifyFailoverReasonFromHttpStatus, classifyFailoverSignal } from "./errors.js";
 
 describe("classifyFailoverSignal provider hook ordering", () => {
   beforeEach(() => {
@@ -24,9 +24,9 @@ describe("classifyFailoverSignal provider hook ordering", () => {
 
     expect(
       classifyFailoverSignal({
-        provider: "xai",
+        provider: "demo-provider",
         status: 429,
-        code: "SPENDING_LIMIT",
+        code: "ACCOUNT_SPEND_LIMIT",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "rate_limit" });
@@ -37,10 +37,33 @@ describe("classifyFailoverSignal provider hook ordering", () => {
 
     expect(
       classifyFailoverSignal({
-        provider: "xai",
+        provider: "demo-provider",
         status: 403,
-        code: "SPENDING_LIMIT",
+        code: "ACCOUNT_SPEND_LIMIT",
         message: "Forbidden",
+      }),
+    ).toEqual({ kind: "reason", reason: "billing" });
+  });
+
+  it("passes provider plugin classifications through the HTTP status helper", () => {
+    providerErrorPatternMocks.classifyProviderPluginError.mockReturnValue("rate_limit");
+
+    expect(
+      classifyFailoverReasonFromHttpStatus(403, "Provider quota window reached.", {
+        provider: "demo-provider",
+      }),
+    ).toBe("rate_limit");
+  });
+
+  it("lets structured provider signals disambiguate overflow-looking prose", () => {
+    providerErrorPatternMocks.classifyProviderPluginError.mockReturnValue("billing");
+
+    expect(
+      classifyFailoverSignal({
+        provider: "demo-provider",
+        status: 403,
+        code: "ACCOUNT_SPEND_LIMIT",
+        message: "Request exceeds the token window because the account spend limit was reached.",
       }),
     ).toEqual({ kind: "reason", reason: "billing" });
   });
@@ -52,7 +75,7 @@ describe("classifyFailoverSignal provider hook ordering", () => {
       classifyFailoverSignal({
         provider: "demo",
         code: "RATE_LIMIT",
-        message: "SPENDING_LIMIT",
+        message: "ACCOUNT_SPEND_LIMIT",
       }),
     ).toEqual({ kind: "reason", reason: "rate_limit" });
   });

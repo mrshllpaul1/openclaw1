@@ -32,19 +32,19 @@ describe("classifyFailoverSignal provider runtime integration", () => {
 
   it("uses provider plugin descriptors without bypassing status precedence", () => {
     installProviderPlugin({
-      id: "xai",
-      label: "xAI",
+      id: "demo-provider",
+      label: "Demo Provider",
       auth: [],
       classifyProviderError: ({ code }) => {
-        if (code === "SPENDING_LIMIT") {
+        if (code === "ACCOUNT_SPEND_LIMIT") {
           return {
             reason: "billing",
             code,
-            userMessage: "Your xAI account has reached its spending limit.",
+            userMessage: "Your provider account has reached its spending limit.",
             action: {
               kind: "usage",
-              label: "Review xAI usage",
-              url: "https://grok.com/?_s=usage",
+              label: "Review usage",
+              url: "https://provider.example.com/usage",
             },
           };
         }
@@ -56,23 +56,23 @@ describe("classifyFailoverSignal provider runtime integration", () => {
 
     expect(
       classifyFailoverSignal({
-        provider: "xai",
+        provider: "demo-provider",
         status: 403,
-        code: "SPENDING_LIMIT",
+        code: "ACCOUNT_SPEND_LIMIT",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "billing" });
     expect(
       classifyFailoverSignal({
-        provider: "xai",
+        provider: "demo-provider",
         status: 429,
-        code: "SPENDING_LIMIT",
+        code: "ACCOUNT_SPEND_LIMIT",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "rate_limit" });
     expect(
       classifyFailoverSignal({
-        provider: "xai",
+        provider: "demo-provider",
         status: 403,
         code: "TEMPORARY_LIMIT",
         message: "Forbidden",
@@ -80,7 +80,7 @@ describe("classifyFailoverSignal provider runtime integration", () => {
     ).toEqual({ kind: "reason", reason: "rate_limit" });
     expect(
       classifyFailoverSignal({
-        provider: "xai",
+        provider: "demo-provider",
         status: 403,
         code: "TEMPORARY_LIMIT",
         message: "account has been deactivated",
@@ -90,13 +90,13 @@ describe("classifyFailoverSignal provider runtime integration", () => {
       classifyFailoverSignal({
         provider: "openai",
         status: 403,
-        code: "SPENDING_LIMIT",
+        code: "ACCOUNT_SPEND_LIMIT",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "auth" });
     expect(
       classifyFailoverSignal({
-        provider: "xai",
+        provider: "demo-provider",
         status: 402,
         code: "TEMPORARY_LIMIT",
         message: "Payment Required",
@@ -104,7 +104,7 @@ describe("classifyFailoverSignal provider runtime integration", () => {
     ).toEqual({ kind: "reason", reason: "rate_limit" });
     expect(
       classifyProviderRuntimeFailureKind({
-        provider: "xai",
+        provider: "demo-provider",
         message: "ValidationException: deprecated temperature",
       }),
     ).toBe("schema");

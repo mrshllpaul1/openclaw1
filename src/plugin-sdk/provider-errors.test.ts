@@ -7,7 +7,7 @@ import {
 
 describe("provider error map helpers", () => {
   it("normalizes provider error codes", () => {
-    expect(normalizeProviderErrorCodeSignal(" spending-limit ")).toBe("SPENDING_LIMIT");
+    expect(normalizeProviderErrorCodeSignal(" account-spend-limit ")).toBe("ACCOUNT_SPEND_LIMIT");
     expect(normalizeProviderErrorCodeSignal("rate.limit/reached")).toBe("RATE_LIMIT_REACHED");
     expect(normalizeProviderErrorCodeSignal(" ")).toBeUndefined();
   });
@@ -15,33 +15,33 @@ describe("provider error map helpers", () => {
   it("maps direct provider codes to structured descriptors", () => {
     const classifyProviderError = defineProviderErrorMap([
       {
-        codes: ["SPENDING_LIMIT"],
+        codes: ["ACCOUNT_SPEND_LIMIT"],
         reason: "billing",
-        userMessage: "Your xAI account has reached its spending limit.",
+        userMessage: "Your provider account has reached its spending limit.",
         action: {
           kind: "usage",
           label: "Review usage",
-          url: "https://grok.com/?_s=usage",
+          url: "https://provider.example.com/usage",
         },
       },
     ]);
 
     expect(
       classifyProviderError({
-        provider: "xai",
+        provider: "demo-provider",
         errorMessage: "Forbidden",
         status: 403,
-        code: "SPENDING_LIMIT",
+        code: "ACCOUNT_SPEND_LIMIT",
       }),
     ).toEqual({
       reason: "billing",
       status: 403,
-      code: "SPENDING_LIMIT",
-      userMessage: "Your xAI account has reached its spending limit.",
+      code: "ACCOUNT_SPEND_LIMIT",
+      userMessage: "Your provider account has reached its spending limit.",
       action: {
         kind: "usage",
         label: "Review usage",
-        url: "https://grok.com/?_s=usage",
+        url: "https://provider.example.com/usage",
       },
     });
   });
@@ -49,7 +49,7 @@ describe("provider error map helpers", () => {
   it("detects provider codes embedded in JSON error text without substring matches", () => {
     const entries = [
       {
-        codes: ["SPENDING_LIMIT"],
+        codes: ["ACCOUNT_SPEND_LIMIT"],
         reason: "billing",
       },
     ] as const;
@@ -57,7 +57,7 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: '{"error":{"code":"SPENDING_LIMIT","message":"Usage cap reached"}}',
+          errorMessage: '{"error":{"code":"ACCOUNT_SPEND_LIMIT","message":"Usage cap reached"}}',
         },
         entries,
       )?.reason,
@@ -65,7 +65,7 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: '{"error":{"code":"SPENDING_LIMITED","message":"Different code"}}',
+          errorMessage: '{"error":{"code":"ACCOUNT_SPEND_LIMITED","message":"Different code"}}',
         },
         entries,
       ),
@@ -73,7 +73,7 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: "This is not a SPENDING_LIMIT problem.",
+          errorMessage: "This is not an ACCOUNT_SPEND_LIMIT problem.",
         },
         entries,
       ),
@@ -81,34 +81,34 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: '{"error":{"code":"SPENDING_LIMIT","message":"Usage cap reached"}}',
+          errorMessage: '{"error":{"code":"ACCOUNT_SPEND_LIMIT","message":"Usage cap reached"}}',
           code: "ERR_BAD_REQUEST",
         },
         entries,
       ),
     ).toEqual({
       reason: "billing",
-      code: "SPENDING_LIMIT",
+      code: "ACCOUNT_SPEND_LIMIT",
     });
   });
 
   it("treats direct code and type mismatches as authoritative", () => {
     const classifyProviderError = defineProviderErrorMap([
       {
-        codes: ["SPENDING_LIMIT"],
+        codes: ["ACCOUNT_SPEND_LIMIT"],
         reason: "billing",
       },
     ]);
 
     expect(
       classifyProviderError({
-        errorMessage: "This is not a SPENDING_LIMIT problem.",
+        errorMessage: "This is not an ACCOUNT_SPEND_LIMIT problem.",
         code: "INSUFFICIENT_SCOPE",
       }),
     ).toBeUndefined();
     expect(
       classifyProviderError({
-        errorMessage: "This is not a SPENDING_LIMIT problem.",
+        errorMessage: "This is not an ACCOUNT_SPEND_LIMIT problem.",
         errorType: "INSUFFICIENT_SCOPE",
       }),
     ).toBeUndefined();

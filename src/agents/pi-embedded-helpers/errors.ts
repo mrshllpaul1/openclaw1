@@ -635,15 +635,30 @@ export function classifyFailoverReasonFromHttpStatus(
   opts?: { provider?: string },
 ): FailoverReason | null {
   const messageClassification = message
-    ? classifyFailoverClassificationFromMessage(message, opts?.provider)
+    ? classifyFailoverClassificationFromMessage(message, opts?.provider, {
+        includeProviderPluginHooks: Boolean(opts?.provider),
+      })
     : null;
+  const providerPluginReason =
+    opts?.provider && message
+      ? classifyProviderPluginError({
+          errorMessage: message,
+          provider: opts.provider,
+          status,
+        })
+      : null;
+  const providerPluginClassification = providerPluginReason
+    ? toReasonClassification(providerPluginReason)
+    : null;
+  const effectiveMessageClassification = providerPluginClassification ?? messageClassification;
   return failoverReasonFromClassification(
     classifyFailoverClassificationFromHttpStatus(
       status,
       message,
-      messageClassification,
+      effectiveMessageClassification,
       status,
       opts?.provider,
+      providerPluginClassification,
     ),
   );
 }
@@ -844,6 +859,7 @@ function isExactUnknownNoDetailsError(raw: string): boolean {
 function classifyFailoverClassificationFromMessage(
   raw: string,
   provider?: string,
+  opts?: { includeProviderPluginHooks?: boolean },
 ): FailoverClassification | null {
   if (isImageDimensionErrorMessage(raw)) {
     return null;
@@ -935,7 +951,10 @@ function classifyFailoverClassificationFromMessage(
     return toReasonClassification("timeout");
   }
   // Provider-specific patterns as a final catch (Bedrock, Groq, Together AI, etc.)
-  const providerSpecific = classifyProviderSpecificError({ errorMessage: raw, provider });
+  const providerSpecific = classifyProviderSpecificError(
+    { errorMessage: raw, provider },
+    { includePluginHooks: opts?.includeProviderPluginHooks },
+  );
   if (providerSpecific) {
     return toReasonClassification(providerSpecific);
   }
@@ -951,11 +970,18 @@ export function classifyFailoverSignal(signal: FailoverSignal): FailoverClassifi
   ) {
     return toReasonClassification("timeout");
   }
+  const hasStructuredSignal =
+    inferredStatus !== undefined || signal.code !== undefined || signal.errorType !== undefined;
   const messageClassification = signal.message
-    ? classifyFailoverClassificationFromMessage(signal.message, signal.provider)
+    ? classifyFailoverClassificationFromMessage(signal.message, signal.provider, {
+        includeProviderPluginHooks: Boolean(signal.provider) || !hasStructuredSignal,
+      })
     : null;
+  const hasStructuredProviderSignal =
+    Boolean(signal.provider) &&
+    (inferredStatus !== undefined || signal.code !== undefined || signal.errorType !== undefined);
   const providerPluginReason =
-    messageClassification?.kind !== "context_overflow" &&
+    (messageClassification?.kind !== "context_overflow" || hasStructuredProviderSignal) &&
     signal.provider &&
     (signal.message || signal.code || signal.errorType || inferredStatus !== undefined)
       ? classifyProviderPluginError({

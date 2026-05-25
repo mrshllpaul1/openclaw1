@@ -462,41 +462,42 @@ API key auth, and dynamic model resolution.
       | 6 | `applyNativeStreamingUsageCompat` | Native streaming-usage compat rewrites for config providers |
       | 7 | `resolveConfigApiKey` | Provider-owned env-marker auth resolution |
       | 8 | `resolveSyntheticAuth` | Local/self-hosted or config-backed synthetic auth |
-      | 9 | `shouldDeferSyntheticProfileAuth` | Lower synthetic stored-profile placeholders behind env/config auth |
-      | 10 | `resolveDynamicModel` | Accept arbitrary upstream model IDs |
-      | 11 | `prepareDynamicModel` | Async metadata fetch before resolving |
-      | 12 | `normalizeResolvedModel` | Transport rewrites before the runner |
-      | 13 | `contributeResolvedModelCompat` | Compat flags for vendor models behind another compatible transport |
-      | 14 | `normalizeToolSchemas` | Provider-owned tool-schema cleanup before registration |
-      | 15 | `inspectToolSchemas` | Provider-owned tool-schema diagnostics |
-      | 16 | `resolveReasoningOutputMode` | Tagged vs native reasoning-output contract |
-      | 17 | `prepareExtraParams` | Default request params |
-      | 18 | `createStreamFn` | Fully custom StreamFn transport |
-      | 19 | `wrapStreamFn` | Custom headers/body wrappers on the normal stream path |
-      | 20 | `resolveTransportTurnState` | Native per-turn headers/metadata |
-      | 21 | `resolveWebSocketSessionPolicy` | Native WS session headers/cool-down |
-      | 22 | `formatApiKey` | Custom runtime token shape |
-      | 23 | `refreshOAuth` | Custom OAuth refresh |
-      | 24 | `buildAuthDoctorHint` | Auth repair guidance |
-      | 25 | `matchesContextOverflowError` | Provider-owned overflow detection |
-      | 26 | `classifyProviderError` | Provider-owned structured billing, usage, auth, and rate-limit classification |
-      | 27 | `classifyFailoverReason` | Legacy/simple provider-owned rate-limit/overload classification |
-      | 28 | `isCacheTtlEligible` | Prompt cache TTL gating |
-      | 29 | `buildMissingAuthMessage` | Custom missing-auth hint |
-      | 30 | `augmentModelCatalog` | Synthetic forward-compat rows |
-      | 31 | `resolveThinkingProfile` | Model-specific `/think` option set |
-      | 32 | `isBinaryThinking` | Binary thinking on/off compatibility |
-      | 33 | `supportsXHighThinking` | `xhigh` reasoning support compatibility |
-      | 34 | `resolveDefaultThinkingLevel` | Default `/think` policy compatibility |
-      | 35 | `isModernModelRef` | Live/smoke model matching |
-      | 36 | `prepareRuntimeAuth` | Token exchange before inference |
-      | 37 | `resolveUsageAuth` | Custom usage credential parsing |
-      | 38 | `fetchUsageSnapshot` | Custom usage endpoint |
-      | 39 | `createEmbeddingProvider` | Provider-owned embedding adapter for memory/search |
-      | 40 | `buildReplayPolicy` | Custom transcript replay/compaction policy |
-      | 41 | `sanitizeReplayHistory` | Provider-specific replay rewrites after generic cleanup |
-      | 42 | `validateReplayTurns` | Strict replay-turn validation before the embedded runner |
-      | 43 | `onModelSelected` | Post-selection callback (e.g. telemetry) |
+      | 9 | `resolveExternalAuthProfiles` | Overlay provider-owned external auth profiles |
+      | 10 | `shouldDeferSyntheticProfileAuth` | Lower synthetic stored-profile placeholders behind env/config auth |
+      | 11 | `resolveDynamicModel` | Accept arbitrary upstream model IDs |
+      | 12 | `prepareDynamicModel` | Async metadata fetch before resolving |
+      | 13 | `normalizeResolvedModel` | Transport rewrites before the runner |
+      | 14 | `contributeResolvedModelCompat` | Compat flags for vendor models behind another compatible transport |
+      | 15 | `normalizeToolSchemas` | Provider-owned tool-schema cleanup before registration |
+      | 16 | `inspectToolSchemas` | Provider-owned tool-schema diagnostics |
+      | 17 | `resolveReasoningOutputMode` | Tagged vs native reasoning-output contract |
+      | 18 | `prepareExtraParams` | Default request params |
+      | 19 | `createStreamFn` | Fully custom StreamFn transport |
+      | 20 | `wrapStreamFn` | Custom headers/body wrappers on the normal stream path |
+      | 21 | `resolveTransportTurnState` | Native per-turn headers/metadata |
+      | 22 | `resolveWebSocketSessionPolicy` | Native WS session headers/cool-down |
+      | 23 | `formatApiKey` | Custom runtime token shape |
+      | 24 | `refreshOAuth` | Custom OAuth refresh |
+      | 25 | `buildAuthDoctorHint` | Auth repair guidance |
+      | 26 | `matchesContextOverflowError` | Provider-owned overflow detection |
+      | 27 | `classifyProviderError` | Provider-owned structured billing, usage, auth, and rate-limit classification |
+      | 28 | `classifyFailoverReason` | Legacy/simple provider-owned rate-limit/overload classification |
+      | 29 | `isCacheTtlEligible` | Prompt cache TTL gating |
+      | 30 | `buildMissingAuthMessage` | Custom missing-auth hint |
+      | 31 | `augmentModelCatalog` | Synthetic forward-compat rows |
+      | 32 | `resolveThinkingProfile` | Model-specific `/think` option set |
+      | 33 | `isBinaryThinking` | Binary thinking on/off compatibility |
+      | 34 | `supportsXHighThinking` | `xhigh` reasoning support compatibility |
+      | 35 | `resolveDefaultThinkingLevel` | Default `/think` policy compatibility |
+      | 36 | `isModernModelRef` | Live/smoke model matching |
+      | 37 | `prepareRuntimeAuth` | Token exchange before inference |
+      | 38 | `resolveUsageAuth` | Custom usage credential parsing |
+      | 39 | `fetchUsageSnapshot` | Custom usage endpoint |
+      | 40 | `createEmbeddingProvider` | Provider-owned embedding adapter for memory/search |
+      | 41 | `buildReplayPolicy` | Custom transcript replay/compaction policy |
+      | 42 | `sanitizeReplayHistory` | Provider-specific replay rewrites after generic cleanup |
+      | 43 | `validateReplayTurns` | Strict replay-turn validation before the embedded runner |
+      | 44 | `onModelSelected` | Post-selection callback (e.g. telemetry) |
 
       Runtime fallback notes:
 
@@ -547,14 +548,14 @@ API key auth, and dynamic model resolution.
 
     const classifyKnownProviderError = defineProviderErrorMap([
       {
-        codes: ["SPENDING_LIMIT"],
+        codes: ["ACCOUNT_SPEND_LIMIT"],
         status: [402, 403],
         reason: "billing",
-        userMessage: "Your xAI account has reached its usage or spending limit.",
+        userMessage: "Your provider account has reached its usage or spending limit.",
         action: {
           kind: "usage",
           label: "Review usage",
-          url: "https://grok.com/?_s=usage",
+          url: "https://provider.example.com/usage",
         },
       },
       {
@@ -566,8 +567,8 @@ API key auth, and dynamic model resolution.
     ]);
 
     api.registerProvider({
-      id: "xai",
-      label: "xAI",
+      id: "example-provider",
+      label: "Example Provider",
       auth: [],
       classifyProviderError: classifyKnownProviderError,
       classifyFailoverReason: (ctx) => {
