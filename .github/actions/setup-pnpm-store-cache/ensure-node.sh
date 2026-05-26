@@ -26,12 +26,19 @@ openclaw_active_node_version() {
   node -p 'process.versions.node' 2>/dev/null || true
 }
 
+openclaw_shell_path() {
+  local path_value="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$path_value" 2>/dev/null || printf '%s' "$path_value"
+  else
+    printf '%s' "$path_value"
+  fi
+}
+
 openclaw_prepend_node_bin() {
   local node_bin_dir="$1"
-  local shell_node_bin_dir="$node_bin_dir"
-  if command -v cygpath >/dev/null 2>&1; then
-    shell_node_bin_dir="$(cygpath -u "$node_bin_dir" 2>/dev/null || printf '%s' "$node_bin_dir")"
-  fi
+  local shell_node_bin_dir
+  shell_node_bin_dir="$(openclaw_shell_path "$node_bin_dir")"
   export PATH="$shell_node_bin_dir:$PATH"
   if [[ -n "${GITHUB_PATH:-}" ]]; then
     local github_node_bin_dir="$shell_node_bin_dir"
@@ -57,6 +64,8 @@ openclaw_find_toolcache_node() {
     "/Users/runner/hostedtoolcache" \
     "/c/hostedtoolcache/windows"
   do
+    [[ -n "$root" ]] || continue
+    root="$(openclaw_shell_path "$root")"
     if [[ -d "$root/node" ]]; then
       roots+=("$root/node")
     elif [[ "$(basename "$root")" == "node" && -d "$root" ]]; then
@@ -88,6 +97,20 @@ openclaw_resolve_node_download_version() {
   prefix="${prefix%%[xX]*}"
   prefix="v${prefix}"
   [[ "$prefix" == *. ]] || prefix="${prefix}."
+  if command -v node >/dev/null 2>&1; then
+    curl -fsSL https://nodejs.org/dist/index.json |
+      OPENCLAW_NODE_PREFIX="$prefix" node -e 'const fs = require("node:fs");
+const prefix = process.env.OPENCLAW_NODE_PREFIX;
+const versions = JSON.parse(fs.readFileSync(0, "utf8"));
+for (const item of versions) {
+  const version = item.version || "";
+  if (version.startsWith(prefix)) {
+    console.log(version);
+    break;
+  }
+}'
+    return 0
+  fi
   curl -fsSL https://nodejs.org/dist/index.json |
     OPENCLAW_NODE_PREFIX="$prefix" python3 -c 'import json, os, sys
 prefix = os.environ["OPENCLAW_NODE_PREFIX"]
@@ -108,6 +131,8 @@ openclaw_node_download_platform() {
     Linux:aarch64 | Linux:arm64) printf 'linux-arm64\n' ;;
     Darwin:x86_64) printf 'darwin-x64\n' ;;
     Darwin:arm64) printf 'darwin-arm64\n' ;;
+    MINGW*:x86_64 | MSYS*:x86_64 | CYGWIN*:x86_64) printf 'win-x64\n' ;;
+    MINGW*:aarch64 | MINGW*:arm64 | MSYS*:aarch64 | MSYS*:arm64 | CYGWIN*:aarch64 | CYGWIN*:arm64) printf 'win-arm64\n' ;;
     *)
       return 1
       ;;
@@ -116,15 +141,33 @@ openclaw_node_download_platform() {
 
 openclaw_download_node() {
   local requested_node="$1"
-  local version platform archive_url install_root
+  local version platform archive_url install_root temp_root
   version="$(openclaw_resolve_node_download_version "$requested_node")"
   platform="$(openclaw_node_download_platform)" || return 1
-  install_root="${RUNNER_TEMP:-/tmp}/openclaw-node-${version}-${platform}"
-  archive_url="https://nodejs.org/dist/${version}/node-${version}-${platform}.tar.xz"
+  temp_root="$(openclaw_shell_path "${RUNNER_TEMP:-/tmp}")"
+  install_root="${temp_root}/openclaw-node-${version}-${platform}"
   mkdir -p "$install_root"
-  echo "Downloading Node ${version} from ${archive_url}"
-  curl -fsSL "$archive_url" | tar -xJ -C "$install_root" --strip-components=1
-  openclaw_prepend_node_bin "$install_root/bin"
+  if [[ "$platform" == win-* ]]; then
+    local archive_path shell_install_root windows_archive_path windows_install_root
+    archive_url="https://nodejs.org/dist/${version}/node-${version}-${platform}.zip"
+    archive_path="${install_root}.zip"
+    echo "Downloading Node ${version} from ${archive_url}"
+    curl -fsSL "$archive_url" -o "$archive_path"
+    shell_install_root="$(openclaw_shell_path "$install_root")"
+    windows_archive_path="$archive_path"
+    windows_install_root="$shell_install_root"
+    if command -v cygpath >/dev/null 2>&1; then
+      windows_archive_path="$(cygpath -w "$archive_path")"
+      windows_install_root="$(cygpath -w "$shell_install_root")"
+    fi
+    pwsh -NoLogo -NoProfile -Command "Expand-Archive -LiteralPath '${windows_archive_path}' -DestinationPath '${windows_install_root}' -Force"
+    openclaw_prepend_node_bin "${shell_install_root}/node-${version}-${platform}"
+  else
+    archive_url="https://nodejs.org/dist/${version}/node-${version}-${platform}.tar.xz"
+    echo "Downloading Node ${version} from ${archive_url}"
+    curl -fsSL "$archive_url" | tar -xJ -C "$install_root" --strip-components=1
+    openclaw_prepend_node_bin "$install_root/bin"
+  fi
 }
 
 openclaw_ensure_node() {
