@@ -462,42 +462,40 @@ API key auth, and dynamic model resolution.
       | 6 | `applyNativeStreamingUsageCompat` | Native streaming-usage compat rewrites for config providers |
       | 7 | `resolveConfigApiKey` | Provider-owned env-marker auth resolution |
       | 8 | `resolveSyntheticAuth` | Local/self-hosted or config-backed synthetic auth |
-      | 9 | `resolveExternalAuthProfiles` | Overlay provider-owned external auth profiles |
-      | 10 | `shouldDeferSyntheticProfileAuth` | Lower synthetic stored-profile placeholders behind env/config auth |
-      | 11 | `resolveDynamicModel` | Accept arbitrary upstream model IDs |
-      | 12 | `prepareDynamicModel` | Async metadata fetch before resolving |
-      | 13 | `normalizeResolvedModel` | Transport rewrites before the runner |
-      | 14 | `contributeResolvedModelCompat` | Compat flags for vendor models behind another compatible transport |
-      | 15 | `normalizeToolSchemas` | Provider-owned tool-schema cleanup before registration |
-      | 16 | `inspectToolSchemas` | Provider-owned tool-schema diagnostics |
-      | 17 | `resolveReasoningOutputMode` | Tagged vs native reasoning-output contract |
-      | 18 | `prepareExtraParams` | Default request params |
-      | 19 | `createStreamFn` | Fully custom StreamFn transport |
-      | 20 | `wrapStreamFn` | Custom headers/body wrappers on the normal stream path |
-      | 21 | `resolveTransportTurnState` | Native per-turn headers/metadata |
-      | 22 | `resolveWebSocketSessionPolicy` | Native WS session headers/cool-down |
-      | 23 | `formatApiKey` | Custom runtime token shape |
-      | 24 | `refreshOAuth` | Custom OAuth refresh |
-      | 25 | `buildAuthDoctorHint` | Auth repair guidance |
-      | 26 | `matchesContextOverflowError` | Provider-owned overflow detection |
-      | 27 | `classifyProviderError` | Provider-owned structured billing, usage, auth, and rate-limit classification |
-      | 28 | `classifyFailoverReason` | Legacy/simple provider-owned rate-limit/overload classification |
-      | 29 | `isCacheTtlEligible` | Prompt cache TTL gating |
-      | 30 | `buildMissingAuthMessage` | Custom missing-auth hint |
-      | 31 | `augmentModelCatalog` | Synthetic forward-compat rows |
-      | 32 | `resolveThinkingProfile` | Model-specific `/think` option set |
-      | 33 | `isBinaryThinking` | Binary thinking on/off compatibility |
-      | 34 | `supportsXHighThinking` | `xhigh` reasoning support compatibility |
-      | 35 | `resolveDefaultThinkingLevel` | Default `/think` policy compatibility |
-      | 36 | `isModernModelRef` | Live/smoke model matching |
-      | 37 | `prepareRuntimeAuth` | Token exchange before inference |
-      | 38 | `resolveUsageAuth` | Custom usage credential parsing |
-      | 39 | `fetchUsageSnapshot` | Custom usage endpoint |
-      | 40 | `createEmbeddingProvider` | Provider-owned embedding adapter for memory/search |
-      | 41 | `buildReplayPolicy` | Custom transcript replay/compaction policy |
-      | 42 | `sanitizeReplayHistory` | Provider-specific replay rewrites after generic cleanup |
-      | 43 | `validateReplayTurns` | Strict replay-turn validation before the embedded runner |
-      | 44 | `onModelSelected` | Post-selection callback (e.g. telemetry) |
+      | 9 | `shouldDeferSyntheticProfileAuth` | Lower synthetic stored-profile placeholders behind env/config auth |
+      | 10 | `resolveDynamicModel` | Accept arbitrary upstream model IDs |
+      | 11 | `prepareDynamicModel` | Async metadata fetch before resolving |
+      | 12 | `normalizeResolvedModel` | Transport rewrites before the runner |
+      | 13 | `contributeResolvedModelCompat` | Compat flags for vendor models behind another compatible transport |
+      | 14 | `normalizeToolSchemas` | Provider-owned tool-schema cleanup before registration |
+      | 15 | `inspectToolSchemas` | Provider-owned tool-schema diagnostics |
+      | 16 | `resolveReasoningOutputMode` | Tagged vs native reasoning-output contract |
+      | 17 | `prepareExtraParams` | Default request params |
+      | 18 | `createStreamFn` | Fully custom StreamFn transport |
+      | 19 | `wrapStreamFn` | Custom headers/body wrappers on the normal stream path |
+      | 20 | `resolveTransportTurnState` | Native per-turn headers/metadata |
+      | 21 | `resolveWebSocketSessionPolicy` | Native WS session headers/cool-down |
+      | 22 | `formatApiKey` | Custom runtime token shape |
+      | 23 | `refreshOAuth` | Custom OAuth refresh |
+      | 24 | `buildAuthDoctorHint` | Auth repair guidance |
+      | 25 | `matchesContextOverflowError` | Provider-owned overflow detection |
+      | 26 | `classifyFailoverReason` | Provider-owned rate-limit/overload classification |
+      | 27 | `isCacheTtlEligible` | Prompt cache TTL gating |
+      | 28 | `buildMissingAuthMessage` | Custom missing-auth hint |
+      | 29 | `augmentModelCatalog` | Synthetic forward-compat rows |
+      | 30 | `resolveThinkingProfile` | Model-specific `/think` option set |
+      | 31 | `isBinaryThinking` | Binary thinking on/off compatibility |
+      | 32 | `supportsXHighThinking` | `xhigh` reasoning support compatibility |
+      | 33 | `resolveDefaultThinkingLevel` | Default `/think` policy compatibility |
+      | 34 | `isModernModelRef` | Live/smoke model matching |
+      | 35 | `prepareRuntimeAuth` | Token exchange before inference |
+      | 36 | `resolveUsageAuth` | Custom usage credential parsing |
+      | 37 | `fetchUsageSnapshot` | Custom usage endpoint |
+      | 38 | `createEmbeddingProvider` | Provider-owned embedding adapter for memory/search |
+      | 39 | `buildReplayPolicy` | Custom transcript replay/compaction policy |
+      | 40 | `sanitizeReplayHistory` | Provider-specific replay rewrites after generic cleanup |
+      | 41 | `validateReplayTurns` | Strict replay-turn validation before the embedded runner |
+      | 42 | `onModelSelected` | Post-selection callback (e.g. telemetry) |
 
       Runtime fallback notes:
 
@@ -507,90 +505,6 @@ API key auth, and dynamic model resolution.
 
       For detailed descriptions and real-world examples, see [Internals: Provider Runtime Hooks](/plugins/architecture-internals#provider-runtime-hooks).
     </Accordion>
-
-    ### Classify provider errors
-
-    Use `classifyProviderError` when a provider has stable error codes, HTTP
-    statuses, or recovery hints that generic text matching cannot safely
-    understand. This keeps provider-specific policy in the provider plugin while
-    giving core one generic contract for billing, usage-cap, auth, rate-limit,
-    overload, and model errors.
-
-    Current legacy flow:
-
-    ```mermaid
-    flowchart TD
-      request["Provider request fails"] --> extract["Core extracts error text"]
-      extract --> overflow["matchesContextOverflowError?"]
-      extract --> legacy["classifyFailoverReason(ctx)"]
-      legacy --> reason["FailoverReason string"]
-      reason --> copy["Generic failover and user error copy"]
-    ```
-
-    Structured provider-error flow:
-
-    ```mermaid
-    flowchart TD
-      request["Provider request fails"] --> extract["Core extracts message, status, and code"]
-      extract --> structured["classifyProviderError(ctx)"]
-      structured --> descriptor["ProviderErrorDescriptor"]
-      descriptor --> reason["reason drives failover and generic copy"]
-      descriptor --> metadata["userMessage, action, retryAfterMs for UI surfaces"]
-      structured --> fallback["No match"]
-      fallback --> legacy["classifyFailoverReason(ctx)"]
-      legacy --> generic["Generic classifiers"]
-    ```
-
-    Prefer `openclaw/plugin-sdk/provider-errors` for declarative maps:
-
-    ```typescript
-    import { defineProviderErrorMap } from "openclaw/plugin-sdk/provider-errors";
-
-    const classifyKnownProviderError = defineProviderErrorMap([
-      {
-        codes: ["PROVIDER_QUOTA_EXHAUSTED"],
-        status: [402, 403],
-        reason: "billing",
-        userMessage: "Your provider quota has been exhausted.",
-        action: {
-          kind: "usage",
-          label: "Review usage",
-          url: "https://provider.example.com/usage",
-        },
-      },
-      {
-        codes: ["RATE_LIMIT_REACHED"],
-        status: 429,
-        reason: "rate_limit",
-        retryAfterMs: 30_000,
-      },
-    ]);
-
-    api.registerProvider({
-      id: "example-provider",
-      label: "Example Provider",
-      auth: [],
-      classifyProviderError: classifyKnownProviderError,
-      classifyFailoverReason: (ctx) => {
-        const classification = classifyKnownProviderError(ctx);
-        return typeof classification === "string" ? classification : classification?.reason;
-      },
-    });
-    ```
-
-    Backward compatibility rules:
-
-    - Existing plugins can keep `classifyFailoverReason`; OpenClaw still calls it
-      after `classifyProviderError`.
-    - New plugins should return `ProviderErrorDescriptor` from
-      `classifyProviderError` so future TUI, Control UI, and channel surfaces can
-      show provider-owned recovery copy without moving provider IDs into core.
-    - Provider plugins should match stable upstream fields such as `code`,
-      `status`, or documented error type before matching prose. Use
-      `messagePatterns` only when the provider does not expose a stable field.
-    - Core consumes `reason` today for failover and generic error formatting.
-      `userMessage`, `action`, and `retryAfterMs` are typed metadata for UI
-      surfaces that opt into structured provider errors.
 
   </Step>
 

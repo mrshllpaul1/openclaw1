@@ -17,8 +17,8 @@ import {
   getPluginRegistryState,
 } from "./runtime-state.js";
 import type {
-  ProviderPlugin,
   ProviderExtraParamsForTransportContext,
+  ProviderPlugin,
   ProviderPrepareExtraParamsContext,
   ProviderResolveAuthProfileIdContext,
   ProviderFollowupFallbackRouteContext,
