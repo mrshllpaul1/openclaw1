@@ -212,14 +212,14 @@ declare global {
 }
 
 function applyNativeControlAuth(host: SettingsHost) {
-  const nativeAuth = window.__OPENCLAW_NATIVE_CONTROL_AUTH__;
+  const nativeAuth = window["__OPENCLAW_NATIVE_CONTROL_AUTH__"];
   if (!nativeAuth) {
     return;
   }
   try {
-    delete window.__OPENCLAW_NATIVE_CONTROL_AUTH__;
+    delete window["__OPENCLAW_NATIVE_CONTROL_AUTH__"];
   } catch {
-    window.__OPENCLAW_NATIVE_CONTROL_AUTH__ = undefined;
+    window["__OPENCLAW_NATIVE_CONTROL_AUTH__"] = undefined;
   }
 
   const gatewayUrl = normalizeOptionalString(nativeAuth.gatewayUrl);
@@ -426,6 +426,8 @@ export async function refreshActiveTab(host: SettingsHost) {
       case "overview":
         await loadOverview(host);
         break;
+      case "activity":
+        break;
       case "channels":
         await loadChannelsTab(host);
         break;
@@ -491,7 +493,7 @@ export function inferBasePath() {
   if (typeof window === "undefined") {
     return "";
   }
-  const configured = window.__OPENCLAW_CONTROL_UI_BASE_PATH__;
+  const configured = window["__OPENCLAW_CONTROL_UI_BASE_PATH__"];
   const normalizedConfigured = normalizeOptionalString(configured);
   if (normalizedConfigured) {
     return normalizeBasePath(normalizedConfigured);
@@ -708,7 +710,11 @@ export function syncUrlWithTab(host: SettingsHost, tab: Tab, replace: boolean) {
   updateBrowserHistory(url, replace);
 }
 
-export function syncUrlWithSessionKey(_host: SettingsHost, sessionKey: string, replace: boolean) {
+export function syncUrlWithSessionKey(
+  _hostValue: SettingsHost,
+  sessionKey: string,
+  replace: boolean,
+) {
   const href = typeof window === "undefined" ? undefined : window.location?.href;
   if (!href) {
     return;
