@@ -19,6 +19,7 @@ struct ConfigSettings: View {
             self.detail
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .settingsDetailContent()
         .task {
             guard !self.hasLoaded else { return }
             guard !self.isPreview else { return }
@@ -106,7 +107,8 @@ extension ConfigSettings {
                 self.schemaUnavailableDetail
             }
         }
-        .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .layoutPriority(1)
     }
 
     private var emptyDetail: some View {
@@ -116,8 +118,8 @@ extension ConfigSettings {
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 18)
+        .padding(.horizontal, SettingsLayout.detailHorizontalPadding)
+        .padding(.vertical, SettingsLayout.detailVerticalPadding)
     }
 
     private var schemaUnavailableDetail: some View {
@@ -128,8 +130,8 @@ extension ConfigSettings {
                 .foregroundStyle(.secondary)
             self.actionRow
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 18)
+        .padding(.horizontal, SettingsLayout.detailHorizontalPadding)
+        .padding(.vertical, SettingsLayout.detailVerticalPadding)
     }
 
     private func sectionDetail(_ section: ConfigSection) -> some View {
@@ -152,8 +154,8 @@ extension ConfigSettings {
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 18)
+            .padding(.horizontal, SettingsLayout.detailHorizontalPadding)
+            .padding(.vertical, SettingsLayout.detailVerticalPadding)
             .groupBoxStyle(PlainSettingsGroupBoxStyle())
         }
     }
@@ -191,7 +193,8 @@ extension ConfigSettings {
             Button(self.store.isSavingConfig ? "Saving…" : "Save") {
                 Task { await self.store.saveConfigDraft() }
             }
-            .disabled(self.isNixMode || self.store.isSavingConfig || !self.store.configLoaded || !self.store.configDirty)
+            .disabled(self.isNixMode || self.store.isSavingConfig || !self.store.configLoaded || !self.store
+                .configDirty)
         }
         .buttonStyle(.bordered)
     }
@@ -324,7 +327,6 @@ extension ConfigSettings {
         }
     }
 
-    @ViewBuilder
     private func lookupChildrenList(_ node: ConfigSchemaLookupNode) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(node.children) { child in

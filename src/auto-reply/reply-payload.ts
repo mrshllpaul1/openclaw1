@@ -51,6 +51,8 @@ export type ReplyPayload = {
   isCompactionNotice?: boolean;
   /** Marks this payload as a model-fallback transition/recovery notice. */
   isFallbackNotice?: boolean;
+  /** Marks this payload as transient status, not assistant answer content. */
+  isStatusNotice?: boolean;
   /** Channel-specific payload data (per-channel envelope). */
   channelData?: Record<string, unknown>;
 };
@@ -59,6 +61,18 @@ export type ReplyPayloadTtsSupplement = {
   spokenText: string;
   visibleTextAlreadyDelivered?: boolean;
 };
+
+export const REPLY_MEDIA_FAILURE_WARNING = "⚠️ Media failed.";
+
+export function appendReplyMediaFailureWarning(text: string | undefined): string {
+  if (!text?.trim()) {
+    return REPLY_MEDIA_FAILURE_WARNING;
+  }
+  if (text.includes(REPLY_MEDIA_FAILURE_WARNING)) {
+    return text;
+  }
+  return `${text}\n${REPLY_MEDIA_FAILURE_WARNING}`;
+}
 
 function normalizeTtsSupplementSpokenText(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
@@ -151,6 +165,8 @@ export type ReplyPayloadMetadata = {
     idempotencyKey?: string;
   };
   beforeAgentRunBlocked?: boolean;
+  /** Warning synthesized from an observed tool error after the run produced assistant output. */
+  nonTerminalToolErrorWarning?: boolean;
 };
 
 const replyPayloadMetadata = new WeakMap<object, ReplyPayloadMetadata>();
@@ -177,4 +193,10 @@ export function markReplyPayloadForSourceSuppressionDelivery<T extends object>(p
   return setReplyPayloadMetadata(payload, {
     deliverDespiteSourceReplySuppression: true,
   });
+}
+
+export function isReplyPayloadStatusNotice(
+  payload: Pick<ReplyPayload, "isCompactionNotice" | "isFallbackNotice" | "isStatusNotice">,
+): boolean {
+  return Boolean(payload.isCompactionNotice || payload.isFallbackNotice || payload.isStatusNotice);
 }

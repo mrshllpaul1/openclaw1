@@ -15,7 +15,10 @@ import { privateFileStoreSync } from "../../infra/private-file-store.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { hasGlobalHooks } from "../../plugins/hook-runner-global.js";
 import { PluginApprovalResolutions } from "../../plugins/types.js";
+import { uniqueValues } from "../../shared/string-normalization.js";
+import { asBoolean } from "../../utils/boolean.js";
 import { runBeforeToolCallHook } from "../pi-tools.before-tool-call.js";
+import { stableStringify } from "../stable-stringify.js";
 import { normalizeToolName } from "../tool-policy.js";
 import { callGatewayTool } from "../tools/gateway.js";
 import { runAgentHarnessAfterToolCallHook } from "./hook-helpers.js";
@@ -77,6 +80,7 @@ export type NativeHookRelayRegistration = {
   sessionKey?: string;
   config?: OpenClawConfig;
   runId: string;
+  channelId?: string;
   allowedEvents: readonly NativeHookRelayEvent[];
   expiresAtMs: number;
   signal?: AbortSignal;
@@ -97,6 +101,7 @@ export type RegisterNativeHookRelayParams = {
   sessionKey?: string;
   config?: OpenClawConfig;
   runId: string;
+  channelId?: string;
   allowedEvents?: readonly NativeHookRelayEvent[];
   ttlMs?: number;
   command?: NativeHookRelayCommandOptions;
@@ -232,6 +237,10 @@ type NativeHookRelayBridgeRecord = {
 let nativeHookRelayPermissionApprovalRequester: NativeHookRelayPermissionApprovalRequester =
   requestNativeHookRelayPermissionApproval;
 
+const NATIVE_HOOK_TOOL_NAME_ALIASES: Record<string, string> = {
+  exec_command: "exec",
+};
+
 const nativeHookRelayProviderAdapters: Record<
   NativeHookRelayProvider,
   NativeHookRelayProviderAdapter
@@ -306,6 +315,7 @@ export function registerNativeHookRelay(
     ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
     ...(params.config ? { config: params.config } : {}),
     runId: params.runId,
+    ...(params.channelId ? { channelId: params.channelId } : {}),
     allowedEvents,
     expiresAtMs: Date.now() + normalizePositiveInteger(params.ttlMs, DEFAULT_RELAY_TTL_MS),
     ...(params.signal ? { signal: params.signal } : {}),
@@ -326,7 +336,7 @@ export function registerNativeHookRelay(
       }),
     renew: (ttlMs) => {
       const current = relays.get(relayId);
-      if (!current) {
+      if (current !== registration) {
         return;
       }
       const expiresAtMs = Date.now() + normalizePositiveInteger(ttlMs, DEFAULT_RELAY_TTL_MS);
@@ -337,12 +347,18 @@ export function registerNativeHookRelay(
         writeNativeHookRelayBridgeRecordForRegistration(current, bridge);
       }
     },
-    unregister: () => unregisterNativeHookRelay(relayId),
+    unregister: () => unregisterNativeHookRelay(relayId, registration),
   };
   return handle;
 }
 
-function unregisterNativeHookRelay(relayId: string): void {
+function unregisterNativeHookRelay(
+  relayId: string,
+  expectedRegistration?: NativeHookRelayRegistration,
+): void {
+  if (expectedRegistration && relays.get(relayId) !== expectedRegistration) {
+    return;
+  }
   unregisterNativeHookRelayBridge(relayId);
   relays.delete(relayId);
   removeNativeHookRelayInvocations(relayId);
@@ -414,8 +430,7 @@ export async function invokeNativeHookRelay(
     throw new Error("native hook relay not found");
   }
   if (Date.now() > registration.expiresAtMs) {
-    relays.delete(relayId);
-    removeNativeHookRelayInvocations(relayId);
+    unregisterNativeHookRelay(relayId, registration);
     throw new Error("native hook relay expired");
   }
   if (registration.provider !== provider) {
@@ -439,6 +454,23 @@ export async function invokeNativeHookRelay(
     invocation: normalized,
     adapter: getNativeHookRelayProviderAdapter(provider),
   });
+}
+
+export function hasNativeHookRelayInvocation(params: {
+  relayId: string;
+  event: NativeHookRelayEvent;
+  toolUseId?: string;
+}): boolean {
+  const toolUseId = params.toolUseId?.trim();
+  if (!toolUseId) {
+    return false;
+  }
+  return invocations.some(
+    (invocation) =>
+      invocation.relayId === params.relayId &&
+      invocation.event === params.event &&
+      invocation.toolUseId === toolUseId,
+  );
 }
 
 export async function invokeNativeHookRelayBridge(
@@ -526,9 +558,7 @@ function removeNativeHookRelayInvocations(relayId: string): void {
 function pruneExpiredNativeHookRelays(now = Date.now()): void {
   for (const [relayId, registration] of relays) {
     if (now > registration.expiresAtMs) {
-      relays.delete(relayId);
-      unregisterNativeHookRelayBridge(relayId);
-      removeNativeHookRelayInvocations(relayId);
+      unregisterNativeHookRelay(relayId, registration);
     }
   }
 }
@@ -905,10 +935,14 @@ async function runNativeHookRelayPreToolUse(params: {
 }): Promise<NativeHookRelayProcessResponse> {
   const toolName = normalizeNativeHookToolName(params.invocation.toolName);
   const toolInput = params.adapter.readToolInput(params.invocation.rawPayload);
+  const originalToolInputFingerprint = stableStringify(toolInput);
   const outcome = await runBeforeToolCallHook({
     toolName,
     params: toolInput,
     ...(params.invocation.toolUseId ? { toolCallId: params.invocation.toolUseId } : {}),
+    ...(readNativeHookRelayApprovalMode(params.invocation.rawPayload) === "report"
+      ? { approvalMode: "report" }
+      : {}),
     signal: params.registration.signal,
     ctx: {
       ...(params.registration.agentId ? { agentId: params.registration.agentId } : {}),
@@ -916,14 +950,20 @@ async function runNativeHookRelayPreToolUse(params: {
       ...(params.registration.sessionKey ? { sessionKey: params.registration.sessionKey } : {}),
       ...(params.registration.config ? { config: params.registration.config } : {}),
       runId: params.registration.runId,
+      ...(params.registration.channelId ? { channelId: params.registration.channelId } : {}),
       ...(params.invocation.cwd ? { cwd: params.invocation.cwd } : {}),
     },
   });
   if (outcome.blocked) {
     return params.adapter.renderPreToolUseBlockResponse(outcome.reason);
   }
-  // Codex PreToolUse supports block/allow, not argument mutation. If an
-  // OpenClaw plugin returns adjusted params here, we intentionally ignore them.
+  if (nativeHookRelayParamsWereRewritten(originalToolInputFingerprint, outcome.params)) {
+    // Codex app-server may continue with the original params when updatedInput
+    // is unsupported, so rewrites must fail closed here.
+    return params.adapter.renderPreToolUseBlockResponse(
+      "OpenClaw tool policy rewrote Codex app-server approval params; refusing original request.",
+    );
+  }
   return params.adapter.renderNoopResponse(params.invocation.event);
 }
 
@@ -942,6 +982,7 @@ async function runNativeHookRelayPostToolUse(params: {
     ...(params.registration.agentId ? { agentId: params.registration.agentId } : {}),
     sessionId: params.registration.sessionId,
     ...(params.registration.sessionKey ? { sessionKey: params.registration.sessionKey } : {}),
+    ...(params.registration.channelId ? { channelId: params.registration.channelId } : {}),
     startArgs: params.adapter.readToolInput(params.invocation.rawPayload),
     result: params.adapter.readToolResponse(params.invocation.rawPayload),
   });
@@ -1032,6 +1073,7 @@ async function runNativeHookRelayBeforeAgentFinalize(params: {
       sessionId: params.registration.sessionId,
       ...(params.registration.sessionKey ? { sessionKey: params.registration.sessionKey } : {}),
       runId: params.registration.runId,
+      ...(params.registration.channelId ? { channelId: params.registration.channelId } : {}),
       ...(params.invocation.cwd ? { workspaceDir: params.invocation.cwd } : {}),
       ...(params.invocation.model ? { modelId: params.invocation.model } : {}),
     },
@@ -1368,7 +1410,7 @@ function normalizeCodexHookMetadata(rawPayload: JsonValue): NativeHookRelayInvoc
   if (permissionMode) {
     metadata.permissionMode = permissionMode;
   }
-  const stopHookActive = readOptionalBoolean(payload.stop_hook_active);
+  const stopHookActive = asBoolean(payload.stop_hook_active);
   if (stopHookActive !== undefined) {
     metadata.stopHookActive = stopHookActive;
   }
@@ -1391,7 +1433,11 @@ function readCodexToolInput(rawPayload: JsonValue): Record<string, JsonValue> {
   const payload = isJsonObject(rawPayload) ? rawPayload : {};
   const toolInput = payload.tool_input;
   if (isJsonObject(toolInput)) {
-    return toolInput as Record<string, JsonValue>;
+    const toolName = readOptionalString(payload.tool_name);
+    return normalizeCodexToolInput(
+      normalizeNativeHookToolName(toolName),
+      toolInput as Record<string, JsonValue>,
+    );
   }
   if (toolInput === undefined) {
     return {};
@@ -1399,13 +1445,53 @@ function readCodexToolInput(rawPayload: JsonValue): Record<string, JsonValue> {
   return { value: toolInput as JsonValue };
 }
 
+function normalizeCodexToolInput(
+  toolName: string,
+  toolInput: Record<string, JsonValue>,
+): Record<string, JsonValue> {
+  const command = normalizeCodexCommand(toolInput.cmd);
+  if (toolName !== "exec" || command === undefined) {
+    return toolInput;
+  }
+  return {
+    ...toolInput,
+    command,
+  };
+}
+
+function normalizeCodexCommand(value: JsonValue | undefined): string | undefined {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (Array.isArray(value) && value.every((part): part is string => typeof part === "string")) {
+    return shellQuoteArgs(value);
+  }
+  return undefined;
+}
+
+function nativeHookRelayParamsWereRewritten(
+  originalFingerprint: string,
+  candidate: unknown,
+): boolean {
+  if (candidate === undefined) {
+    return false;
+  }
+  return stableStringify(candidate) !== originalFingerprint;
+}
+
 function readCodexToolResponse(rawPayload: JsonValue): unknown {
   const payload = isJsonObject(rawPayload) ? rawPayload : {};
   return payload.tool_response;
 }
 
+function readNativeHookRelayApprovalMode(rawPayload: JsonValue): "report" | undefined {
+  const payload = isJsonObject(rawPayload) ? rawPayload : {};
+  return payload.openclaw_approval_mode === "report" ? "report" : undefined;
+}
+
 function normalizeNativeHookToolName(toolName: string | undefined): string {
-  return normalizeToolName(toolName ?? "tool");
+  const normalized = normalizeToolName(toolName ?? "tool");
+  return NATIVE_HOOK_TOOL_NAME_ALIASES[normalized] ?? normalized;
 }
 
 async function requestNativeHookRelayPermissionApproval(
@@ -1600,7 +1686,7 @@ function normalizeAllowedEvents(
   if (!events?.length) {
     return NATIVE_HOOK_RELAY_EVENTS;
   }
-  return [...new Set(events)];
+  return uniqueValues(events);
 }
 
 function normalizePositiveInteger(value: number | undefined, fallback: number): number {
@@ -1651,10 +1737,6 @@ function readNonEmptyString(value: unknown, name: string): string {
 
 function readOptionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function readOptionalBoolean(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
 }
 
 function isJsonValue(value: unknown): value is JsonValue {
@@ -1740,7 +1822,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   }
 }
 
-export const __testing = {
+export const testing = {
   clearNativeHookRelaysForTests(): void {
     for (const relayId of relayBridges.keys()) {
       unregisterNativeHookRelayBridge(relayId);
@@ -1787,3 +1869,4 @@ export const __testing = {
     nativeHookRelayPermissionApprovalRequester = requester;
   },
 } as const;
+export { testing as __testing };

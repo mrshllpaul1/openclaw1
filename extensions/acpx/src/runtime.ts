@@ -19,7 +19,9 @@ import {
   type AcpRuntimeTurnResult,
 } from "acpx/runtime";
 import { redactSensitiveText } from "openclaw/plugin-sdk/security-runtime";
+import { normalizeStringEntries } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { AcpRuntimeError, type AcpRuntime, type AcpRuntimeErrorCode } from "../runtime-api.js";
+import { splitCommandParts } from "./command-line.js";
 import {
   createAcpxProcessLeaseId,
   hashAcpxProcessCommand,
@@ -50,6 +52,15 @@ type OpenClawRuntimeTurnInput = Parameters<NonNullable<AcpRuntime["startTurn"]>>
 type ResetAwareSessionStore = AcpSessionStore & {
   markFresh: (sessionKey: string) => void;
 };
+
+function withOpenClawManagedTurnTimeout<T extends object>(input: T): T & { timeoutMs: 0 } {
+  // OpenClaw owns ACP turn deadlines. acpx treats timeout after partial agent
+  // output as a completed turn, which can mark background work done early.
+  return {
+    ...input,
+    timeoutMs: 0,
+  };
+}
 
 type AcpxLaunchLeaseContext = {
   leaseId: string;
@@ -179,7 +190,7 @@ function selectCurrentSessionLease(params: {
   sessionKeys: string[];
   rootPid?: number;
 }): AcpxProcessLease | undefined {
-  const sessionKeys = new Set(params.sessionKeys.map((entry) => entry.trim()).filter(Boolean));
+  const sessionKeys = new Set(normalizeStringEntries(params.sessionKeys));
   const candidates = params.leases.filter((lease) => sessionKeys.has(lease.sessionKey));
   if (params.rootPid) {
     return candidates.find((lease) => lease.rootPid === params.rootPid);
@@ -332,53 +343,6 @@ function readAgentCommandFromRecord(record: AcpLoadedSessionRecord): string | un
 
 function readAgentPidFromRecord(record: AcpLoadedSessionRecord): number | undefined {
   return readRecordAgentPid(record);
-}
-
-function splitCommandParts(value: string): string[] {
-  const parts: string[] = [];
-  let current = "";
-  let quote: "'" | '"' | null = null;
-  let escaping = false;
-
-  for (const ch of value) {
-    if (escaping) {
-      current += ch;
-      escaping = false;
-      continue;
-    }
-    if (ch === "\\" && quote !== "'") {
-      escaping = true;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current) {
-        parts.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += ch;
-  }
-
-  if (escaping) {
-    current += "\\";
-  }
-  if (current) {
-    parts.push(current);
-  }
-  return parts;
 }
 
 function basename(value: string): string {
@@ -989,7 +953,7 @@ export class AcpxRuntime implements AcpRuntime {
     const command = await this.resolveCommandForHandle(input.handle);
     const delegate = await this.resolveDelegateForHandle(input.handle);
     try {
-      for await (const event of delegate.runTurn(input)) {
+      for await (const event of delegate.runTurn(withOpenClawManagedTurnTimeout(input))) {
         if (
           event.type !== "error" ||
           !isCodexAcpCommand(command) ||
@@ -1035,7 +999,7 @@ export class AcpxRuntime implements AcpRuntime {
       try {
         return {
           command,
-          turn: delegate.startTurn(input),
+          turn: delegate.startTurn(withOpenClawManagedTurnTimeout(input)),
         };
       } catch (error) {
         if (!isCodexAcpCommand(command) || !isGenericInternalAcpError(error)) {
@@ -1239,7 +1203,7 @@ export {
   encodeAcpxRuntimeHandleState,
 };
 
-export const __testing = {
+export const testing = {
   appendCodexAcpConfigOverrides,
   assertSupportedRuntimeSessionMode,
   codexAcpSessionModelId,
@@ -1249,3 +1213,4 @@ export const __testing = {
 };
 
 export type { AcpAgentRegistry, AcpRuntimeOptions, AcpSessionRecord, AcpSessionStore };
+export { testing as __testing };
