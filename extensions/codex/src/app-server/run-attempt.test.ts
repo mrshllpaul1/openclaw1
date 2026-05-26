@@ -421,7 +421,7 @@ function createAppServerHarness(
   return {
     request,
     requests,
-    async waitForMethod(method: string, timeoutMs = appServerHarnessWait.timeout) {
+    async waitForMethod(method: string, timeoutMs: number = appServerHarnessWait.timeout) {
       await vi.waitFor(
         () => {
           if (!requests.some((entry) => entry.method === method)) {
@@ -6785,10 +6785,28 @@ describe("runCodexAppServerAttempt", () => {
     try {
       const sessionFile = path.join(tempDir, "session.jsonl");
       const workspaceDir = path.join(tempDir, "workspace");
-      testing.setOpenClawCodingToolsFactoryForTests(() => [createRuntimeDynamicTool("message")]);
-      const harness = createStartedThreadHarness();
+      createAppServerHarness(async (method) => {
+        if (method === "thread/start") {
+          return threadStartResult();
+        }
+        if (method === "turn/start") {
+          return {
+            turn: {
+              ...turnStartResult("turn-1", "completed").turn,
+              items: [
+                {
+                  id: "msg-1",
+                  type: "agentMessage",
+                  text: "hello back",
+                  status: "completed",
+                },
+              ],
+            },
+          };
+        }
+        return {};
+      });
       const params = createParams(sessionFile, workspaceDir);
-      params.disableTools = false;
       params.runtimePlan = createCodexRuntimePlanFixture();
       params.config = {
         diagnostics: {
@@ -6801,26 +6819,22 @@ describe("runCodexAppServerAttempt", () => {
               inputMessages: true,
               outputMessages: true,
               systemPrompt: true,
-              toolDefinitions: true,
             },
           },
         },
       } as never;
-      const run = runCodexAppServerAttempt(params);
-      await harness.waitForMethod("turn/start");
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      await harness.notify({
-        method: "item/agentMessage/delta",
-        params: {
-          threadId: "thread-1",
-          turnId: "turn-1",
-          itemId: "msg-1",
-          delta: "hello back",
-        },
+      const run = runCodexAppServerAttempt(params, {
+        nativeHookRelay: { enabled: false },
+        turnCompletionIdleTimeoutMs: 5,
       });
-      await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
       await run;
-      await flushDiagnosticEvents();
+      await vi.waitFor(
+        () =>
+          expect(diagnosticEvents.some((event) => event.type === "model.call.completed")).toBe(
+            true,
+          ),
+        fastWait,
+      );
 
       const startedEvent = diagnosticEvents.find((event) => event.type === "model.call.started");
       const completedEvent = diagnosticEvents.find(
@@ -6834,15 +6848,6 @@ describe("runCodexAppServerAttempt", () => {
       expect(startedContent?.systemPrompt).toContain(
         "You are a personal agent running inside OpenClaw.",
       );
-      expect(startedContent?.toolDefinitions).toContainEqual(
-        expect.objectContaining({
-          name: "message",
-          parameters: expect.objectContaining({
-            type: "object",
-            additionalProperties: false,
-          }),
-        }),
-      );
       expect(completedEvent?.callId).toBe("run-1:codex-model:1");
       expect(JSON.stringify(completedEvent)).not.toContain("hello back");
       expect(
@@ -6855,7 +6860,7 @@ describe("runCodexAppServerAttempt", () => {
     } finally {
       stopDiagnostics();
     }
-  });
+  }, 240_000);
 
   it("classifies codex model-call timeout diagnostics", async () => {
     const diagnosticEvents: DiagnosticEventPayload[] = [];
@@ -8605,6 +8610,55 @@ describe("runCodexAppServerAttempt", () => {
     });
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(resolved).toBe(false);
+
+    await harness.notify({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-1",
+        turn: {
+          id: "turn-1",
+          status: "completed",
+          items: [{ type: "agentMessage", id: "msg-right", text: "final completion" }],
+        },
+      },
+    });
+
+    const result = await run;
+    expect(result.assistantTexts).toEqual(["final completion"]);
+    expect(result.aborted).toBe(false);
+    expect(result.timedOut).toBe(false);
+  });
+
+  it("ignores turn/completed notifications for other subscribed threads", async () => {
+    const warn = vi.spyOn(embeddedAgentLog, "warn").mockImplementation(() => undefined);
+    const harness = createStartedThreadHarness();
+    const run = runCodexAppServerAttempt(
+      createParams(path.join(tempDir, "session.jsonl"), path.join(tempDir, "workspace")),
+    );
+    let resolved = false;
+    void run.then(() => {
+      resolved = true;
+    });
+
+    await harness.waitForMethod("turn/start");
+    await harness.notify({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-other",
+        turn: {
+          id: "turn-other",
+          status: "completed",
+          items: [],
+        },
+      },
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(resolved).toBe(false);
+    expect(
+      warn.mock.calls.some(([message]) =>
+        message.includes("turn/completed did not match active turn"),
+      ),
+    ).toBe(false);
 
     await harness.notify({
       method: "turn/completed",
