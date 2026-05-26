@@ -560,7 +560,9 @@ export function loadSessionStore(
                   ),
                 );
               }
-              if (!hasAtLeastOneSessionEntry(tmpParsed)) continue;
+              if (!hasAtLeastOneSessionEntry(tmpParsed)) {
+                continue;
+              }
               store = tmpParsed;
               serializedFromDisk = JSON.stringify(store, null, 2);
               log.info("self-healed session store from backup/tmp", {
