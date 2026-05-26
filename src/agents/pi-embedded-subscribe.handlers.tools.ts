@@ -75,6 +75,19 @@ const beforeToolCallModuleLoader = createLazyImportLoader<BeforeToolCallModule>(
 const LIVE_EXEC_OUTPUT_MAX_CHARS = 8000;
 const LIVE_EXEC_UPDATE_MIN_INTERVAL_MS = 250;
 
+/**
+ * Non-exec tools whose `partialResult` first-text-block is contractually safe
+ * to surface as channel-visible `progressText`. Each entry is a promise from
+ * the tool's `onUpdate` callsite that the emitted text is host-class only —
+ * no full URL with path/query, no request/response body bytes, no headers
+ * (cookies / auth / set-cookie), no raw tool args beyond a safe summary.
+ *
+ * Adding a tool here requires auditing its `onUpdate` emit sites. See
+ * `src/agents/tools/web-fetch.ts` `emitWebFetchProgressSafely` for the
+ * reference single-shot contract.
+ */
+const NON_EXEC_PROGRESS_SAFE_TOOLS: ReadonlySet<string> = new Set(["web_fetch"]);
+
 function isMiddlewareToolResultError(result: unknown): boolean {
   if (!result || typeof result !== "object") {
     return false;
@@ -258,6 +271,21 @@ function extractExecOutput(result: unknown): string | undefined {
 function extractLiveExecOutput(result: unknown): string | undefined {
   const output = extractExecOutput(result);
   return typeof output === "string" ? truncateLiveExecOutput(output) : undefined;
+}
+
+/**
+ * Extract a safe progress string from an allow-listed non-exec `partialResult`.
+ * Caller MUST gate on `NON_EXEC_PROGRESS_SAFE_TOOLS` before calling; this
+ * helper does no semantic filtering. The same `LIVE_EXEC_OUTPUT_MAX_CHARS`
+ * cap is applied so a misbehaving tool cannot flush a large body into a
+ * channel progress draft.
+ */
+function extractLiveNonExecProgressText(result: unknown): string | undefined {
+  const text = extractToolResultText(result);
+  if (typeof text !== "string" || text.length === 0) {
+    return undefined;
+  }
+  return truncateLiveExecOutput(text);
 }
 
 function shouldEmitLiveExecUpdate(ctx: ToolHandlerContext, toolCallId: string): boolean {
@@ -948,6 +976,17 @@ export function handleToolExecutionUpdate(
       },
     });
   }
+  // Allow-listed non-exec tools surface their first text content block as
+  // channel-visible `progressText`. Channel renderers already consume this
+  // field for exec command output via `kind:"command"`; we reuse the same
+  // contract for the existing `kind:"tool"` item, which keeps channel-side
+  // code untouched. Non-allow-listed non-exec tools never populate this
+  // field — their `partialResult` may carry URLs, bodies, or tokens that
+  // must not leak into a draft.
+  const nonExecProgressText =
+    !isExecTool && NON_EXEC_PROGRESS_SAFE_TOOLS.has(toolName)
+      ? extractLiveNonExecProgressText(sanitized)
+      : undefined;
   const itemData: AgentItemEventData = {
     itemId: buildToolItemId(toolCallId),
     phase: "update",
@@ -957,6 +996,7 @@ export function handleToolExecutionUpdate(
     name: toolName,
     meta: ctx.state.toolMetaById.get(toolCallId)?.meta,
     toolCallId,
+    ...(nonExecProgressText ? { progressText: nonExecProgressText } : {}),
   };
   emitTrackedItemEvent(ctx, itemData);
   void ctx.params.onAgentEvent?.({
