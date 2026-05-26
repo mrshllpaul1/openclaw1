@@ -93,6 +93,20 @@ function matchesProviderLiteralId(provider: ProviderPlugin, providerId: string):
   return !!normalized && normalizeLowercaseStringOrEmpty(provider.id) === normalized;
 }
 
+function matchesProviderRuntimeLookup(params: {
+  plugin: ProviderPlugin;
+  provider: string;
+  apiOwnerHint?: string;
+}): boolean {
+  if (params.apiOwnerHint) {
+    return (
+      matchesProviderLiteralId(params.plugin, params.provider) ||
+      matchesProviderId(params.plugin, params.apiOwnerHint)
+    );
+  }
+  return matchesProviderId(params.plugin, params.provider);
+}
+
 function findProviderRuntimePluginInLoadedRegistries(params: {
   lookup: ProviderRuntimePluginLookupParams;
   apiOwnerHint?: string;
@@ -138,15 +152,13 @@ function findProviderRuntimePluginInRegistry(params: {
 }): ProviderPlugin | undefined {
   return params.registry.providers
     .map((entry) => Object.assign({}, entry.provider, { pluginId: entry.pluginId }))
-    .find((plugin) => {
-      if (params.apiOwnerHint) {
-        return (
-          matchesProviderLiteralId(plugin, params.provider) ||
-          matchesProviderId(plugin, params.apiOwnerHint)
-        );
-      }
-      return matchesProviderId(plugin, params.provider);
-    });
+    .find((plugin) =>
+      matchesProviderRuntimeLookup({
+        plugin,
+        provider: params.provider,
+        apiOwnerHint: params.apiOwnerHint,
+      }),
+    );
 }
 
 export function resolveProviderPluginsForHooks(params: {
@@ -232,13 +244,11 @@ export function resolveProviderRuntimePlugin(
         bundledProviderAllowlistCompat: params.bundledProviderAllowlistCompat,
         bundledProviderVitestCompat: params.bundledProviderVitestCompat,
       }).find((plugin) => {
-        if (apiOwnerHint) {
-          return (
-            matchesProviderLiteralId(plugin, params.provider) ||
-            matchesProviderId(plugin, apiOwnerHint)
-          );
-        }
-        return matchesProviderId(plugin, params.provider);
+        return matchesProviderRuntimeLookup({
+          plugin,
+          provider: params.provider,
+          apiOwnerHint,
+        });
       }) ?? null
     );
   };
@@ -282,13 +292,23 @@ export function resolveProviderHookPlugin(params: {
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
 }): ProviderPlugin | undefined {
+  const apiOwnerHint = resolveProviderConfigApiOwnerHint({
+    provider: params.provider,
+    config: params.config,
+  });
   return (
     resolveProviderRuntimePlugin(params) ??
     resolveProviderPluginsForHooks({
       config: params.config,
       workspaceDir: params.workspaceDir,
       env: params.env,
-    }).find((candidate) => matchesProviderId(candidate, params.provider))
+    }).find((candidate) =>
+      matchesProviderRuntimeLookup({
+        plugin: candidate,
+        provider: params.provider,
+        apiOwnerHint,
+      }),
+    )
   );
 }
 

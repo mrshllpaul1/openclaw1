@@ -1,6 +1,8 @@
 import { createRequire } from "node:module";
 import { normalizeProviderId } from "../agents/provider-id.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
+import { resolveProviderConfigApiOwnerHint } from "./provider-config-owner.js";
 import { getPluginRegistryState } from "./runtime-state.js";
 import type {
   ProviderErrorClassification,
@@ -73,8 +75,28 @@ function matchesProviderId(provider: ProviderPlugin, providerId: string): boolea
   );
 }
 
+function matchesProviderLiteralId(provider: ProviderPlugin, providerId: string): boolean {
+  const normalized = normalizeLowercaseStringOrEmpty(providerId);
+  return !!normalized && normalizeLowercaseStringOrEmpty(provider.id) === normalized;
+}
+
+function matchesProviderErrorPlugin(params: {
+  provider: ProviderPlugin;
+  providerId: string;
+  apiOwnerHint?: string;
+}): boolean {
+  if (params.apiOwnerHint) {
+    return (
+      matchesProviderLiteralId(params.provider, params.providerId) ||
+      matchesProviderId(params.provider, params.apiOwnerHint)
+    );
+  }
+  return matchesProviderId(params.provider, params.providerId);
+}
+
 function resolveLoadedProviderErrorPlugins(params: {
   provider?: string;
+  config?: OpenClawConfig;
   workspaceDir?: string;
 }): ProviderPlugin[] {
   const state = getPluginRegistryState();
@@ -87,9 +109,20 @@ function resolveLoadedProviderErrorPlugins(params: {
   const providers = state.activeRegistry.providers.map((entry) =>
     Object.assign({}, entry.provider, { pluginId: entry.pluginId }),
   );
-  return params.provider
-    ? providers.filter((provider) => matchesProviderId(provider, params.provider!))
-    : providers;
+  if (!params.provider) {
+    return providers;
+  }
+  const apiOwnerHint = resolveProviderConfigApiOwnerHint({
+    provider: params.provider,
+    config: params.config,
+  });
+  return providers.filter((provider) =>
+    matchesProviderErrorPlugin({
+      provider,
+      providerId: params.provider!,
+      apiOwnerHint,
+    }),
+  );
 }
 
 function resolveProviderErrorPlugins(params: {
