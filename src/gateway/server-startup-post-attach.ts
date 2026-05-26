@@ -613,6 +613,13 @@ export async function startGatewaySidecars(params: {
               sessionsDir,
               cleanedLocks: result.cleaned,
             });
+          } else if (result.locks.length > 0) {
+            const { markCrashedMainSessionsFromRemainingLocks } =
+              await import("../agents/main-session-restart-recovery.js");
+            await markCrashedMainSessionsFromRemainingLocks({
+              sessionsDir,
+              remainingLocks: result.locks,
+            });
           }
         }
       } catch (err) {
