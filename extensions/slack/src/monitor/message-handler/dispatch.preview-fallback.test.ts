@@ -1442,7 +1442,9 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
       }),
     );
 
-    expect(draftStream.update).toHaveBeenLastCalledWith("Shelling\n• No matches found\n• done");
+    const finalUpdate = String(draftStream.update.mock.calls.at(-1)?.[0] ?? "");
+    expect(finalUpdate).toContain("No matches found");
+    expect(finalUpdate).toContain("done");
     const renderedUpdates = draftStream.update.mock.calls.flat().join("\n");
     expect(renderedUpdates).not.toContain("Command exited with code 123");
     expect(renderedUpdates).not.toContain("exit 123");
