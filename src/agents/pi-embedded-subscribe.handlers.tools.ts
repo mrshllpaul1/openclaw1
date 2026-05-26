@@ -1280,6 +1280,8 @@ export async function handleToolExecutionEnd(
         aggregated: execDetails && "aggregated" in execDetails ? execDetails.aggregated : undefined,
       });
       const statusLabel = execOutcomeStatusLabel(outcomeClassification);
+      const visibleCommandSummary =
+        outcomeClassification === "benign_no_result" ? statusLabel : output;
       emitTrackedItemEvent(ctx, {
         itemId: commandItemId,
         phase: "end",
@@ -1291,7 +1293,7 @@ export async function handleToolExecutionEnd(
         toolCallId,
         startedAt: startData?.startTime,
         endedAt,
-        ...(output ? { summary: output } : {}),
+        ...(visibleCommandSummary ? { summary: visibleCommandSummary } : {}),
         ...(isToolError && extractToolErrorMessage(sanitizedResult)
           ? { error: extractToolErrorMessage(sanitizedResult) }
           : {}),

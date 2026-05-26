@@ -1408,13 +1408,22 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
     expect(draftStream.update.mock.calls.flat().join("\n")).not.toContain("pnpm test");
   });
 
-  it("renders benign Slack command no-results without exit-code failure wording", async () => {
+  it("renders benign Slack command no-results when item and command-output events both arrive", async () => {
     const draftStream = createDraftStreamStub();
     createSlackDraftStreamMock.mockReturnValueOnce(draftStream);
     mockedSlackStreamingMode = "progress";
     mockedSlackDraftMode = "status_final";
     mockedDispatchSequence = [];
     mockedReplyOptionEvents = [
+      {
+        kind: "item",
+        itemKind: "command",
+        phase: "end",
+        name: "exec",
+        status: "completed",
+        title: "command find docs -name '*.md' -print0 | xargs -0 rg 'missing phrase'",
+        summary: "No matches found",
+      },
       {
         kind: "command",
         phase: "end",
@@ -1435,6 +1444,7 @@ describe("dispatchPreparedSlackMessage preview fallback", () => {
 
     expect(draftStream.update).toHaveBeenLastCalledWith("Shelling\n• No matches found\n• done");
     const renderedUpdates = draftStream.update.mock.calls.flat().join("\n");
+    expect(renderedUpdates).not.toContain("Command exited with code 123");
     expect(renderedUpdates).not.toContain("exit 123");
     expect(renderedUpdates).not.toContain("failed");
   });
