@@ -1417,11 +1417,11 @@ describe("provider-runtime", () => {
         label: "Demo Provider",
         auth: [],
         classifyProviderError: ({ code }) =>
-          code === "ACCOUNT_SPEND_LIMIT"
+          code === "PROVIDER_QUOTA_EXHAUSTED"
             ? {
                 reason: "billing",
                 code,
-                userMessage: "Your provider account has reached its spending limit.",
+                userMessage: "Your provider quota has been exhausted.",
                 action: {
                   kind: "usage",
                   label: "Review usage",
@@ -1437,13 +1437,13 @@ describe("provider-runtime", () => {
       provider: "demo-provider",
       errorMessage: "Forbidden",
       status: 403,
-      code: "ACCOUNT_SPEND_LIMIT",
+      code: "PROVIDER_QUOTA_EXHAUSTED",
     };
 
     expect(classifyProviderErrorWithPlugin({ provider: "demo-provider", context })).toEqual({
       reason: "billing",
-      code: "ACCOUNT_SPEND_LIMIT",
-      userMessage: "Your provider account has reached its spending limit.",
+      code: "PROVIDER_QUOTA_EXHAUSTED",
+      userMessage: "Your provider quota has been exhausted.",
       action: {
         kind: "usage",
         label: "Review usage",

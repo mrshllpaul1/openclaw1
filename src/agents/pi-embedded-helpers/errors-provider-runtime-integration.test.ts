@@ -3,6 +3,7 @@ import { testing as providerRuntimeTesting } from "../../plugins/provider-runtim
 import { createEmptyPluginRegistry } from "../../plugins/registry.js";
 import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../../plugins/runtime.js";
 import type { ProviderPlugin } from "../../plugins/types.js";
+import { resolveFailoverReasonFromError } from "../failover-error.js";
 import { classifyFailoverSignal, classifyProviderRuntimeFailureKind } from "./errors.js";
 
 function installProviderPlugin(provider: ProviderPlugin) {
@@ -36,11 +37,11 @@ describe("classifyFailoverSignal provider runtime integration", () => {
       label: "Demo Provider",
       auth: [],
       classifyProviderError: ({ code }) => {
-        if (code === "ACCOUNT_SPEND_LIMIT") {
+        if (code === "PROVIDER_QUOTA_EXHAUSTED") {
           return {
             reason: "billing",
             code,
-            userMessage: "Your provider account has reached its spending limit.",
+            userMessage: "Your provider quota has been exhausted.",
             action: {
               kind: "usage",
               label: "Review usage",
@@ -58,7 +59,7 @@ describe("classifyFailoverSignal provider runtime integration", () => {
       classifyFailoverSignal({
         provider: "demo-provider",
         status: 403,
-        code: "ACCOUNT_SPEND_LIMIT",
+        code: "PROVIDER_QUOTA_EXHAUSTED",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "billing" });
@@ -66,7 +67,7 @@ describe("classifyFailoverSignal provider runtime integration", () => {
       classifyFailoverSignal({
         provider: "demo-provider",
         status: 429,
-        code: "ACCOUNT_SPEND_LIMIT",
+        code: "PROVIDER_QUOTA_EXHAUSTED",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "rate_limit" });
@@ -90,7 +91,7 @@ describe("classifyFailoverSignal provider runtime integration", () => {
       classifyFailoverSignal({
         provider: "openai",
         status: 403,
-        code: "ACCOUNT_SPEND_LIMIT",
+        code: "PROVIDER_QUOTA_EXHAUSTED",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "auth" });
@@ -108,5 +109,33 @@ describe("classifyFailoverSignal provider runtime integration", () => {
         message: "ValidationException: deprecated temperature",
       }),
     ).toBe("schema");
+  });
+
+  it("uses nested provider error types from structured wrapper payloads", () => {
+    installProviderPlugin({
+      id: "demo-provider",
+      label: "Demo Provider",
+      auth: [],
+      classifyProviderError: ({ errorType }) =>
+        errorType === "PROVIDER_QUOTA_EXHAUSTED"
+          ? {
+              reason: "billing",
+              code: errorType,
+              userMessage: "Your provider quota has been exhausted.",
+            }
+          : undefined,
+    });
+
+    expect(
+      resolveFailoverReasonFromError({
+        provider: "demo-provider",
+        status: 403,
+        type: "error",
+        error: {
+          type: "PROVIDER_QUOTA_EXHAUSTED",
+          message: "Forbidden",
+        },
+      }),
+    ).toBe("billing");
   });
 });

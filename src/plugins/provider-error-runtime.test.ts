@@ -40,7 +40,7 @@ describe("provider-error-runtime", () => {
         label: "Demo Provider",
         auth: [],
         classifyProviderError: ({ code }) =>
-          code === "ACCOUNT_SPEND_LIMIT" ? { reason: "billing", code } : undefined,
+          code === "PROVIDER_QUOTA_EXHAUSTED" ? { reason: "billing", code } : undefined,
       },
     });
     setActivePluginRegistry(registry, "provider-error-runtime-test");
@@ -52,12 +52,12 @@ describe("provider-error-runtime", () => {
           provider: "demo-provider",
           errorMessage: "Forbidden",
           status: 403,
-          code: "ACCOUNT_SPEND_LIMIT",
+          code: "PROVIDER_QUOTA_EXHAUSTED",
         },
       }),
     ).toEqual({
       reason: "billing",
-      code: "ACCOUNT_SPEND_LIMIT",
+      code: "PROVIDER_QUOTA_EXHAUSTED",
     });
   });
 

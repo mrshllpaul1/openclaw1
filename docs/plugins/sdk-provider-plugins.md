@@ -548,10 +548,10 @@ API key auth, and dynamic model resolution.
 
     const classifyKnownProviderError = defineProviderErrorMap([
       {
-        codes: ["ACCOUNT_SPEND_LIMIT"],
+        codes: ["PROVIDER_QUOTA_EXHAUSTED"],
         status: [402, 403],
         reason: "billing",
-        userMessage: "Your provider account has reached its usage or spending limit.",
+        userMessage: "Your provider quota has been exhausted.",
         action: {
           kind: "usage",
           label: "Review usage",

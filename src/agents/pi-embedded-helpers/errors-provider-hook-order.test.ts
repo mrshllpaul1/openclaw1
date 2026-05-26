@@ -26,7 +26,7 @@ describe("classifyFailoverSignal provider hook ordering", () => {
       classifyFailoverSignal({
         provider: "demo-provider",
         status: 429,
-        code: "ACCOUNT_SPEND_LIMIT",
+        code: "PROVIDER_QUOTA_EXHAUSTED",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "rate_limit" });
@@ -39,7 +39,7 @@ describe("classifyFailoverSignal provider hook ordering", () => {
       classifyFailoverSignal({
         provider: "demo-provider",
         status: 403,
-        code: "ACCOUNT_SPEND_LIMIT",
+        code: "PROVIDER_QUOTA_EXHAUSTED",
         message: "Forbidden",
       }),
     ).toEqual({ kind: "reason", reason: "billing" });
@@ -55,6 +55,21 @@ describe("classifyFailoverSignal provider hook ordering", () => {
     ).toBe("rate_limit");
   });
 
+  it("passes status-only HTTP failures through provider plugin classifications", () => {
+    providerErrorPatternMocks.classifyProviderPluginError.mockReturnValue("rate_limit");
+
+    expect(
+      classifyFailoverReasonFromHttpStatus(402, undefined, {
+        provider: "demo-provider",
+      }),
+    ).toBe("rate_limit");
+    expect(providerErrorPatternMocks.classifyProviderPluginError).toHaveBeenCalledWith({
+      errorMessage: "",
+      provider: "demo-provider",
+      status: 402,
+    });
+  });
+
   it("lets structured provider signals disambiguate overflow-looking prose", () => {
     providerErrorPatternMocks.classifyProviderPluginError.mockReturnValue("billing");
 
@@ -62,8 +77,8 @@ describe("classifyFailoverSignal provider hook ordering", () => {
       classifyFailoverSignal({
         provider: "demo-provider",
         status: 403,
-        code: "ACCOUNT_SPEND_LIMIT",
-        message: "Request exceeds the token window because the account spend limit was reached.",
+        code: "PROVIDER_QUOTA_EXHAUSTED",
+        message: "Request exceeds the token window because the provider quota was exhausted.",
       }),
     ).toEqual({ kind: "reason", reason: "billing" });
   });
@@ -75,7 +90,7 @@ describe("classifyFailoverSignal provider hook ordering", () => {
       classifyFailoverSignal({
         provider: "demo",
         code: "RATE_LIMIT",
-        message: "ACCOUNT_SPEND_LIMIT",
+        message: "PROVIDER_QUOTA_EXHAUSTED",
       }),
     ).toEqual({ kind: "reason", reason: "rate_limit" });
   });

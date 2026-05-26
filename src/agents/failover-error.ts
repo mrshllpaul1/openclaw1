@@ -177,15 +177,18 @@ function readDirectErrorType(err: unknown): string | undefined {
     const trimmed = directType.trim();
     return trimmed ? trimmed : undefined;
   }
-  const type = (err as { type?: unknown }).type;
-  if (typeof type === "string") {
-    const trimmed = type.trim();
-    return trimmed ? trimmed : undefined;
-  }
   const detailType = (err as { detail?: { type?: unknown } }).detail?.type;
   if (typeof detailType === "string") {
     const trimmed = detailType.trim();
     return trimmed ? trimmed : undefined;
+  }
+  const type = (err as { type?: unknown }).type;
+  if (typeof type === "string") {
+    const trimmed = type.trim();
+    if (!trimmed || /^(?:error|exception)$/i.test(trimmed)) {
+      return undefined;
+    }
+    return trimmed;
   }
   return undefined;
 }

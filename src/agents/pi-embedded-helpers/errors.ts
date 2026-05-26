@@ -639,14 +639,13 @@ export function classifyFailoverReasonFromHttpStatus(
         includeProviderPluginHooks: Boolean(opts?.provider),
       })
     : null;
-  const providerPluginReason =
-    opts?.provider && message
-      ? classifyProviderPluginError({
-          errorMessage: message,
-          provider: opts.provider,
-          status,
-        })
-      : null;
+  const providerPluginReason = opts?.provider
+    ? classifyProviderPluginError({
+        errorMessage: message ?? "",
+        provider: opts.provider,
+        status,
+      })
+    : null;
   const providerPluginClassification = providerPluginReason
     ? toReasonClassification(providerPluginReason)
     : null;

@@ -7,7 +7,9 @@ import {
 
 describe("provider error map helpers", () => {
   it("normalizes provider error codes", () => {
-    expect(normalizeProviderErrorCodeSignal(" account-spend-limit ")).toBe("ACCOUNT_SPEND_LIMIT");
+    expect(normalizeProviderErrorCodeSignal(" provider-quota-exhausted ")).toBe(
+      "PROVIDER_QUOTA_EXHAUSTED",
+    );
     expect(normalizeProviderErrorCodeSignal("rate.limit/reached")).toBe("RATE_LIMIT_REACHED");
     expect(normalizeProviderErrorCodeSignal(" ")).toBeUndefined();
   });
@@ -15,9 +17,9 @@ describe("provider error map helpers", () => {
   it("maps direct provider codes to structured descriptors", () => {
     const classifyProviderError = defineProviderErrorMap([
       {
-        codes: ["ACCOUNT_SPEND_LIMIT"],
+        codes: ["PROVIDER_QUOTA_EXHAUSTED"],
         reason: "billing",
-        userMessage: "Your provider account has reached its spending limit.",
+        userMessage: "Your provider quota has been exhausted.",
         action: {
           kind: "usage",
           label: "Review usage",
@@ -31,13 +33,13 @@ describe("provider error map helpers", () => {
         provider: "demo-provider",
         errorMessage: "Forbidden",
         status: 403,
-        code: "ACCOUNT_SPEND_LIMIT",
+        code: "PROVIDER_QUOTA_EXHAUSTED",
       }),
     ).toEqual({
       reason: "billing",
       status: 403,
-      code: "ACCOUNT_SPEND_LIMIT",
-      userMessage: "Your provider account has reached its spending limit.",
+      code: "PROVIDER_QUOTA_EXHAUSTED",
+      userMessage: "Your provider quota has been exhausted.",
       action: {
         kind: "usage",
         label: "Review usage",
@@ -49,7 +51,7 @@ describe("provider error map helpers", () => {
   it("detects provider codes embedded in JSON error text without substring matches", () => {
     const entries = [
       {
-        codes: ["ACCOUNT_SPEND_LIMIT"],
+        codes: ["PROVIDER_QUOTA_EXHAUSTED"],
         reason: "billing",
       },
     ] as const;
@@ -57,7 +59,8 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: '{"error":{"code":"ACCOUNT_SPEND_LIMIT","message":"Usage cap reached"}}',
+          errorMessage:
+            '{"error":{"code":"PROVIDER_QUOTA_EXHAUSTED","message":"Usage cap reached"}}',
         },
         entries,
       )?.reason,
@@ -65,7 +68,8 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: '{"error":{"code":"ACCOUNT_SPEND_LIMITED","message":"Different code"}}',
+          errorMessage:
+            '{"error":{"code":"PROVIDER_QUOTA_EXHAUSTED_EXTRA","message":"Different code"}}',
         },
         entries,
       ),
@@ -73,7 +77,7 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: "This is not an ACCOUNT_SPEND_LIMIT problem.",
+          errorMessage: "This is not a PROVIDER_QUOTA_EXHAUSTED problem.",
         },
         entries,
       ),
@@ -81,34 +85,35 @@ describe("provider error map helpers", () => {
     expect(
       classifyProviderErrorFromMap(
         {
-          errorMessage: '{"error":{"code":"ACCOUNT_SPEND_LIMIT","message":"Usage cap reached"}}',
+          errorMessage:
+            '{"error":{"code":"PROVIDER_QUOTA_EXHAUSTED","message":"Usage cap reached"}}',
           code: "ERR_BAD_REQUEST",
         },
         entries,
       ),
     ).toEqual({
       reason: "billing",
-      code: "ACCOUNT_SPEND_LIMIT",
+      code: "PROVIDER_QUOTA_EXHAUSTED",
     });
   });
 
   it("treats direct code and type mismatches as authoritative", () => {
     const classifyProviderError = defineProviderErrorMap([
       {
-        codes: ["ACCOUNT_SPEND_LIMIT"],
+        codes: ["PROVIDER_QUOTA_EXHAUSTED"],
         reason: "billing",
       },
     ]);
 
     expect(
       classifyProviderError({
-        errorMessage: "This is not an ACCOUNT_SPEND_LIMIT problem.",
+        errorMessage: "This is not a PROVIDER_QUOTA_EXHAUSTED problem.",
         code: "INSUFFICIENT_SCOPE",
       }),
     ).toBeUndefined();
     expect(
       classifyProviderError({
-        errorMessage: "This is not an ACCOUNT_SPEND_LIMIT problem.",
+        errorMessage: "This is not a PROVIDER_QUOTA_EXHAUSTED problem.",
         errorType: "INSUFFICIENT_SCOPE",
       }),
     ).toBeUndefined();
