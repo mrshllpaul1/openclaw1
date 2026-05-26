@@ -1384,6 +1384,7 @@ describe("provider-runtime", () => {
     expect(
       matchesProviderContextOverflowWithPlugin({
         provider: "azure-openai-responses",
+        env: {},
         context: {
           provider: "azure-openai-responses",
           errorMessage: "content_filter prompt too long",
@@ -1393,6 +1394,7 @@ describe("provider-runtime", () => {
     expect(
       classifyProviderErrorWithPlugin({
         provider: "azure-openai-responses",
+        env: {},
         context: {
           provider: "azure-openai-responses",
           errorMessage: "quota exceeded",
@@ -1402,6 +1404,7 @@ describe("provider-runtime", () => {
     expect(
       classifyProviderFailoverReasonWithPlugin({
         provider: "azure-openai-responses",
+        env: {},
         context: {
           provider: "azure-openai-responses",
           errorMessage: "quota exceeded",
@@ -1440,7 +1443,9 @@ describe("provider-runtime", () => {
       code: "PROVIDER_QUOTA_EXHAUSTED",
     };
 
-    expect(classifyProviderErrorWithPlugin({ provider: "demo-provider", context })).toEqual({
+    expect(
+      classifyProviderErrorWithPlugin({ provider: "demo-provider", env: {}, context }),
+    ).toEqual({
       reason: "billing",
       code: "PROVIDER_QUOTA_EXHAUSTED",
       userMessage: "Your provider quota has been exhausted.",
@@ -1450,9 +1455,9 @@ describe("provider-runtime", () => {
         url: "https://provider.example.com/usage",
       },
     });
-    expect(classifyProviderFailoverReasonWithPlugin({ provider: "demo-provider", context })).toBe(
-      "billing",
-    );
+    expect(
+      classifyProviderFailoverReasonWithPlugin({ provider: "demo-provider", env: {}, context }),
+    ).toBe("billing");
   });
 
   it("resolves stream wrapper hooks through hook-only aliases without provider ownership", () => {

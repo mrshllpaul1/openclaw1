@@ -134,10 +134,16 @@ function resolveProviderErrorPlugins(params: {
   config?: OpenClawConfig;
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
+  context?: ProviderFailoverErrorContext;
 }): ProviderPlugin[] {
   const loadedPlugins = resolveLoadedProviderErrorPlugins(params);
   if (loadedPlugins.length > 0) {
     return loadedPlugins;
+  }
+  const hasPluginResolutionContext =
+    params.config !== undefined || params.workspaceDir !== undefined || params.env !== undefined;
+  if (!hasPluginResolutionContext) {
+    return [];
   }
   return resolveProviderErrorPluginResolver()?.(params) ?? [];
 }
