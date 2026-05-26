@@ -263,6 +263,7 @@ type PaymentRequiredFailoverReason = Extract<FailoverReason, "billing" | "rate_l
 
 export type FailoverSignal = {
   status?: number;
+  statusInferredFromMessage?: boolean;
   code?: string;
   errorType?: string;
   message?: string;
@@ -617,6 +618,15 @@ function failoverReasonFromClassification(
   return classification?.kind === "reason" ? classification.reason : null;
 }
 
+function getExplicitSignalStatus(signal: FailoverSignal): number | undefined {
+  if (signal.statusInferredFromMessage) {
+    return undefined;
+  }
+  return typeof signal.status === "number" && Number.isFinite(signal.status)
+    ? signal.status
+    : undefined;
+}
+
 export function isTransientHttpError(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -710,6 +720,15 @@ function classifyFailoverClassificationFromHttpStatus(
     }
     if (providerPluginClassification) {
       return providerPluginClassification;
+    }
+    const providerlessRawStatusClassification =
+      typeof explicitStatus === "number" || !message
+        ? null
+        : classifyProviderlessRawStatusMessageWithHooks(message, provider, {
+            includeProviderPluginHooks: true,
+          });
+    if (providerlessRawStatusClassification) {
+      return providerlessRawStatusClassification;
     }
     // billing message on 401/403 takes precedence over generic auth (e.g. OpenRouter
     // "Key limit exceeded" 401/403 should trigger model fallback, not auth)
@@ -855,6 +874,21 @@ function isExactUnknownNoDetailsError(raw: string): boolean {
   );
 }
 
+function classifyProviderlessRawStatusMessageWithHooks(
+  raw: string,
+  provider: string | undefined,
+  opts: { includeProviderPluginHooks?: boolean } | undefined,
+): FailoverClassification | null {
+  if (provider || opts?.includeProviderPluginHooks === false) {
+    return null;
+  }
+  if (!extractLeadingHttpStatus(stripErrorPrefix(raw.trim()))) {
+    return null;
+  }
+  const pluginReason = classifyProviderPluginError({ errorMessage: raw, provider });
+  return pluginReason ? toReasonClassification(pluginReason) : null;
+}
+
 function classifyFailoverClassificationFromMessage(
   raw: string,
   provider?: string,
@@ -925,6 +959,14 @@ function classifyFailoverClassificationFromMessage(
   if (isAuthPermanentErrorMessage(raw)) {
     return toReasonClassification("auth_permanent");
   }
+  const providerlessRawStatusClassification = classifyProviderlessRawStatusMessageWithHooks(
+    raw,
+    provider,
+    opts,
+  );
+  if (providerlessRawStatusClassification) {
+    return providerlessRawStatusClassification;
+  }
   if (isAuthErrorMessage(raw)) {
     return toReasonClassification("auth");
   }
@@ -962,6 +1004,7 @@ function classifyFailoverClassificationFromMessage(
 
 export function classifyFailoverSignal(signal: FailoverSignal): FailoverClassification | null {
   const inferredStatus = inferSignalStatus(signal);
+  const explicitStatus = getExplicitSignalStatus(signal);
   if (
     signal.message &&
     isTransportHtmlErrorStatus(inferredStatus) &&
@@ -970,7 +1013,7 @@ export function classifyFailoverSignal(signal: FailoverSignal): FailoverClassifi
     return toReasonClassification("timeout");
   }
   const hasStructuredSignal =
-    inferredStatus !== undefined || signal.code !== undefined || signal.errorType !== undefined;
+    explicitStatus !== undefined || signal.code !== undefined || signal.errorType !== undefined;
   const messageClassification = signal.message
     ? classifyFailoverClassificationFromMessage(signal.message, signal.provider, {
         includeProviderPluginHooks: Boolean(signal.provider) || !hasStructuredSignal,
@@ -1003,7 +1046,7 @@ export function classifyFailoverSignal(signal: FailoverSignal): FailoverClassifi
     inferredStatus,
     signal.message,
     effectiveMessageClassification,
-    signal.status,
+    explicitStatus,
     signal.provider,
     providerPluginClassification,
   );
@@ -1021,7 +1064,9 @@ export function classifyProviderRuntimeFailureKind(
 ): ProviderRuntimeFailureKind {
   const normalizedSignal = typeof signal === "string" ? { message: signal } : signal;
   const message = normalizedSignal.message?.trim() ?? "";
+  const explicitStatus = getExplicitSignalStatus(normalizedSignal);
   const status = inferSignalStatus(normalizedSignal);
+  const statusInferredFromMessage = explicitStatus === undefined && typeof status === "number";
 
   if (!message && typeof status !== "number") {
     return "empty_response";
@@ -1056,6 +1101,7 @@ export function classifyProviderRuntimeFailureKind(
   const failoverClassification = classifyFailoverSignal({
     ...normalizedSignal,
     status,
+    statusInferredFromMessage,
     message: message || undefined,
   });
   if (failoverClassification?.kind === "reason" && failoverClassification.reason === "rate_limit") {
@@ -1103,6 +1149,7 @@ export function formatAssistantErrorText(
 
   const providerRuntimeFailureKind = classifyProviderRuntimeFailureKind({
     status: extractLeadingHttpStatus(raw)?.code,
+    statusInferredFromMessage: true,
     message: raw,
     provider: opts?.provider ?? msg.provider,
   });

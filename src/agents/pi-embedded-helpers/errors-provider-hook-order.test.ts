@@ -12,7 +12,11 @@ vi.mock("./provider-error-patterns.js", async (importOriginal) => {
   };
 });
 
-import { classifyFailoverReasonFromHttpStatus, classifyFailoverSignal } from "./errors.js";
+import {
+  classifyFailoverReasonFromHttpStatus,
+  classifyFailoverSignal,
+  classifyProviderRuntimeFailureKind,
+} from "./errors.js";
 
 describe("classifyFailoverSignal provider hook ordering", () => {
   beforeEach(() => {
@@ -81,6 +85,50 @@ describe("classifyFailoverSignal provider hook ordering", () => {
         message: "Request exceeds the token window because the provider quota was exhausted.",
       }),
     ).toEqual({ kind: "reason", reason: "billing" });
+  });
+
+  it("keeps legacy providerless hooks for raw status-prefixed messages", () => {
+    providerErrorPatternMocks.classifyProviderPluginError.mockReturnValue("rate_limit");
+
+    expect(
+      classifyFailoverSignal({
+        message: "403 vendor error code ABC123",
+      }),
+    ).toEqual({ kind: "reason", reason: "rate_limit" });
+    expect(providerErrorPatternMocks.classifyProviderPluginError).toHaveBeenCalledWith({
+      errorMessage: "403 vendor error code ABC123",
+      provider: undefined,
+    });
+    expect(
+      classifyProviderRuntimeFailureKind({
+        status: 403,
+        statusInferredFromMessage: true,
+        message: "403 vendor error code ABC123",
+      }),
+    ).toBe("rate_limit");
+  });
+
+  it("keeps explicit structured status ahead of providerless legacy hooks", () => {
+    providerErrorPatternMocks.classifyProviderPluginError.mockReturnValue("rate_limit");
+
+    expect(
+      classifyFailoverSignal({
+        status: 403,
+        message: "vendor error code ABC123",
+      }),
+    ).toEqual({ kind: "reason", reason: "auth" });
+    expect(providerErrorPatternMocks.classifyProviderPluginError).not.toHaveBeenCalled();
+  });
+
+  it("keeps raw auth statuses ahead of unrelated generic message classifications", () => {
+    providerErrorPatternMocks.classifyProviderPluginError.mockReturnValue(undefined);
+
+    expect(
+      classifyFailoverSignal({
+        message:
+          '401 {"type":"error","error":{"type":"server_error","code":"server_error","message":"internal error"}}',
+      }),
+    ).toEqual({ kind: "reason", reason: "auth" });
   });
 
   it("keeps direct failover codes ahead of provider plugin classifications", () => {
