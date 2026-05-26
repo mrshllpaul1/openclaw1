@@ -396,6 +396,8 @@ function resolveEstimatedSessionCostUsd(params: {
 }
 
 const STALE_STORE_ONLY_CHILD_LINK_MS = 60 * 60 * 1_000;
+const SINGLE_ROW_CONTEXT_CACHE_MAX_ENTRIES = 64;
+const SINGLE_ROW_CONTEXT_CACHE_WINDOW_MS = 1_000;
 
 function isFinitePositiveTimestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -439,6 +441,57 @@ type SessionListRowContext = {
   displayModelIdentityByKey: Map<string, { provider?: string; model?: string }>;
   modelCostConfigByModelRef: Map<string, ModelCostConfig | undefined>;
 };
+
+type SingleRowContextCacheEntry = {
+  store: Record<string, SessionEntry>;
+  bucket: number;
+  rowContext: SessionListRowContext;
+};
+
+const singleRowContextCache = new Map<string, SingleRowContextCacheEntry>();
+
+function resolveSingleRowContextCacheBucket(now: number): number {
+  return Math.floor(now / SINGLE_ROW_CONTEXT_CACHE_WINDOW_MS);
+}
+
+function rememberSingleRowContextCacheEntry(
+  storePath: string,
+  entry: SingleRowContextCacheEntry,
+) {
+  if (singleRowContextCache.has(storePath)) {
+    singleRowContextCache.delete(storePath);
+  }
+  singleRowContextCache.set(storePath, entry);
+  if (singleRowContextCache.size <= SINGLE_ROW_CONTEXT_CACHE_MAX_ENTRIES) {
+    return;
+  }
+  const oldestKey = singleRowContextCache.keys().next().value;
+  if (oldestKey) {
+    singleRowContextCache.delete(oldestKey);
+  }
+}
+
+function getSingleRowContext(params: {
+  storePath: string;
+  store: Record<string, SessionEntry>;
+  now: number;
+}): SessionListRowContext {
+  const bucket = resolveSingleRowContextCacheBucket(params.now);
+  const cached = singleRowContextCache.get(params.storePath);
+  if (cached && cached.store === params.store && cached.bucket === bucket) {
+    return cached.rowContext;
+  }
+  const rowContext = buildSessionListRowContext({
+    store: params.store,
+    now: params.now,
+  });
+  rememberSingleRowContextCacheEntry(params.storePath, {
+    store: params.store,
+    bucket,
+    rowContext,
+  });
+  return rowContext;
+}
 
 function resolveRuntimeChildSessionKeys(
   controllerSessionKey: string,
@@ -762,7 +815,10 @@ export function resolveDeletedAgentIdFromSessionKey(
   return agentId;
 }
 
-export function loadSessionEntry(sessionKey: string, opts?: { agentId?: string }) {
+export function loadSessionEntry(
+  sessionKey: string,
+  opts?: { agentId?: string; cloneStore?: boolean },
+) {
   const cfg = getRuntimeConfig();
   const key = normalizeOptionalString(sessionKey) ?? "";
   const target = resolveGatewaySessionStoreTarget({
@@ -771,7 +827,9 @@ export function loadSessionEntry(sessionKey: string, opts?: { agentId?: string }
     ...(opts?.agentId ? { agentId: opts.agentId } : {}),
   });
   const storePath = target.storePath;
-  const store = loadSessionStore(storePath);
+  const store = loadSessionStore(storePath, {
+    clone: opts?.cloneStore === false ? false : undefined,
+  });
   const freshestMatch = resolveFreshestSessionStoreMatchFromStoreKeys(store, target.storeKeys);
   const legacyKey = freshestMatch?.key !== target.canonicalKey ? freshestMatch?.key : undefined;
   return {
@@ -2051,20 +2109,26 @@ export function loadGatewaySessionRow(
     transcriptUsageMaxBytes?: number;
   },
 ): GatewaySessionRow | null {
-  const { cfg, storePath, store, entry, canonicalKey } = loadSessionEntry(sessionKey);
+  const now = options?.now ?? Date.now();
+  const { cfg, storePath, store, entry, canonicalKey } = loadSessionEntry(sessionKey, {
+    cloneStore: false,
+  });
   if (!entry) {
     return null;
   }
+  const rowContext = getSingleRowContext({ storePath, store, now });
   return buildGatewaySessionRow({
     cfg,
     storePath,
     store,
     key: canonicalKey,
     entry,
-    now: options?.now,
+    now,
     includeDerivedTitles: options?.includeDerivedTitles,
     includeLastMessage: options?.includeLastMessage,
     transcriptUsageMaxBytes: options?.transcriptUsageMaxBytes,
+    storeChildSessionsByKey: rowContext.storeChildSessionsByKey,
+    rowContext,
   });
 }
 
