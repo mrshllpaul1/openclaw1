@@ -537,4 +537,139 @@ describe("createCliJsonlStreamingParser", () => {
       total: undefined,
     });
   });
+
+  it("streams deltas from Claude assistant partial messages", () => {
+    const deltas: Array<{ text: string; delta: string }> = [];
+    const parser = createCliJsonlStreamingParser({
+      backend: { command: "claude", output: "jsonl" },
+      providerId: "claude-cli",
+      onAssistantDelta: (d) => deltas.push({ text: d.text, delta: d.delta }),
+    });
+
+    parser.push(
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Hello" }] },
+        session_id: "s1",
+      }) + "\n",
+    );
+    parser.push(
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Hello world" }] },
+        session_id: "s1",
+      }) + "\n",
+    );
+    parser.finish();
+
+    expect(deltas).toEqual([
+      { text: "Hello", delta: "Hello" },
+      { text: "Hello world", delta: " world" },
+    ]);
+  });
+
+  it("deduplicates when both stream_event deltas and assistant partials arrive", () => {
+    const deltas: Array<{ text: string; delta: string }> = [];
+    const parser = createCliJsonlStreamingParser({
+      backend: { command: "claude", output: "jsonl" },
+      providerId: "claude-cli",
+      onAssistantDelta: (d) => deltas.push({ text: d.text, delta: d.delta }),
+    });
+
+    // stream_event delta arrives first
+    parser.push(
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hi" } },
+      }) + "\n",
+    );
+    // Then the assistant partial with same accumulated text
+    parser.push(
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Hi" }] },
+      }) + "\n",
+    );
+    // Next delta
+    parser.push(
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: " there" } },
+      }) + "\n",
+    );
+    parser.finish();
+
+    // Only stream_event deltas should produce callbacks; the assistant partial
+    // with the same text is a no-op.
+    expect(deltas).toEqual([
+      { text: "Hi", delta: "Hi" },
+      { text: "Hi there", delta: " there" },
+    ]);
+  });
+
+  it("ignores assistant partial messages for non-Claude backends", () => {
+    const deltas: Array<{ text: string; delta: string }> = [];
+    const parser = createCliJsonlStreamingParser({
+      backend: { command: "other-cli", output: "jsonl" },
+      providerId: "other-provider",
+      onAssistantDelta: (d) => deltas.push({ text: d.text, delta: d.delta }),
+    });
+
+    parser.push(
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Hello" }] },
+      }) + "\n",
+    );
+    parser.finish();
+
+    expect(deltas).toEqual([]);
+  });
+
+  it("skips assistant partials with only tool_use content", () => {
+    const deltas: Array<{ text: string; delta: string }> = [];
+    const parser = createCliJsonlStreamingParser({
+      backend: { command: "claude", output: "jsonl" },
+      providerId: "claude-cli",
+      onAssistantDelta: (d) => deltas.push({ text: d.text, delta: d.delta }),
+    });
+
+    parser.push(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "Read", input: {} }],
+        },
+      }) + "\n",
+    );
+    parser.finish();
+
+    expect(deltas).toEqual([]);
+  });
+
+  it("extracts text from assistant partial with mixed text and tool_use content", () => {
+    const deltas: Array<{ text: string; delta: string }> = [];
+    const parser = createCliJsonlStreamingParser({
+      backend: { command: "claude", output: "jsonl" },
+      providerId: "claude-cli",
+      onAssistantDelta: (d) => deltas.push({ text: d.text, delta: d.delta }),
+    });
+
+    parser.push(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Let me read that file." },
+            { type: "tool_use", id: "t1", name: "Read", input: { path: "README.md" } },
+          ],
+        },
+      }) + "\n",
+    );
+    parser.finish();
+
+    expect(deltas).toEqual([{ text: "Let me read that file.", delta: "Let me read that file." }]);
+  });
 });

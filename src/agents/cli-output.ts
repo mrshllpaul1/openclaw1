@@ -394,6 +394,38 @@ function parseClaudeCliStreamingDelta(params: {
   };
 }
 
+function parseClaudeCliPartialAssistantDelta(params: {
+  backend: CliBackendConfig;
+  providerId: string;
+  parsed: Record<string, unknown>;
+  textSoFar: string;
+  sessionId?: string;
+  usage?: CliUsage;
+}): CliStreamingDelta | null {
+  if (!usesClaudeStreamJsonDialect(params)) {
+    return null;
+  }
+  if (params.parsed.type !== "assistant" || !isRecord(params.parsed.message)) {
+    return null;
+  }
+  const partialText = collectCliText(params.parsed.message);
+  if (!partialText || partialText.length <= params.textSoFar.length) {
+    return null;
+  }
+  const delta = partialText.startsWith(params.textSoFar)
+    ? partialText.slice(params.textSoFar.length)
+    : partialText;
+  if (!delta) {
+    return null;
+  }
+  return {
+    text: partialText,
+    delta,
+    sessionId: params.sessionId,
+    usage: params.usage,
+  };
+}
+
 export function createCliJsonlStreamingParser(params: {
   backend: CliBackendConfig;
   providerId: string;
@@ -450,11 +482,29 @@ export function createCliJsonlStreamingParser(params: {
       sessionId,
       usage,
     });
-    if (!delta) {
+    if (delta) {
+      assistantText = delta.text;
+      params.onAssistantDelta(delta);
       return;
     }
-    assistantText = delta.text;
-    params.onAssistantDelta(delta);
+
+    // Claude CLI with --include-partial-messages emits {"type":"assistant",
+    // "message":{...}} events that carry the accumulated text so far. When
+    // the CLI does not also emit raw stream_event/content_block_delta lines
+    // (or when they are suppressed), these partial messages are the only
+    // source of streaming text. Compute the delta against assistantText.
+    const partialDelta = parseClaudeCliPartialAssistantDelta({
+      backend: params.backend,
+      providerId: params.providerId,
+      parsed,
+      textSoFar: assistantText,
+      sessionId,
+      usage,
+    });
+    if (partialDelta) {
+      assistantText = partialDelta.text;
+      params.onAssistantDelta(partialDelta);
+    }
   };
 
   const flushLines = (flushPartial: boolean) => {
