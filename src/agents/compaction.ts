@@ -12,6 +12,8 @@ import { createSubsystemLogger } from "../logging/subsystem.js";
 import { DEFAULT_CONTEXT_TOKENS } from "./defaults.js";
 import { isTimeoutError } from "./failover-error.js";
 
+const COMPACTION_CIRCUIT_BREAKER_THRESHOLD = 2;
+
 type PartialSummaryError = Error & { partialSummary?: string };
 import { stripRuntimeContextCustomMessages } from "./internal-runtime-context.js";
 import { repairToolUseResultPairing, stripToolResultDetails } from "./session-transcript-repair.js";
@@ -540,14 +542,28 @@ export async function summarizeInStages(params: {
   }
 
   const partialSummaries: string[] = [];
+  let consecutiveFallbackSplits = 0;
   for (const chunk of splits) {
-    partialSummaries.push(
-      await summarizeWithFallback({
-        ...params,
-        messages: chunk,
-        previousSummary: undefined,
-      }),
-    );
+    const summary = await summarizeWithFallback({
+      ...params,
+      messages: chunk,
+      previousSummary: undefined,
+    });
+    const isGenericFallback = summary.startsWith("Context contained");
+    if (isGenericFallback) {
+      consecutiveFallbackSplits += 1;
+    } else {
+      consecutiveFallbackSplits = 0;
+    }
+    partialSummaries.push(summary);
+    if (consecutiveFallbackSplits >= COMPACTION_CIRCUIT_BREAKER_THRESHOLD) {
+      log.warn("compaction circuit breaker triggered in summarizeInStages", {
+        consecutiveFallbackSplits,
+        completedSplits: partialSummaries.length,
+        totalSplits: splits.length,
+      });
+      break;
+    }
   }
 
   if (partialSummaries.length === 1) {
