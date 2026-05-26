@@ -4,6 +4,7 @@ import {
   onAgentEvent as registerAgentEventListener,
   resetAgentEventsForTest,
 } from "../infra/agent-events.js";
+import { buildChannelProgressDraftLine } from "../plugin-sdk/channel-streaming.js";
 import type { MessagingToolSend } from "./pi-embedded-messaging.types.js";
 import {
   handleToolExecutionEnd,
@@ -1819,6 +1820,12 @@ describe("handleToolExecutionUpdate non-exec progress", () => {
       name: "web_fetch",
       progressText: "Fetching web page…",
     });
+    // `meta` MUST be absent on the update event so the channel draft formatter
+    // (input.meta ?? input.summary ?? input.progressText) falls through to
+    // `progressText`. The start event still carries `meta` for consumers that
+    // snapshot it at item start (covered separately by handleToolExecutionStart
+    // tests).
+    expect((itemUpdateEvent.data as { meta?: string }).meta).toBeUndefined();
 
     // Subscriber-facing onAgentEvent gets the same shape via the item channel.
     const subscriberItemUpdate = onAgentEvent.mock.calls
@@ -1835,6 +1842,87 @@ describe("handleToolExecutionUpdate non-exec progress", () => {
     expect((subscriberItemUpdate.data as { progressText?: string }).progressText).toBe(
       "Fetching web page…",
     );
+    expect((subscriberItemUpdate.data as { meta?: string }).meta).toBeUndefined();
+
+    dispose();
+  });
+
+  it("renders channel draft as 'Fetching web page…' (formatter integration with meta+progressText)", async () => {
+    resetAgentEventsForTest();
+    const { events, dispose } = captureItemEvents();
+    const { ctx } = createTestContext();
+
+    // handleToolExecutionStart records the web_fetch `meta` value (e.g.
+    // `from <url>`) on the start item event, mimicking what
+    // `inferToolMetaFromArgs` returns at runtime.
+    await handleToolExecutionStart(
+      ctx as never,
+      {
+        type: "tool_execution_start",
+        toolName: "web_fetch",
+        toolCallId: "wf-draft",
+        args: { url: "https://example.com/slow" },
+      } as never,
+    );
+
+    // Verify the start event carries the URL-bearing meta — this is the meta
+    // value that, prior to the precedence fix, hid `progressText` from the
+    // channel draft formatter.
+    const startEvent = requireEvent(
+      events,
+      (evt) =>
+        evt.stream === "item" &&
+        (evt.data as { itemId?: string; phase?: string })?.itemId === "tool:wf-draft" &&
+        (evt.data as { phase?: string }).phase === "start",
+      "web_fetch tool item start",
+    );
+    const startMeta = (startEvent.data as { meta?: string }).meta;
+    expect(typeof startMeta).toBe("string");
+    if (typeof startMeta !== "string") {
+      throw new Error("expected start meta");
+    }
+    expect(startMeta).toContain("example.com");
+
+    // Now drive the progress update. The runtime omits `meta` on this event
+    // so the channel draft formatter falls through to `progressText`.
+    handleToolExecutionUpdate(
+      ctx as never,
+      {
+        type: "tool_execution_update",
+        toolName: "web_fetch",
+        toolCallId: "wf-draft",
+        partialResult: {
+          content: [{ type: "text", text: "Fetching web page…" }],
+        },
+      } as never,
+    );
+
+    const updateEvent = requireEvent(
+      events,
+      (evt) =>
+        evt.stream === "item" &&
+        (evt.data as { itemId?: string; phase?: string })?.itemId === "tool:wf-draft" &&
+        (evt.data as { phase?: string }).phase === "update",
+      "web_fetch tool item update",
+    );
+    const updateData = updateEvent.data as Record<string, unknown>;
+
+    // Channel-side static contract: pass the update item payload to the real
+    // formatter and assert the rendered text contains the generic progress
+    // literal (not the URL-bearing meta).
+    const formatterInput = { ...updateData, event: "item", itemKind: "tool" } as never;
+    const draft = buildChannelProgressDraftLine(formatterInput);
+    expect(draft).toBeDefined();
+    if (!draft) {
+      throw new Error("expected channel draft");
+    }
+    expect(draft.text).toContain("Fetching web page…");
+    expect(draft.text).not.toContain("example.com");
+    expect(draft.text).not.toContain("https://");
+
+    // Defensive: even if the formatter ever falls back to summary, summary is
+    // not set on this event either.
+    expect(updateData.summary).toBeUndefined();
 
     dispose();
   });

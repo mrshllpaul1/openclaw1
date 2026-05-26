@@ -987,14 +987,21 @@ export function handleToolExecutionUpdate(
     !isExecTool && NON_EXEC_PROGRESS_SAFE_TOOLS.has(toolName)
       ? extractLiveNonExecProgressText(sanitized)
       : undefined;
+  const storedMeta = ctx.state.toolMetaById.get(toolCallId)?.meta;
+  // Channel draft formatter precedence is `meta ?? summary ?? progressText`
+  // (src/plugin-sdk/channel-streaming.ts:423). When we surface a non-exec
+  // live progress milestone (e.g. web_fetch's delayed "Fetching web page…"),
+  // omit `meta` on the update event so the channel draft falls through to
+  // the progress text. The start event still carries `meta` for consumers
+  // that snapshot it at item start.
   const itemData: AgentItemEventData = {
     itemId: buildToolItemId(toolCallId),
     phase: "update",
     kind: "tool",
-    title: buildToolItemTitle(toolName, ctx.state.toolMetaById.get(toolCallId)?.meta),
+    title: buildToolItemTitle(toolName, storedMeta),
     status: "running",
     name: toolName,
-    meta: ctx.state.toolMetaById.get(toolCallId)?.meta,
+    ...(nonExecProgressText ? {} : { meta: storedMeta }),
     toolCallId,
     ...(nonExecProgressText ? { progressText: nonExecProgressText } : {}),
   };
