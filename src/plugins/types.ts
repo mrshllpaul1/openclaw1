@@ -2545,7 +2545,12 @@ export type OpenClawPluginSessionControlsApi = {
   registerSessionAction: (action: PluginSessionActionRegistration) => void;
   /** Register a generic Control UI contribution descriptor. */
   registerControlUiDescriptor: (descriptor: PluginControlUiDescriptor) => void;
-  /** Register a top-level Control UI entry point such as an app-nav item. */
+  /**
+   * Register a top-level Control UI entry point such as an app-nav item.
+   * Entry points must use plugin-owned `/plugins/<plugin-id>/...` paths. Launch
+   * tokens and follow-up iframe sessions are scoped to `requiredScopes`, or
+   * `operator.read` when the entry does not declare scopes.
+   */
   registerControlUiEntryPoint: (entryPoint: PluginControlUiEntryPoint) => void;
 };
 

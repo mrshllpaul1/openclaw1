@@ -55,6 +55,10 @@ function hasRequiredPluginScopes(params: {
   );
 }
 
+function resolveControlUiEntryPointLaunchScopes(requiredScopes?: readonly string[]): string[] {
+  return requiredScopes?.length ? [...requiredScopes] : [READ_SCOPE];
+}
+
 export const pluginHostHookHandlers: GatewayRequestHandlers = {
   "plugins.uiDescriptors": ({ params, respond }) => {
     if (!validatePluginsUiDescriptorsParams(params)) {
@@ -144,7 +148,7 @@ export const pluginHostHookHandlers: GatewayRequestHandlers = {
         : undefined;
     const path = issuePluginUiEntryPointLaunchPath({
       path: entry.entryPoint.path,
-      scopes,
+      scopes: resolveControlUiEntryPointLaunchScopes(entry.entryPoint.requiredScopes),
       ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
       ...(contextTokens ? { contextTokens } : {}),
     });
