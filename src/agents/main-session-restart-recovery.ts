@@ -451,7 +451,9 @@ export async function markCrashedMainSessionsFromRemainingLocks(params: {
     params.remainingLocks.map(async (lock) => {
       try {
         const stat = await fs.promises.stat(lock.lockPath);
-        if (stat.mtimeMs >= params.gatewayStartedAt) return null;
+        if (stat.mtimeMs >= params.gatewayStartedAt) {
+          return null;
+        }
         return normalizeTranscriptLockPath(lock.lockPath);
       } catch {
         return null;
