@@ -38,15 +38,38 @@ describe("runtime context prompt submission", () => {
     });
   });
 
-  it("preserves prompt additions as hidden runtime context", () => {
+  it("keeps prompt-local additions in the model prompt", () => {
     expect(
       resolveRuntimeContextPromptParts({
         effectivePrompt: ["runtime prefix", "", "visible ask", "", "retry instruction"].join("\n"),
         transcriptPrompt: "visible ask",
+        modelPrompt: ["runtime prefix", "", "visible ask", "", "retry instruction"].join("\n"),
       }),
     ).toEqual({
-      prompt: "visible ask",
-      runtimeContext: "runtime prefix\n\nretry instruction",
+      prompt: "runtime prefix\n\nvisible ask\n\nretry instruction",
+    });
+  });
+
+  it("keeps hidden runtime context separate from prompt-local additions", () => {
+    const prompt = ["runtime prefix", "", "visible ask", "", "retry instruction"].join("\n");
+    const effectivePrompt = [
+      prompt,
+      "",
+      "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
+      "secret runtime context",
+      "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>",
+    ].join("\n");
+
+    expect(
+      resolveRuntimeContextPromptParts({
+        effectivePrompt,
+        transcriptPrompt: "visible ask",
+        modelPrompt: effectivePrompt,
+      }),
+    ).toEqual({
+      prompt,
+      runtimeContext:
+        "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>\nsecret runtime context\n<<<END_OPENCLAW_INTERNAL_CONTEXT>>>",
     });
   });
 

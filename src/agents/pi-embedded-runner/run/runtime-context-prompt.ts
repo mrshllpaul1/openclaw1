@@ -1,4 +1,6 @@
 import {
+  INTERNAL_RUNTIME_CONTEXT_BEGIN,
+  INTERNAL_RUNTIME_CONTEXT_END,
   OPENCLAW_NEXT_TURN_RUNTIME_CONTEXT_HEADER,
   OPENCLAW_RUNTIME_CONTEXT_CUSTOM_TYPE,
   OPENCLAW_RUNTIME_CONTEXT_NOTICE,
@@ -63,23 +65,87 @@ function removeLastPromptOccurrence(text: string, prompt: string): string | null
     .trim();
 }
 
+function findDelimitedRuntimeContextTokenIndex(text: string, token: string, from: number): number {
+  const tokenIndex = text.indexOf(token, Math.max(0, from));
+  if (tokenIndex === -1) {
+    return -1;
+  }
+  const before = tokenIndex === 0 ? "" : text.slice(tokenIndex - 1, tokenIndex);
+  const afterIndex = tokenIndex + token.length;
+  const after = afterIndex >= text.length ? "" : text.slice(afterIndex, afterIndex + 1);
+  const startsOnLine = tokenIndex === 0 || before === "\n";
+  const endsOnLine = afterIndex >= text.length || after === "\n" || after === "\r";
+  return startsOnLine && endsOnLine
+    ? tokenIndex
+    : findDelimitedRuntimeContextTokenIndex(text, token, afterIndex);
+}
+
+function extractMarkedRuntimeContext(text: string): {
+  prompt: string;
+  runtimeContext?: string;
+} {
+  let remaining = text;
+  const blocks: string[] = [];
+
+  for (;;) {
+    const start = findDelimitedRuntimeContextTokenIndex(
+      remaining,
+      INTERNAL_RUNTIME_CONTEXT_BEGIN,
+      0,
+    );
+    if (start === -1) {
+      return {
+        prompt: remaining.trim(),
+        ...(blocks.length > 0 ? { runtimeContext: blocks.join("\n\n") } : {}),
+      };
+    }
+    const end = findDelimitedRuntimeContextTokenIndex(
+      remaining,
+      INTERNAL_RUNTIME_CONTEXT_END,
+      start + INTERNAL_RUNTIME_CONTEXT_BEGIN.length,
+    );
+    if (end === -1) {
+      return {
+        prompt: remaining.trim(),
+        ...(blocks.length > 0 ? { runtimeContext: blocks.join("\n\n") } : {}),
+      };
+    }
+
+    const blockEnd = end + INTERNAL_RUNTIME_CONTEXT_END.length;
+    blocks.push(remaining.slice(start, blockEnd).trim());
+    const before = remaining.slice(0, start).trimEnd();
+    const after = remaining.slice(blockEnd).trimStart();
+    remaining = before && after ? `${before}\n\n${after}` : `${before}${after}`;
+  }
+}
+
 export function resolveRuntimeContextPromptParts(params: {
   effectivePrompt: string;
   transcriptPrompt?: string;
+  modelPrompt?: string;
   emptyTranscriptMode?: EmptyTranscriptMode;
 }): RuntimeContextPromptParts {
   const transcriptPrompt = params.transcriptPrompt;
-  if (transcriptPrompt === undefined || transcriptPrompt === params.effectivePrompt) {
+  if (transcriptPrompt === undefined && params.modelPrompt === undefined) {
     return { prompt: params.effectivePrompt };
   }
 
-  const prompt = transcriptPrompt.trim();
+  const extracted = extractMarkedRuntimeContext(params.effectivePrompt);
+  const modelPrompt =
+    params.modelPrompt === undefined ? undefined : extractMarkedRuntimeContext(params.modelPrompt);
+  const prompt = (modelPrompt?.prompt ?? transcriptPrompt ?? extracted.prompt).trim();
   if (!prompt && params.emptyTranscriptMode === "model-prompt") {
-    return { prompt: params.effectivePrompt };
+    return { prompt: modelPrompt?.prompt ?? extracted.prompt };
   }
+  const hiddenRuntimeContext = modelPrompt
+    ? removeLastPromptOccurrence(extracted.prompt, modelPrompt.prompt)?.trim()
+    : transcriptPrompt
+      ? removeLastPromptOccurrence(extracted.prompt, transcriptPrompt)?.trim()
+      : undefined;
   const runtimeContext =
-    removeLastPromptOccurrence(params.effectivePrompt, transcriptPrompt)?.trim() ||
-    params.effectivePrompt.trim();
+    [hiddenRuntimeContext, extracted.runtimeContext]
+      .filter((value): value is string => Boolean(value?.trim()))
+      .join("\n\n") || (!prompt ? extracted.prompt.trim() : undefined);
   if (!prompt) {
     return runtimeContext
       ? {

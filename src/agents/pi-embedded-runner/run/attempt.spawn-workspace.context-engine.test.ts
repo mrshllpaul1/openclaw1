@@ -761,8 +761,11 @@ describe("runEmbeddedAttempt context engine sessionKey forwarding", () => {
     });
   });
 
-  it("keeps before_prompt_build prependContext out of system prompt on transcriptPrompt runs", async () => {
-    const runBeforePromptBuild = vi.fn(async () => ({ prependContext: "dynamic hook context" }));
+  it("keeps before_prompt_build context in the model prompt on transcriptPrompt runs", async () => {
+    const runBeforePromptBuild = vi.fn(async () => ({
+      prependContext: "dynamic hook context",
+      appendContext: "dynamic hook tail",
+    }));
     hoisted.getGlobalHookRunnerMock.mockReturnValue({
       hasHooks: vi.fn((name: string) => name === "before_prompt_build"),
       runBeforePromptBuild,
@@ -789,22 +792,12 @@ describe("runEmbeddedAttempt context engine sessionKey forwarding", () => {
       },
     });
 
-    expect(seen.prompt).toBe("visible ask");
-    expect(result.finalPromptText).toBe("visible ask");
+    expect(seen.prompt).toBe("dynamic hook context\n\nvisible ask\n\ndynamic hook tail");
+    expect(result.finalPromptText).toBe("dynamic hook context\n\nvisible ask\n\ndynamic hook tail");
     expect(seen.systemPrompt).not.toContain("dynamic hook context");
-    expectFields(
-      findRecord(
-        requireRecords(seen.messages, "seen messages"),
-        (message) => message.customType === "openclaw.runtime-context",
-        "hook runtime context message",
-      ),
-      {
-        role: "custom",
-        customType: "openclaw.runtime-context",
-        display: false,
-        content: "dynamic hook context",
-      },
-    );
+    expect(seen.systemPrompt).not.toContain("dynamic hook tail");
+    expect(JSON.stringify(seen.messages)).not.toContain("dynamic hook context");
+    expect(JSON.stringify(seen.messages)).not.toContain("dynamic hook tail");
   });
 
   it("keeps bootstrap truncation warnings out of WebChat runtime context", async () => {
