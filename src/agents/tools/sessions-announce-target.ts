@@ -12,6 +12,15 @@ async function callGatewayLazy<T = unknown>(opts: CallGatewayOptions): Promise<T
   return callGateway<T>(opts);
 }
 
+function prefersSessionLookupForAnnounceTarget(params: {
+  channel: string;
+  plugin?: { meta?: { preferSessionLookupForAnnounceTarget?: boolean } } | null;
+}): boolean {
+  return (
+    params.plugin?.meta?.preferSessionLookupForAnnounceTarget === true || params.channel === "qqbot"
+  );
+}
+
 export async function resolveAnnounceTarget(params: {
   sessionKey: string;
   displayKey: string;
@@ -25,9 +34,9 @@ export async function resolveAnnounceTarget(params: {
     parseThreadSessionSuffix(params.displayKey).threadId;
 
   if (fallback) {
-    const normalized = normalizeChannelId(fallback.channel);
-    const plugin = normalized ? getChannelPlugin(normalized) : null;
-    if (!plugin?.meta?.preferSessionLookupForAnnounceTarget) {
+    const channelId = normalizeChannelId(fallback.channel) ?? fallback.channel;
+    const plugin = getChannelPlugin(channelId);
+    if (!prefersSessionLookupForAnnounceTarget({ channel: fallback.channel, plugin })) {
       return fallback;
     }
   }
