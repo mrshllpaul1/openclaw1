@@ -442,13 +442,25 @@ export async function markRestartAbortedMainSessionsFromLocks(params: {
 export async function markCrashedMainSessionsFromRemainingLocks(params: {
   sessionsDir: string;
   remainingLocks: SessionLockInspection[];
+  gatewayStartedAt: number;
 }): Promise<{ marked: number; skipped: number }> {
   const result = { marked: 0, skipped: 0 };
   const sessionsDir = path.resolve(params.sessionsDir);
+
+  const preStartLockPaths = await Promise.all(
+    params.remainingLocks.map(async (lock) => {
+      try {
+        const stat = await fs.promises.stat(lock.lockPath);
+        if (stat.mtimeMs >= params.gatewayStartedAt) return null;
+        return normalizeTranscriptLockPath(lock.lockPath);
+      } catch {
+        return null;
+      }
+    }),
+  );
+
   const remainingLockPaths = new Set(
-    params.remainingLocks
-      .map((lock) => normalizeTranscriptLockPath(lock.lockPath))
-      .filter((lockPath): lockPath is string => Boolean(lockPath)),
+    preStartLockPaths.filter((lockPath): lockPath is string => Boolean(lockPath)),
   );
   if (remainingLockPaths.size === 0) {
     return result;

@@ -461,6 +461,7 @@ export async function startGatewaySidecars(params: {
   startupTrace?: GatewayStartupTrace;
 }) {
   const postReadySidecars: GatewayPostReadySidecarHandle[] = [];
+  const gatewayStartedAt = Date.now();
 
   const internalHooksConfigured = hasConfiguredInternalHooks(params.cfg);
   await measureStartup(params.startupTrace, "sidecars.internal-hooks", async () => {
@@ -619,6 +620,7 @@ export async function startGatewaySidecars(params: {
             await markCrashedMainSessionsFromRemainingLocks({
               sessionsDir,
               remainingLocks: result.locks,
+              gatewayStartedAt,
             });
           }
         }

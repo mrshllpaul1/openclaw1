@@ -628,6 +628,11 @@ describe("main-session-restart-recovery", () => {
 
   it("marks running sessions from non-stale locks at post-crash startup", async () => {
     const sessionsDir = await makeSessionsDir();
+    const lockPath = path.join(sessionsDir, "main-session.jsonl.lock");
+    await fs.writeFile(lockPath, JSON.stringify({ pid: 999_999, createdAt: new Date().toISOString() }));
+    await new Promise((r) => setTimeout(r, 10));
+    const gatewayStartedAt = Date.now();
+
     await writeStore(sessionsDir, {
       "agent:main:main": {
         sessionId: "main-session",
@@ -644,6 +649,7 @@ describe("main-session-restart-recovery", () => {
     const result = await markCrashedMainSessionsFromRemainingLocks({
       sessionsDir,
       remainingLocks: [cleanedLock(sessionsDir, "main-session")],
+      gatewayStartedAt,
     });
 
     const store = loadSessionStore(path.join(sessionsDir, "sessions.json"));
@@ -654,6 +660,11 @@ describe("main-session-restart-recovery", () => {
 
   it("skips sessions whose lock path does not match remaining locks", async () => {
     const sessionsDir = await makeSessionsDir();
+    const unrelatedLockPath = path.join(sessionsDir, "unrelated-session.jsonl.lock");
+    await fs.writeFile(unrelatedLockPath, JSON.stringify({ pid: 999_999 }));
+    await new Promise((r) => setTimeout(r, 10));
+    const gatewayStartedAt = Date.now();
+
     await writeStore(sessionsDir, {
       "agent:main:main": {
         sessionId: "main-session",
@@ -665,10 +676,66 @@ describe("main-session-restart-recovery", () => {
     const result = await markCrashedMainSessionsFromRemainingLocks({
       sessionsDir,
       remainingLocks: [cleanedLock(sessionsDir, "unrelated-session")],
+      gatewayStartedAt,
     });
 
     const store = loadSessionStore(path.join(sessionsDir, "sessions.json"));
     expect(result).toEqual({ marked: 0, skipped: 0 });
     expect(store["agent:main:main"]?.abortedLastRun).toBeUndefined();
+  });
+
+  it("skips locks with mtime after gatewayStartedAt (live lock race)", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const gatewayStartedAt = Date.now();
+
+    await writeStore(sessionsDir, {
+      "agent:main:main": {
+        sessionId: "main-session",
+        updatedAt: Date.now() - 10_000,
+        status: "running",
+      },
+    });
+
+    const lockPath = path.join(sessionsDir, "main-session.jsonl.lock");
+    await fs.writeFile(lockPath, JSON.stringify({ pid: 999_999, createdAt: new Date().toISOString() }));
+
+    const result = await markCrashedMainSessionsFromRemainingLocks({
+      sessionsDir,
+      remainingLocks: [cleanedLock(sessionsDir, "main-session")],
+      gatewayStartedAt,
+    });
+
+    const store = loadSessionStore(path.join(sessionsDir, "sessions.json"));
+    expect(result.marked).toBe(0);
+    expect(store["agent:main:main"]?.abortedLastRun).toBeUndefined();
+  });
+
+  it("marks sessions from locks with mtime before gatewayStartedAt", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const lockPath = path.join(sessionsDir, "main-session.jsonl.lock");
+    await fs.writeFile(lockPath, JSON.stringify({
+      pid: 999_999,
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+    }));
+    await new Promise((r) => setTimeout(r, 10));
+    const gatewayStartedAt = Date.now();
+
+    await writeStore(sessionsDir, {
+      "agent:main:main": {
+        sessionId: "main-session",
+        updatedAt: Date.now() - 10_000,
+        status: "running",
+      },
+    });
+
+    const result = await markCrashedMainSessionsFromRemainingLocks({
+      sessionsDir,
+      remainingLocks: [cleanedLock(sessionsDir, "main-session")],
+      gatewayStartedAt,
+    });
+
+    const store = loadSessionStore(path.join(sessionsDir, "sessions.json"));
+    expect(result.marked).toBe(1);
+    expect(store["agent:main:main"]?.abortedLastRun).toBe(true);
   });
 });
