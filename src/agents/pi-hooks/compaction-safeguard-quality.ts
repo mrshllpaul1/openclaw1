@@ -284,10 +284,14 @@ export function extractIdentifiersFromMessages(messages: unknown[]): string[] {
   let totalChars = 0;
   for (const msg of messages) {
     const text = extractMessageTextForIdentifiers(msg);
-    if (!text) continue;
+    if (!text) {
+      continue;
+    }
     if (totalChars + text.length > MAX_EXTRACTION_CHARS) {
       const remaining = MAX_EXTRACTION_CHARS - totalChars;
-      if (remaining > 0) parts.push(text.slice(0, remaining));
+      if (remaining > 0) {
+        parts.push(text.slice(0, remaining));
+      }
       break;
     }
     parts.push(text);
