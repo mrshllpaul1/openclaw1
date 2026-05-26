@@ -94,32 +94,35 @@ openclaw_resolve_node_download_version() {
   fi
 
   local prefix="${requested_node#v}"
+  local index_json resolved=""
   prefix="${prefix%%[xX]*}"
   prefix="v${prefix}"
   [[ "$prefix" == *. ]] || prefix="${prefix}."
+  index_json="$(curl -fsSL https://nodejs.org/dist/index.json)" || return 1
   if command -v node >/dev/null 2>&1; then
-    curl -fsSL https://nodejs.org/dist/index.json |
+    resolved="$(
       OPENCLAW_NODE_PREFIX="$prefix" node -e 'const fs = require("node:fs");
 const prefix = process.env.OPENCLAW_NODE_PREFIX;
 const versions = JSON.parse(fs.readFileSync(0, "utf8"));
-for (const item of versions) {
-  const version = item.version || "";
-  if (version.startsWith(prefix)) {
-    console.log(version);
-    break;
-  }
-}'
-    return 0
+const match = versions.find((item) => (item.version || "").startsWith(prefix));
+if (match) console.log(match.version);
+' <<< "$index_json"
+    )" || resolved=""
   fi
-  curl -fsSL https://nodejs.org/dist/index.json |
-    OPENCLAW_NODE_PREFIX="$prefix" python3 -c 'import json, os, sys
+  if [[ -z "$resolved" ]] && command -v python3 >/dev/null 2>&1; then
+    resolved="$(
+      OPENCLAW_NODE_PREFIX="$prefix" python3 -c 'import json, os, sys
 prefix = os.environ["OPENCLAW_NODE_PREFIX"]
 for item in json.load(sys.stdin):
     version = item.get("version", "")
     if version.startswith(prefix):
         print(version)
         break
-'
+' <<< "$index_json"
+    )" || resolved=""
+  fi
+  [[ -n "$resolved" ]] || return 1
+  printf '%s\n' "$resolved"
 }
 
 openclaw_node_download_platform() {
@@ -142,7 +145,7 @@ openclaw_node_download_platform() {
 openclaw_download_node() {
   local requested_node="$1"
   local version platform archive_url install_root temp_root
-  version="$(openclaw_resolve_node_download_version "$requested_node")"
+  version="$(openclaw_resolve_node_download_version "$requested_node")" || return 1
   platform="$(openclaw_node_download_platform)" || return 1
   temp_root="$(openclaw_shell_path "${RUNNER_TEMP:-/tmp}")"
   install_root="${temp_root}/openclaw-node-${version}-${platform}"
@@ -160,7 +163,9 @@ openclaw_download_node() {
       windows_archive_path="$(cygpath -w "$archive_path")"
       windows_install_root="$(cygpath -w "$shell_install_root")"
     fi
-    pwsh -NoLogo -NoProfile -Command "Expand-Archive -LiteralPath '${windows_archive_path}' -DestinationPath '${windows_install_root}' -Force"
+    OPENCLAW_NODE_ARCHIVE="$windows_archive_path" \
+      OPENCLAW_NODE_INSTALL_ROOT="$windows_install_root" \
+      pwsh -NoLogo -NoProfile -NonInteractive -Command 'Expand-Archive -LiteralPath $env:OPENCLAW_NODE_ARCHIVE -DestinationPath $env:OPENCLAW_NODE_INSTALL_ROOT -Force'
     openclaw_prepend_node_bin "${shell_install_root}/node-${version}-${platform}"
   else
     archive_url="https://nodejs.org/dist/${version}/node-${version}-${platform}.tar.xz"
