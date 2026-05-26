@@ -195,7 +195,12 @@ async function getApplyFallbackCandidateSelectionToEntry() {
 type FallbackRunnerParams = {
   provider: string;
   model: string;
-  run: (provider: string, model: string) => Promise<unknown>;
+  run: (
+    provider: string,
+    model: string,
+    options?: { nextCandidate?: { provider: string; model: string } },
+  ) => Promise<unknown>;
+  exposeNextCandidateToRun?: boolean;
   classifyResult?: (params: {
     result: { payloads?: Array<{ text?: string; isError?: boolean; isReasoning?: boolean }> };
     provider: string;
@@ -1571,6 +1576,41 @@ describe("runAgentTurnWithFallback", () => {
       model: "gpt-5.4",
       authProfileId: "openai:fallback",
       authProfileIdSource: "auto",
+    });
+  });
+
+  it("passes the selected next fallback target into gateway embedded runs", async () => {
+    const followupRun = createFollowupRun();
+    followupRun.run.provider = "anthropic";
+    followupRun.run.model = "claude";
+    state.runWithModelFallbackMock.mockImplementationOnce(async (params: FallbackRunnerParams) => {
+      expect(params.exposeNextCandidateToRun).toBe(true);
+      await params.run("anthropic", "claude", {
+        nextCandidate: { provider: "google", model: "gemini" },
+      });
+      return {
+        result: await params.run("google", "gemini"),
+        provider: "google",
+        model: "gemini",
+        attempts: [{ provider: "anthropic", model: "claude", error: "rate limit" }],
+      };
+    });
+    state.runEmbeddedPiAgentMock
+      .mockResolvedValueOnce({ payloads: [], meta: {} })
+      .mockResolvedValueOnce({ payloads: [{ text: "fallback" }], meta: {} });
+
+    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
+    await runAgentTurnWithFallback(createMinimalRunAgentTurnParams({ followupRun }));
+
+    expectMockCallArgFields(state.runEmbeddedPiAgentMock, 0, "primary run", {
+      provider: "anthropic",
+      model: "claude",
+      nextModelFallbackCandidate: { provider: "google", model: "gemini" },
+    });
+    expectMockCallArgFields(state.runEmbeddedPiAgentMock, 1, "fallback run", {
+      provider: "google",
+      model: "gemini",
+      nextModelFallbackCandidate: undefined,
     });
   });
 
