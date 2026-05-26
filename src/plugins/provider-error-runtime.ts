@@ -1,6 +1,6 @@
-import { createRequire } from "node:module";
 import { normalizeProviderId } from "../agents/provider-id.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { resolveNodeRequireFromMeta } from "../logging/node-require.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import { resolveProviderConfigApiOwnerHint } from "./provider-config-owner.js";
 import { getPluginRegistryState } from "./runtime-state.js";
@@ -19,7 +19,7 @@ type ProviderErrorPluginResolver = (params: {
 
 let providerErrorPluginResolver: ProviderErrorPluginResolver | undefined;
 let providerErrorPluginResolverLoadAttempted = false;
-const requireProviderHookRuntime = createRequire(import.meta.url);
+const requireProviderHookRuntime = resolveNodeRequireFromMeta(import.meta.url);
 
 type ProviderHookRuntimeModule = {
   resolveProviderHookPlugin: (params: {
@@ -46,6 +46,10 @@ function resolveProviderErrorPluginResolver(): ProviderErrorPluginResolver | und
     return providerErrorPluginResolver;
   }
   providerErrorPluginResolverLoadAttempted = true;
+  if (!requireProviderHookRuntime) {
+    providerErrorPluginResolver = undefined;
+    return providerErrorPluginResolver;
+  }
   try {
     const hookRuntime = requireProviderHookRuntime(
       "./provider-hook-runtime.js",
