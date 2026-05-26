@@ -1175,6 +1175,29 @@ describe("CodexAppServerEventProjector", () => {
     expect(requireRecord(result.itemLifecycle, "item lifecycle").compactionCount).toBe(1);
   });
 
+  it("sends accumulated reasoning text instead of raw deltas", async () => {
+    const onReasoningStream = vi.fn();
+    const projector = await createProjector({
+      ...(await createParams()),
+      onReasoningStream,
+    });
+
+    await projector.handleNotification(
+      forCurrentTurn("item/reasoning/textDelta", { itemId: "reason-1", delta: "Reading " }),
+    );
+    await projector.handleNotification(
+      forCurrentTurn("item/reasoning/textDelta", { itemId: "reason-1", delta: "the " }),
+    );
+    await projector.handleNotification(
+      forCurrentTurn("item/reasoning/textDelta", { itemId: "reason-1", delta: "files" }),
+    );
+
+    expect(onReasoningStream).toHaveBeenCalledTimes(3);
+    expect(onReasoningStream).toHaveBeenNthCalledWith(1, { text: "Reading " });
+    expect(onReasoningStream).toHaveBeenNthCalledWith(2, { text: "Reading the " });
+    expect(onReasoningStream).toHaveBeenNthCalledWith(3, { text: "Reading the files" });
+  });
+
   it("synthesizes normalized tool progress for Codex-native tool items", async () => {
     const onAgentEvent = vi.fn();
     const projector = await createProjector({ ...(await createParams()), onAgentEvent });

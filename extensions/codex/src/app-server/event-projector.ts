@@ -452,7 +452,8 @@ export class CodexAppServerEventProjector {
     }
     this.reasoningStarted = true;
     this.reasoningTextByItem.set(itemId, `${this.reasoningTextByItem.get(itemId) ?? ""}${delta}`);
-    await this.params.onReasoningStream?.({ text: delta });
+    const accumulated = this.reasoningTextByItem.get(itemId) ?? delta;
+    await this.params.onReasoningStream?.({ text: accumulated });
   }
 
   private handlePlanDelta(params: JsonObject): void {
