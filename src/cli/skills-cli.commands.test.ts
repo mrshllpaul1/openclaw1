@@ -277,16 +277,34 @@ describe("skills cli commands", () => {
       },
     ]);
 
-    await runCommand(["skills", "search", "calendar"]);
+    await runCommand(["skills", "search", "calendar", "--limit", "+10"]);
 
     expect(searchSkillsFromClawHubMock).toHaveBeenCalledWith({
       query: "calendar",
-      limit: undefined,
+      limit: 10,
     });
     expect(
       runtimeLogs.some((line) => line.includes("calendar v1.2.3  Calendar")),
       "search result log",
     ).toBe(true);
+  });
+
+  it("rejects invalid skill search limits before querying ClawHub", async () => {
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({
+      writeErr: () => {},
+      writeOut: () => {},
+    });
+    registerSkillsCli(program);
+
+    await expect(
+      program.parseAsync(["skills", "search", "calendar", "--limit", "1abc"], { from: "user" }),
+    ).rejects.toMatchObject({
+      code: "commander.invalidArgument",
+      exitCode: 1,
+    });
+    expect(searchSkillsFromClawHubMock).not.toHaveBeenCalled();
   });
 
   it("installs a skill from ClawHub into the active workspace", async () => {

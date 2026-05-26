@@ -8,6 +8,7 @@ describe("plugins cli lazy runtime boundary", () => {
 
   afterEach(() => {
     vi.doUnmock("./plugins-cli.runtime.js");
+    vi.doUnmock("./plugins-search-command.js");
     vi.resetModules();
   });
 
@@ -40,6 +41,60 @@ describe("plugins cli lazy runtime boundary", () => {
       },
     );
     expect(runtimeLoaded).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid plugins search limit before loading the search action", async () => {
+    let searchLoaded = false;
+    vi.doMock("./plugins-search-command.js", () => {
+      searchLoaded = true;
+      return {
+        runPluginsSearchCommand: vi.fn(),
+      };
+    });
+
+    const { registerPluginsCli } = await import("./plugins-cli.js");
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({
+      writeErr: () => {},
+      writeOut: () => {},
+    });
+    registerPluginsCli(program);
+
+    await expect(
+      program.parseAsync(["plugins", "search", "calendar", "--limit", "1abc"], {
+        from: "user",
+      }),
+    ).rejects.toMatchObject({
+      code: "commander.invalidArgument",
+      exitCode: 1,
+    });
+    expect(searchLoaded).toBe(false);
+  });
+
+  it("parses valid plugins search limits for the search action", async () => {
+    const runPluginsSearchCommand = vi.fn().mockResolvedValue(undefined);
+    vi.doMock("./plugins-search-command.js", () => ({
+      runPluginsSearchCommand,
+    }));
+
+    const { registerPluginsCli } = await import("./plugins-cli.js");
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({
+      writeErr: () => {},
+      writeOut: () => {},
+    });
+    registerPluginsCli(program);
+
+    await program.parseAsync(["plugins", "search", "calendar", "--limit", "+10", "--json"], {
+      from: "user",
+    });
+
+    expect(runPluginsSearchCommand).toHaveBeenCalledWith(
+      ["calendar"],
+      expect.objectContaining({ json: true, limit: 10 }),
+    );
   });
 
   it("loads the plugins runtime for runtime-backed actions", async () => {
