@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const hoisted = vi.hoisted(() => ({
-  classifyProviderFailoverReasonWithPlugin: vi.fn(() => null),
-  matchesProviderContextOverflowWithPlugin: vi.fn(() => false),
+  classifyProviderFailoverReasonWithPlugin: vi.fn<(...args: unknown[]) => "billing" | null>(
+    () => null,
+  ),
+  matchesProviderContextOverflowWithPlugin: vi.fn<(...args: unknown[]) => boolean>(() => false),
 }));
 
 vi.mock("../../plugins/provider-error-runtime.js", async () => {
