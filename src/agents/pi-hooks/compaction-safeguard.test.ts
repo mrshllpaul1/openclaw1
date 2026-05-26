@@ -1025,8 +1025,10 @@ describe("compaction-safeguard recent-turn preservation", () => {
   });
 
   it("bounds extraction to MAX_EXTRACTION_CHARS budget", () => {
-    // Create messages that exceed 500k chars total
-    const bigContent = "x".repeat(200_000) + " deadbeef12345678";
+    // Create messages that exceed 500k chars total.
+    // Use space padding (not "x") because "x" is hex and creates a 200k-char
+    // regex match in the identifier extractor, making the test unreasonably slow.
+    const bigContent = " ".repeat(200_000) + " deadbeef12345678";
     const messages = [
       { role: "user", content: bigContent },
       { role: "user", content: bigContent },
