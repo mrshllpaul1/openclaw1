@@ -66,18 +66,22 @@ function removeLastPromptOccurrence(text: string, prompt: string): string | null
 }
 
 function findDelimitedRuntimeContextTokenIndex(text: string, token: string, from: number): number {
-  const tokenIndex = text.indexOf(token, Math.max(0, from));
-  if (tokenIndex === -1) {
-    return -1;
+  let searchFrom = Math.max(0, from);
+  for (;;) {
+    const tokenIndex = text.indexOf(token, searchFrom);
+    if (tokenIndex === -1) {
+      return -1;
+    }
+    const before = tokenIndex === 0 ? "" : text.slice(tokenIndex - 1, tokenIndex);
+    const afterIndex = tokenIndex + token.length;
+    const after = afterIndex >= text.length ? "" : text.slice(afterIndex, afterIndex + 1);
+    const startsOnLine = tokenIndex === 0 || before === "\n";
+    const endsOnLine = afterIndex >= text.length || after === "\n" || after === "\r";
+    if (startsOnLine && endsOnLine) {
+      return tokenIndex;
+    }
+    searchFrom = afterIndex;
   }
-  const before = tokenIndex === 0 ? "" : text.slice(tokenIndex - 1, tokenIndex);
-  const afterIndex = tokenIndex + token.length;
-  const after = afterIndex >= text.length ? "" : text.slice(afterIndex, afterIndex + 1);
-  const startsOnLine = tokenIndex === 0 || before === "\n";
-  const endsOnLine = afterIndex >= text.length || after === "\n" || after === "\r";
-  return startsOnLine && endsOnLine
-    ? tokenIndex
-    : findDelimitedRuntimeContextTokenIndex(text, token, afterIndex);
 }
 
 function extractMarkedRuntimeContext(text: string): {
