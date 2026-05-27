@@ -13,6 +13,7 @@ import {
 import { resolveNpmIntegrityDriftWithDefaultMessage } from "../infra/npm-integrity.js";
 import {
   type ManagedNpmRootPeerDependencySnapshot,
+  readManagedNpmRootDependencySpec,
   readManagedNpmRootInstalledDependency,
   readManagedNpmRootPeerDependencySnapshot,
   readOpenClawManagedNpmRootOverrides,
@@ -489,6 +490,53 @@ function resolveInstalledNpmResolutionMismatch(params: {
   return null;
 }
 
+async function resolveReusableNewerManagedDependency(params: {
+  npmRoot: string;
+  packageName: string;
+  requestedResolution: NpmSpecResolution;
+  mode: "install" | "update";
+}): Promise<{
+  dependencySpec: string;
+  installed: ManagedNpmRootInstalledDependency | null;
+  resolution: NpmSpecResolution;
+} | null> {
+  const requestedVersion = params.requestedResolution.version;
+  if (params.mode !== "update" || !requestedVersion) {
+    return null;
+  }
+  let dependencySpec: string | undefined;
+  let installed: ManagedNpmRootInstalledDependency | null;
+  try {
+    dependencySpec = await readManagedNpmRootDependencySpec({
+      npmRoot: params.npmRoot,
+      packageName: params.packageName,
+    });
+    installed = await readManagedNpmRootInstalledDependency({
+      npmRoot: params.npmRoot,
+      packageName: params.packageName,
+    });
+  } catch {
+    return null;
+  }
+  if (!dependencySpec) {
+    return null;
+  }
+  if (compareNpmSemver(dependencySpec, requestedVersion) <= 0) {
+    return null;
+  }
+  return {
+    dependencySpec,
+    installed,
+    resolution: {
+      ...params.requestedResolution,
+      name: params.requestedResolution.name ?? params.packageName,
+      version: dependencySpec,
+      resolvedSpec: `${params.packageName}@${dependencySpec}`,
+      ...(installed?.integrity ? { integrity: installed.integrity } : {}),
+    },
+  };
+}
+
 async function listManagedNpmRootPackageNames(npmRoot: string): Promise<Set<string>> {
   const nodeModulesDir = path.join(npmRoot, "node_modules");
   let entries: Dirent[];
@@ -626,6 +674,41 @@ async function installPluginFromManagedNpmRoot(
     };
   }
 
+  const reusableNewerDependency = await resolveReusableNewerManagedDependency({
+    npmRoot,
+    packageName: params.packageName,
+    requestedResolution: params.npmResolution,
+    mode: effectiveMode,
+  });
+  const expectedNpmResolution = reusableNewerDependency?.resolution ?? params.npmResolution;
+  const managedDependencySpec = reusableNewerDependency?.dependencySpec ?? params.dependencySpec;
+  const installedNewerDependency = reusableNewerDependency?.installed;
+  if (
+    reusableNewerDependency &&
+    installedNewerDependency?.version === reusableNewerDependency.dependencySpec
+  ) {
+    logger.warn?.(
+      `Keeping newer installed ${params.packageName}@${installedNewerDependency.version} instead of downgrading to ${params.npmResolution.version}.`,
+    );
+    const result = await installPluginFromInstalledPackageDir({
+      dangerouslyForceUnsafeInstall: params.dangerouslyForceUnsafeInstall,
+      trustedSourceLinkedOfficialInstall: params.trustedSourceLinkedOfficialInstall,
+      packageDir: installRoot,
+      dependencyScanRootDir: npmRoot,
+      logger,
+      expectedPluginId,
+      mode: effectiveMode,
+      installPolicyRequest: params.installPolicyRequest,
+    });
+    return result.ok
+      ? {
+          ...result,
+          npmResolution: expectedNpmResolution,
+          ...(params.integrityDrift ? { integrityDrift: params.integrityDrift } : {}),
+        }
+      : result;
+  }
+
   logger.info?.(`Installing ${params.displaySpec} into ${npmRoot}…`);
   if (params.packageName !== "openclaw") {
     const repairedOpenClawPeer = await repairManagedNpmRootOpenClawPeer({
@@ -676,7 +759,7 @@ async function installPluginFromManagedNpmRoot(
   await upsertManagedNpmRootDependency({
     npmRoot,
     packageName: params.packageName,
-    dependencySpec: params.dependencySpec,
+    dependencySpec: managedDependencySpec,
     managedOverrides,
   });
   const initialPeerSync = await syncManagedPeerDependenciesForInstall();
@@ -714,7 +797,7 @@ async function installPluginFromManagedNpmRoot(
     await upsertManagedNpmRootDependency({
       npmRoot,
       packageName: params.packageName,
-      dependencySpec: params.dependencySpec,
+      dependencySpec: managedDependencySpec,
       managedOverrides,
       omitUnsupportedManagedOverrides: true,
     });
@@ -859,7 +942,7 @@ async function installPluginFromManagedNpmRoot(
   }
   const resolutionMismatch = resolveInstalledNpmResolutionMismatch({
     packageName: params.packageName,
-    expected: params.npmResolution,
+    expected: expectedNpmResolution,
     installed: installedDependency,
   });
   if (resolutionMismatch) {
@@ -905,7 +988,7 @@ async function installPluginFromManagedNpmRoot(
   }
   return {
     ...result,
-    npmResolution: params.npmResolution,
+    npmResolution: expectedNpmResolution,
     ...(params.integrityDrift ? { integrityDrift: params.integrityDrift } : {}),
   };
 }
