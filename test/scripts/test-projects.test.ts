@@ -310,6 +310,21 @@ describe("scripts/test-projects changed-target routing", () => {
     ]);
   });
 
+  it("routes split channel-broker extension targets to the channel-broker shard", () => {
+    expect(
+      buildVitestRunPlans(["--changed", "origin/main"], process.cwd(), () => [
+        "extensions/channel-broker/src/http-routes.test.ts",
+      ]),
+    ).toEqual([
+      {
+        config: "test/vitest/vitest.extension-channel-broker.config.ts",
+        forwardedArgs: [],
+        includePatterns: ["extensions/channel-broker/src/http-routes.test.ts"],
+        watchMode: false,
+      },
+    ]);
+  });
+
   it("allows explicit split Vitest config targets without treating them as unmatched tests", () => {
     expect(
       findUnmatchedExplicitTestTargets(
@@ -369,6 +384,21 @@ describe("scripts/test-projects changed-target routing", () => {
         config: "test/vitest/vitest.extension-browser.config.ts",
         forwardedArgs: [],
         includePatterns: ["extensions/browser/src/browser/cdp.helpers.test.ts"],
+        watchMode: false,
+      },
+    ]);
+  });
+
+  it("routes channel-broker changes to the channel-broker extension lane", () => {
+    const plans = buildVitestRunPlans(["--changed", "origin/main"], process.cwd(), () => [
+      "extensions/channel-broker/src/channel.ts",
+    ]);
+
+    expect(plans).toEqual([
+      {
+        config: "test/vitest/vitest.extension-channel-broker.config.ts",
+        forwardedArgs: [],
+        includePatterns: ["extensions/channel-broker/src/channel.test.ts"],
         watchMode: false,
       },
     ]);
@@ -1423,6 +1453,7 @@ describe("scripts/test-projects full-suite sharding", () => {
       "test/vitest/vitest.auto-reply-reply.config.ts",
       "test/vitest/vitest.extension-active-memory.config.ts",
       "test/vitest/vitest.extension-acpx.config.ts",
+      "test/vitest/vitest.extension-channel-broker.config.ts",
       "test/vitest/vitest.extension-codex.config.ts",
       "test/vitest/vitest.extension-diffs.config.ts",
       "test/vitest/vitest.extension-discord.config.ts",
