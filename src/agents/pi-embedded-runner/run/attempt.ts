@@ -411,6 +411,7 @@ import {
 import {
   PREEMPTIVE_OVERFLOW_ERROR_TEXT,
   buildPrePromptContextBudgetStatus,
+  estimateAppendOnlyLlmBoundaryTokenPressure,
   formatPrePromptPrecheckLog,
   shouldPreemptivelyCompactBeforePrompt,
 } from "./preemptive-compaction.js";
@@ -4350,6 +4351,17 @@ export async function runEmbeddedAttempt(
                   cfg: params.config,
                   agentId: sessionAgentId,
                 }),
+                // Embedded-runner activeSession.messages is append-only between
+                // prompt submissions, so reuse the WeakMap-cached per-message
+                // estimate. The public helper stays fresh by default.
+                llmBoundaryTokenPressure: {
+                  estimatedPromptTokens: estimateAppendOnlyLlmBoundaryTokenPressure({
+                    messages: activeSession.messages,
+                    systemPrompt: systemPromptForHook,
+                    prompt: promptForModel,
+                  }),
+                  source: "transcript_estimate",
+                },
               });
           if (preemptiveCompaction) {
             contextBudgetStatus = buildPrePromptContextBudgetStatus({

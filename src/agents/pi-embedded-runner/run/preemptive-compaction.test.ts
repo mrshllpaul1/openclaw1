@@ -1,9 +1,13 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import "../../test-helpers/pi-coding-agent-token-mock.js";
 import { estimateToolResultReductionPotential } from "../tool-result-truncation.js";
 
 let PREEMPTIVE_OVERFLOW_ERROR_TEXT: typeof import("./preemptive-compaction.js").PREEMPTIVE_OVERFLOW_ERROR_TEXT;
+let estimateAppendOnlyLlmBoundaryTokenPressure: typeof import("./preemptive-compaction.js").estimateAppendOnlyLlmBoundaryTokenPressure;
 let estimateLlmBoundaryTokenPressure: typeof import("./preemptive-compaction.js").estimateLlmBoundaryTokenPressure;
 let buildPrePromptContextBudgetStatus: typeof import("./preemptive-compaction.js").buildPrePromptContextBudgetStatus;
 let estimatePrePromptTokens: typeof import("./preemptive-compaction.js").estimatePrePromptTokens;
@@ -15,6 +19,7 @@ beforeAll(async () => {
   vi.resetModules();
   ({
     PREEMPTIVE_OVERFLOW_ERROR_TEXT,
+    estimateAppendOnlyLlmBoundaryTokenPressure,
     estimateLlmBoundaryTokenPressure,
     buildPrePromptContextBudgetStatus,
     estimatePrePromptTokens,
@@ -444,5 +449,196 @@ describe("preemptive-compaction", () => {
     expect(potential.maxReducibleChars).toBeGreaterThan(desiredOverflowTokens * 4);
     expect(result.route).toBe("truncate_tool_results_only");
     expect(result.shouldCompact).toBe(false);
+  });
+
+  describe("public estimator freshness", () => {
+    it("returns the same boundary estimate on repeat scans of the same unchanged messages", () => {
+      const messages: AgentMessage[] = [
+        makeAssistantHistory("alpha bravo charlie ".repeat(8)),
+        makeToolResultMessage("result one ".repeat(6), "result two ".repeat(4)),
+        makeAssistantToolCall({ k: "v".repeat(200) }),
+      ];
+      const first = estimateLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const second = estimateLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      expect(second).toBe(first);
+    });
+
+    it("re-reads content after in-place mutation so SDK callers see fresh estimates", () => {
+      // estimateLlmBoundaryTokenPressure is re-exported through
+      // src/plugin-sdk/agent-harness-runtime.ts. Plugin SDK callers may reuse
+      // and mutate AgentMessage objects across calls, so the public helper must
+      // always recount from current content. The append-only WeakMap cache lives
+      // on the internal estimateAppendOnlyLlmBoundaryTokenPressure helper, which
+      // is not part of the SDK surface.
+      const messages: AgentMessage[] = [
+        makeAssistantHistory("baseline content ".repeat(10)),
+        makeToolResultMessage("baseline tool result ".repeat(8)),
+      ];
+      const baseline = estimateLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const assistantContent = (
+        messages[0] as unknown as { content: { type: string; text: string }[] }
+      ).content;
+      assistantContent[0].text = `${assistantContent[0].text} ${"X".repeat(5_000)}`;
+      const afterMutation = estimateLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      expect(afterMutation).toBeGreaterThan(baseline);
+    });
+
+    it("shouldPreemptivelyCompactBeforePrompt recomputes pressure on mutated content by default", () => {
+      const messages: AgentMessage[] = [makeAssistantHistory("seed ".repeat(20))];
+      const before = shouldPreemptivelyCompactBeforePrompt({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+        contextTokenBudget: 8_000,
+        reserveTokens: 256,
+      });
+      const assistantContent = (
+        messages[0] as unknown as { content: { type: string; text: string }[] }
+      ).content;
+      assistantContent[0].text = `${assistantContent[0].text} ${"Y".repeat(20_000)}`;
+      const after = shouldPreemptivelyCompactBeforePrompt({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+        contextTokenBudget: 8_000,
+        reserveTokens: 256,
+      });
+      expect(after.estimatedPromptTokens).toBeGreaterThan(before.estimatedPromptTokens);
+    });
+
+    it("recounts duplicate message identities so repeated entries add their bytes", () => {
+      const shared = makeAssistantHistory("shared content ".repeat(20));
+      const standalone = estimateLlmBoundaryTokenPressure({
+        messages: [shared],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const doubled = estimateLlmBoundaryTokenPressure({
+        messages: [shared, shared],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const empty = estimateLlmBoundaryTokenPressure({
+        messages: [],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      expect(doubled - standalone).toBeGreaterThanOrEqual(standalone - empty - 1);
+      expect(doubled - standalone).toBeLessThanOrEqual(standalone - empty + 1);
+    });
+  });
+
+  describe("internal append-only cached estimator", () => {
+    it("matches the fresh public helper on a single scan", () => {
+      const messages: AgentMessage[] = [
+        makeAssistantHistory("identical content ".repeat(8)),
+        makeToolResultMessage("identical tool result ".repeat(6)),
+      ];
+      const fresh = estimateLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const cached = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      expect(cached).toBe(fresh);
+    });
+
+    it("reflects a new message identity appended after a prior scan", () => {
+      const transcript: AgentMessage[] = [makeAssistantHistory("seed message ".repeat(6))];
+      const before = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages: transcript,
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const onlyNew = makeAssistantHistory("freshly appended ".repeat(6));
+      const onlyNewTokens = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages: [onlyNew],
+        systemPrompt: "",
+        prompt: "",
+      });
+      const baseline = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages: [],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const after = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages: [...transcript, onlyNew],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      expect(after).toBeGreaterThan(before);
+      expect(after - before).toBeLessThanOrEqual(onlyNewTokens + baseline);
+    });
+
+    it("adds the per-message cost for each duplicate identity without short-circuiting on cache hit", () => {
+      // Guards against a regression where a "seen" flag instead of the per-message
+      // cost in the WeakMap would silently drop the second occurrence's bytes.
+      const shared = makeAssistantHistory("shared content ".repeat(20));
+      const standalone = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages: [shared],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const doubled = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages: [shared, shared],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      const empty = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages: [],
+        systemPrompt: "sys",
+        prompt: "ping",
+      });
+      expect(doubled - standalone).toBeGreaterThanOrEqual(standalone - empty - 1);
+      expect(doubled - standalone).toBeLessThanOrEqual(standalone - empty + 1);
+    });
+
+    it("counts assistant tool-call argument bytes identically on repeat scans", () => {
+      const heavyArgs = { payload: "X".repeat(20_000) };
+      const messages = [makeAssistantToolCall(heavyArgs)];
+      const cold = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "",
+        prompt: "",
+      });
+      const warm = estimateAppendOnlyLlmBoundaryTokenPressure({
+        messages,
+        systemPrompt: "",
+        prompt: "",
+      });
+      expect(warm).toBe(cold);
+    });
+
+    it("is not re-exported through the plugin SDK surface", () => {
+      // The append-only cached estimator must stay an internal embedded-runner
+      // helper. Reading the SDK file directly guards against an accidental
+      // future re-export through src/plugin-sdk/agent-harness-runtime.ts.
+      const sdkPath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../../plugin-sdk/agent-harness-runtime.ts",
+      );
+      const sdk = readFileSync(sdkPath, "utf8");
+      expect(sdk).not.toContain("estimateAppendOnlyLlmBoundaryTokenPressure");
+    });
   });
 });
