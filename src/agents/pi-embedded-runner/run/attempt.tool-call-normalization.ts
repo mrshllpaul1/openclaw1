@@ -887,17 +887,6 @@ function isRetainableNonVisibleBlock(block: Record<string, unknown>): boolean {
 const STANDALONE_TEXT_TOOL_CALL_PROMOTION_STOP_REASONS = new Set<unknown>(["stop"]);
 const STANDALONE_TEXT_TOOL_CALL_SCRUB_STOP_REASONS = new Set<unknown>(["stop", "length"]);
 
-function extractStandaloneTextToolCallCandidate(message: unknown):
-  | {
-      text: string;
-    }
-  | undefined {
-  return extractStandaloneTextToolCallCandidateForStopReasons(
-    message,
-    STANDALONE_TEXT_TOOL_CALL_PROMOTION_STOP_REASONS,
-  );
-}
-
 function extractStandaloneTextToolCallCandidateForStopReasons(
   message: unknown,
   allowedStopReasons: ReadonlySet<unknown>,
@@ -952,11 +941,104 @@ function promoteStandaloneTextToolCallMessage(
   if (!allowedToolNames || allowedToolNames.size === 0) {
     return undefined;
   }
-  const candidate = extractStandaloneTextToolCallCandidate(message);
-  if (!candidate) {
+  const messageRecord = asRecord(message);
+  if (
+    !messageRecord ||
+    messageRecord.role !== "assistant" ||
+    !STANDALONE_TEXT_TOOL_CALL_PROMOTION_STOP_REASONS.has(messageRecord.stopReason)
+  ) {
     return undefined;
   }
-  const parsedBlocks = parseStandalonePlainTextToolCallBlocks(candidate.text);
+
+  const originalContent = messageRecord.content;
+  if (typeof originalContent === "string") {
+    const text = originalContent.trim();
+    if (!text) {
+      return undefined;
+    }
+    const toolCalls = createPromotedTextToolCallBlocks(text, allowedToolNames);
+    if (!toolCalls) {
+      return undefined;
+    }
+    return {
+      ...messageRecord,
+      content: toolCalls,
+      stopReason: "toolUse",
+    };
+  }
+
+  if (!Array.isArray(originalContent)) {
+    return undefined;
+  }
+
+  const content: Array<Record<string, unknown>> = [];
+  let promotedTextBlock = false;
+  let textParts: string[] = [];
+  const flushTextParts = (): boolean | undefined => {
+    if (textParts.length === 0) {
+      return false;
+    }
+    const text = textParts.join("\n").trim();
+    textParts = [];
+    if (!text) {
+      return false;
+    }
+    const toolCalls = createPromotedTextToolCallBlocks(text, allowedToolNames);
+    if (!toolCalls) {
+      return undefined;
+    }
+    content.push(...toolCalls);
+    return true;
+  };
+
+  for (const block of originalContent) {
+    const blockRecord = asRecord(block);
+    if (!blockRecord) {
+      return undefined;
+    }
+    if (blockRecord.type === "text") {
+      if (typeof blockRecord.text !== "string") {
+        return undefined;
+      }
+      const text = blockRecord.text.trim();
+      if (!text) {
+        continue;
+      }
+      textParts.push(blockRecord.text);
+      continue;
+    }
+    const promotedTextRun = flushTextParts();
+    if (promotedTextRun === undefined) {
+      return undefined;
+    }
+    promotedTextBlock ||= promotedTextRun;
+    if (isRetainableNonVisibleBlock(blockRecord)) {
+      content.push(blockRecord);
+      continue;
+    }
+    return undefined;
+  }
+  const promotedTrailingTextRun = flushTextParts();
+  if (promotedTrailingTextRun === undefined) {
+    return undefined;
+  }
+  promotedTextBlock ||= promotedTrailingTextRun;
+  if (!promotedTextBlock) {
+    return undefined;
+  }
+
+  return {
+    ...messageRecord,
+    content,
+    stopReason: "toolUse",
+  };
+}
+
+function createPromotedTextToolCallBlocks(
+  text: string,
+  allowedToolNames: Set<string>,
+): PromotedTextToolCallBlock[] | undefined {
+  const parsedBlocks = parseStandalonePlainTextToolCallBlocks(text);
   if (!parsedBlocks) {
     return undefined;
   }
@@ -969,32 +1051,7 @@ function promoteStandaloneTextToolCallMessage(
     }
     toolCalls.push(createPromotedTextToolCallBlock(block, resolvedName));
   }
-
-  const messageRecord = message as Record<string, unknown>;
-  const originalContent = messageRecord.content;
-  let insertedToolCalls = false;
-  const content = Array.isArray(originalContent)
-    ? originalContent.flatMap((block) => {
-        const blockRecord = asRecord(block);
-        if (blockRecord?.type !== "text") {
-          return blockRecord && isRetainableNonVisibleBlock(blockRecord) ? [blockRecord] : [];
-        }
-        if (typeof blockRecord.text !== "string" || !blockRecord.text.trim()) {
-          return [];
-        }
-        if (insertedToolCalls) {
-          return [];
-        }
-        insertedToolCalls = true;
-        return toolCalls;
-      })
-    : toolCalls;
-
-  return {
-    ...messageRecord,
-    content,
-    stopReason: "toolUse",
-  };
+  return toolCalls;
 }
 
 function createPromotedToolCallEvents(
