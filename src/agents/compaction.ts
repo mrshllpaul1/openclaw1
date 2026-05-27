@@ -543,27 +543,37 @@ export async function summarizeInStages(params: {
 
   const partialSummaries: string[] = [];
   let consecutiveFallbackSplits = 0;
+  let circuitBreakerOpened = false;
+
   for (const chunk of splits) {
     const summary = await summarizeWithFallback({
       ...params,
       messages: chunk,
       previousSummary: undefined,
     });
+
     const isGenericFallback = summary.startsWith("Context contained");
     if (isGenericFallback) {
       consecutiveFallbackSplits += 1;
     } else {
       consecutiveFallbackSplits = 0;
     }
+
     partialSummaries.push(summary);
+
     if (consecutiveFallbackSplits >= COMPACTION_CIRCUIT_BREAKER_THRESHOLD) {
       log.warn("compaction circuit breaker triggered in summarizeInStages", {
         consecutiveFallbackSplits,
         completedSplits: partialSummaries.length,
         totalSplits: splits.length,
       });
+      circuitBreakerOpened = true;
       break;
     }
+  }
+
+  if (circuitBreakerOpened) {
+    return partialSummaries.join("\n\n");
   }
 
   if (partialSummaries.length === 1) {

@@ -93,6 +93,43 @@ describe("compaction circuit breaker in summarizeInStages (#58838)", () => {
     vi.useRealTimers();
   });
 
+  it("skips remaining splits and merge retry after circuit breaker opens", async () => {
+    vi.useFakeTimers();
+    // Each failing summarizeWithFallback burns 6 calls (3 first attempt + 3 oversize).
+    // With 5 splits and circuit breaker at 2 consecutive failures:
+    // - Split 1: 6 failures -> fallback (consecutive: 1)
+    // - Split 2: 6 failures -> fallback (consecutive: 2, breaker opens)
+    // - Splits 3-5: SKIPPED
+    // - Merge retry: SKIPPED (breaker returns early)
+    // Total calls: 12 (not 30+1 for merge)
+
+    mockGenerateSummary.mockRejectedValue(NON_TERMINAL_ERROR);
+
+    const messages = buildSplitMessages(5);
+    const promise = summarizeInStages({
+      messages,
+      model: testModel,
+      apiKey: "test-key",
+      signal: new AbortController().signal,
+      reserveTokens: 4000,
+      maxChunkTokens: 4000,
+      contextWindow: 128000,
+      parts: 5,
+      minMessagesForSplit: 2,
+    });
+
+    await vi.runAllTimersAsync();
+    const result = await promise;
+
+    // Circuit breaker should stop after 2 splits
+    // Each split burns 6 calls (3 initial + 3 oversize retry)
+    // Total: 2 splits × 6 calls = 12 calls
+    // NO merge retry (breaker returns early)
+    expect(mockGenerateSummary).toHaveBeenCalledTimes(12);
+    expect(result).toContain("Context contained");
+    vi.useRealTimers();
+  });
+
   it("resets circuit breaker counter on successful split", async () => {
     vi.useFakeTimers();
     // Each failing summarizeWithFallback burns 6 calls (3 first attempt + 3 oversize).
