@@ -145,7 +145,7 @@ export type RunEmbeddedPiAgentParams = {
   bootstrapPromptWarningSignature?: string;
   execOverrides?: Pick<
     ExecToolDefaults,
-    "host" | "mode" | "security" | "ask" | "node" | "notifyOnExit" | "notifyOnExitEmptySuccess"
+    "host" | "security" | "ask" | "node" | "notifyOnExit" | "notifyOnExitEmptySuccess"
   >;
   bashElevated?: ExecElevatedDefaults;
   timeoutMs: number;

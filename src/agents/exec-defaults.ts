@@ -29,6 +29,8 @@ type ResolvedExecConfig = {
   node?: string;
 };
 
+type ExecOverridesConfig = Omit<ResolvedExecConfig, "mode">;
+
 function hasLegacyExecPolicyOverride(exec?: ResolvedExecConfig): boolean {
   return exec?.security !== undefined || exec?.ask !== undefined;
 }
@@ -79,7 +81,7 @@ function applySessionLegacyExecPolicyLayer(
 function resolveExecConfigState(params: {
   cfg?: OpenClawConfig;
   sessionEntry?: SessionEntry;
-  execOverrides?: ResolvedExecConfig;
+  execOverrides?: ExecOverridesConfig;
   agentId?: string;
   sessionKey?: string;
 }): {
@@ -134,7 +136,7 @@ function resolveExecSandboxAvailability(params: {
 export function canExecRequestNode(params: {
   cfg?: OpenClawConfig;
   sessionEntry?: SessionEntry;
-  execOverrides?: ResolvedExecConfig;
+  execOverrides?: ExecOverridesConfig;
   agentId?: string;
   sessionKey?: string;
   sandboxAvailable?: boolean;
@@ -154,7 +156,7 @@ export function canExecRequestNode(params: {
 export function resolveExecDefaults(params: {
   cfg?: OpenClawConfig;
   sessionEntry?: SessionEntry;
-  execOverrides?: ResolvedExecConfig;
+  execOverrides?: ExecOverridesConfig;
   agentId?: string;
   sessionKey?: string;
   sandboxAvailable?: boolean;

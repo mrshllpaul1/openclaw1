@@ -1438,16 +1438,6 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]
         },
       }),
     ).toBe("full");
-    expect(
-      resolveOpenClawExecModeForCodexAppServer({
-        config,
-        agentId: "main",
-        execOverrides: {
-          mode: "auto",
-          security: "full",
-        },
-      }),
-    ).toBe("auto");
   });
 
   it("preserves legacy full exec security before applying current ask overrides", () => {

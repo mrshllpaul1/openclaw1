@@ -8,7 +8,7 @@ type EmbeddedFullAccessExecPolicy = Pick<ExecToolDefaults, "mode" | "security" |
 type EmbeddedFullAccessHostPolicy = Pick<ExecToolDefaults, "security" | "ask">;
 type EmbeddedSandboxInfoExecOverrides = Pick<
   ExecToolDefaults,
-  "host" | "mode" | "security" | "ask" | "node"
+  "host" | "security" | "ask" | "node"
 >;
 
 function execPolicyBlocksFullAccess(params: {

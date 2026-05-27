@@ -1966,7 +1966,6 @@ describe("runCodexAppServerAttempt", () => {
     } as EmbeddedRunAttemptParams["config"];
     params.disableTools = false;
     params.config = runtimeConfig;
-    params.execOverrides = { mode: "auto" };
     params.runtimePlan = createCodexRuntimePlanFixture();
     const factoryOptions: unknown[] = [];
     __testing.setOpenClawCodingToolsFactoryForTests((options) => {
@@ -1993,7 +1992,7 @@ describe("runCodexAppServerAttempt", () => {
     expect(factoryOptions).toHaveLength(1);
     expect(toolOptions.config).toBe(runtimeConfig);
     expect(toolOptions.exec?.config).toBe(runtimeConfig);
-    expect(toolOptions.exec?.mode).toBe("auto");
+    expect(toolOptions.exec?.mode).toBeUndefined();
   });
 
   it("uses the tool auth profile store for Codex dynamic tool construction", async () => {

@@ -1144,7 +1144,6 @@ function resolveOpenClawExecPolicyFromConfig(params: {
 
 export function resolveOpenClawExecModeForCodexAppServer(params: {
   execOverrides?: {
-    mode?: unknown;
     security?: unknown;
     ask?: unknown;
   };
@@ -1158,7 +1157,6 @@ export function resolveOpenClawExecModeForCodexAppServer(params: {
 
 export function resolveOpenClawExecPolicyForCodexAppServer(params: {
   execOverrides?: {
-    mode?: unknown;
     security?: unknown;
     ask?: unknown;
   };
