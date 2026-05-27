@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, streamSimple } from "@earendil-works/pi-ai";
 import { streamWithPayloadPatch } from "../agents/pi-embedded-runner/stream-payload-utils.js";
+import {
+  normalizePlainTextToolCallStreamEvents,
+  scrubOverCapPlainTextToolCallMessage,
+  type PlainTextToolCallNameMatcher,
+  type PlainTextToolCallMessageNormalization,
+} from "../shared/plain-text-tool-call-stream-normalizer.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import type { ProviderWrapStreamFnContext } from "./plugin-entry.js";
 import { parseStandalonePlainTextToolCallBlocks } from "./tool-payload.js";
@@ -38,191 +44,6 @@ function resolveContextToolNames(context: Parameters<StreamFn>[1]): Set<string> 
     })
     .filter((name): name is string => Boolean(name));
   return new Set(names);
-}
-
-function couldStillBePlainTextToolCall(text: string, toolNames: Set<string>): boolean {
-  if (text.length > 256_000) {
-    return false;
-  }
-  const trimmed = text.trimStart();
-  return (
-    trimmed.length === 0 ||
-    couldStillBeBracketedToolCall(trimmed, toolNames) ||
-    couldStillBeHarmonyToolCall(trimmed, toolNames)
-  );
-}
-
-function matchesLiteralPrefix(text: string, literal: string): boolean {
-  return literal.startsWith(text) || text.startsWith(literal);
-}
-
-function skipHorizontalWhitespace(text: string, start: number): number {
-  let cursor = start;
-  while (text[cursor] === " " || text[cursor] === "\t") {
-    cursor += 1;
-  }
-  return cursor;
-}
-
-function isToolNameChar(char: string | undefined): boolean {
-  return Boolean(char && /[A-Za-z0-9_-]/.test(char));
-}
-
-function hasToolNamePrefix(toolNames: Set<string>, prefix: string): boolean {
-  for (const toolName of toolNames) {
-    if (toolName.startsWith(prefix)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function couldStillBeJsonPayload(text: string, start: number): boolean {
-  let cursor = start;
-  while (cursor < text.length && /\s/.test(text[cursor] ?? "")) {
-    cursor += 1;
-  }
-  return cursor >= text.length || text[cursor] === "{";
-}
-
-function couldStillBeBracketedToolCall(text: string, toolNames: Set<string>): boolean {
-  if (!text.startsWith("[")) {
-    return false;
-  }
-
-  const toolPrefix = "[tool:";
-  if (matchesLiteralPrefix(text, toolPrefix)) {
-    if (text.length <= toolPrefix.length) {
-      return true;
-    }
-    let cursor = toolPrefix.length;
-    while (isToolNameChar(text[cursor])) {
-      cursor += 1;
-    }
-    const name = text.slice(toolPrefix.length, cursor);
-    if (!name || !hasToolNamePrefix(toolNames, name)) {
-      return false;
-    }
-    if (cursor >= text.length) {
-      return true;
-    }
-    if (text[cursor] !== "]") {
-      return false;
-    }
-    return couldStillBeJsonPayload(text, cursor + 1);
-  }
-
-  let cursor = 1;
-  while (isToolNameChar(text[cursor])) {
-    cursor += 1;
-  }
-  const name = text.slice(1, cursor);
-  if (!name || !hasToolNamePrefix(toolNames, name)) {
-    return false;
-  }
-  if (cursor >= text.length) {
-    return true;
-  }
-  if (text[cursor] !== "]") {
-    return false;
-  }
-
-  cursor = skipHorizontalWhitespace(text, cursor + 1);
-  if (cursor >= text.length) {
-    return true;
-  }
-  if (text[cursor] === "\r") {
-    if (cursor + 1 >= text.length) {
-      return true;
-    }
-    return couldStillBeJsonPayload(text, text[cursor + 1] === "\n" ? cursor + 2 : cursor + 1);
-  }
-  if (text[cursor] !== "\n") {
-    return false;
-  }
-  return couldStillBeJsonPayload(text, cursor + 1);
-}
-
-function couldStillBeHarmonyToolCall(text: string, toolNames: Set<string>): boolean {
-  const channelMarker = "<|channel|>";
-  let cursor = 0;
-  if (matchesLiteralPrefix(text, channelMarker)) {
-    if (text.length <= channelMarker.length) {
-      return true;
-    }
-    cursor = channelMarker.length;
-  }
-
-  const rest = text.slice(cursor);
-  const channel = ["commentary", "analysis", "final"].find((candidate) =>
-    matchesLiteralPrefix(rest, candidate),
-  );
-  if (!channel) {
-    return false;
-  }
-  if (rest.length <= channel.length) {
-    return true;
-  }
-
-  cursor += channel.length;
-  cursor = skipHorizontalWhitespace(text, cursor);
-  if (cursor >= text.length) {
-    return true;
-  }
-
-  const toMarker = "to=";
-  const toRest = text.slice(cursor);
-  if (!matchesLiteralPrefix(toRest, toMarker)) {
-    return false;
-  }
-  if (toRest.length <= toMarker.length) {
-    return true;
-  }
-
-  cursor += toMarker.length;
-  const nameStart = cursor;
-  while (isToolNameChar(text[cursor])) {
-    cursor += 1;
-  }
-  const name = text.slice(nameStart, cursor);
-  if (!name || !hasToolNamePrefix(toolNames, name)) {
-    return false;
-  }
-  if (cursor >= text.length) {
-    return true;
-  }
-
-  cursor = skipHorizontalWhitespace(text, cursor);
-  if (cursor >= text.length) {
-    return true;
-  }
-  if (!toolNames.has(name)) {
-    return false;
-  }
-
-  const codeMarker = "code";
-  const codeRest = text.slice(cursor);
-  if (!matchesLiteralPrefix(codeRest, codeMarker)) {
-    return false;
-  }
-  if (codeRest.length <= codeMarker.length) {
-    return true;
-  }
-
-  cursor += codeMarker.length;
-  while (cursor < text.length && /\s/.test(text[cursor] ?? "")) {
-    cursor += 1;
-  }
-  if (cursor >= text.length) {
-    return true;
-  }
-
-  const messageMarker = "<|message|>";
-  const messageRest = text.slice(cursor);
-  if (matchesLiteralPrefix(messageRest, messageMarker)) {
-    return true;
-  }
-  return text[cursor] === "{";
 }
 
 function createSyntheticToolCallId(): string {
@@ -328,6 +149,71 @@ function emitPromotedToolCallEvents(
   });
 }
 
+function extractPlainTextToolCallCandidate(message: unknown): string | undefined {
+  const messageRecord = toRecord(message);
+  if (!messageRecord) {
+    return undefined;
+  }
+  const content = messageRecord.content;
+  if (typeof content === "string") {
+    const text = content.trim();
+    return text || undefined;
+  }
+  if (!Array.isArray(content)) {
+    return undefined;
+  }
+
+  const textParts: string[] = [];
+  for (const block of content) {
+    const blockRecord = toRecord(block);
+    if (!blockRecord) {
+      return undefined;
+    }
+    if (blockRecord.type !== "text") {
+      continue;
+    }
+    if (typeof blockRecord.text !== "string") {
+      return undefined;
+    }
+    if (blockRecord.text.trim()) {
+      textParts.push(blockRecord.text);
+    }
+  }
+  const text = textParts.join("\n").trim();
+  return text || undefined;
+}
+
+function createProviderToolNameMatcher(toolNames: Set<string>): PlainTextToolCallNameMatcher {
+  return {
+    hasExactName: (name) => toolNames.has(name),
+    hasNamePrefix: (prefix) => {
+      for (const toolName of toolNames) {
+        if (toolName.startsWith(prefix)) {
+          return true;
+        }
+      }
+      return false;
+    },
+  };
+}
+
+function normalizeProviderDoneMessage(
+  message: unknown,
+  toolNames: Set<string>,
+  matcher: PlainTextToolCallNameMatcher,
+): PlainTextToolCallMessageNormalization {
+  const scrubbedMessage = scrubOverCapPlainTextToolCallMessage({
+    candidateText: extractPlainTextToolCallCandidate(message),
+    matcher,
+    message,
+  });
+  if (scrubbedMessage) {
+    return { kind: "scrubbed", message: scrubbedMessage };
+  }
+  const promotedMessage = promotePlainTextToolCalls(message, toolNames);
+  return promotedMessage ? { kind: "promoted", message: promotedMessage } : undefined;
+}
+
 function wrapPlainTextToolCallStream(
   source: ReturnType<StreamFn>,
   context: Parameters<StreamFn>[1],
@@ -336,12 +222,11 @@ function wrapPlainTextToolCallStream(
   if (toolNames.size === 0) {
     return source;
   }
+  const matcher = createProviderToolNameMatcher(toolNames);
   const output = createAssistantMessageEventStream();
   const stream = output as unknown as { push(event: unknown): void; end(): void };
 
   void (async () => {
-    const bufferedTextEvents: unknown[] = [];
-    let bufferedText = "";
     let ended = false;
     const endStream = () => {
       if (!ended) {
@@ -349,54 +234,25 @@ function wrapPlainTextToolCallStream(
         stream.end();
       }
     };
-    const flushBufferedTextEvents = () => {
-      for (const event of bufferedTextEvents.splice(0)) {
-        stream.push(event);
-      }
-      bufferedText = "";
-    };
 
     try {
-      for await (const event of source as AsyncIterable<unknown>) {
-        const record = toRecord(event);
-        const type = typeof record?.type === "string" ? record.type : "";
-
-        if (type === "text_start" || type === "text_delta" || type === "text_end") {
-          bufferedTextEvents.push(event);
-          if (typeof record?.delta === "string") {
-            bufferedText += record.delta;
-          } else if (typeof record?.content === "string" && !bufferedText) {
-            bufferedText = record.content;
-          }
-          if (!couldStillBePlainTextToolCall(bufferedText, toolNames)) {
-            flushBufferedTextEvents();
-          }
-          continue;
-        }
-
-        if (type === "done") {
-          const promotedMessage = promotePlainTextToolCalls(record?.message, toolNames);
-          if (promotedMessage) {
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
-            emitPromotedToolCallEvents(stream, promotedMessage);
-            stream.push({ ...record, reason: "toolUse", message: promotedMessage });
-          } else {
-            flushBufferedTextEvents();
-            stream.push(event);
-          }
-          endStream();
-          return;
-        }
-
-        flushBufferedTextEvents();
+      const normalizedEvents = normalizePlainTextToolCallStreamEvents(
+        source as AsyncIterable<unknown>,
+        {
+          createPromotedToolCallEvents: (message) => {
+            const events: unknown[] = [];
+            emitPromotedToolCallEvents({ push: (event: unknown) => events.push(event) }, message);
+            return events;
+          },
+          matcher,
+          normalizeDoneMessage: ({ message }) =>
+            normalizeProviderDoneMessage(message, toolNames, matcher),
+          stopAfterDone: true,
+        },
+      );
+      for await (const event of normalizedEvents) {
         stream.push(event);
-        if (type === "error") {
-          endStream();
-          return;
-        }
       }
-      flushBufferedTextEvents();
     } catch (error) {
       stream.push({
         type: "error",
