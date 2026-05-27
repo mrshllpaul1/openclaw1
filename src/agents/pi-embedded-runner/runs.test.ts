@@ -1,9 +1,18 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { importFreshModule } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   testing as replyRunTesting,
   createReplyOperation,
 } from "../../auto-reply/reply/reply-run-registry.js";
+import { setDiagnosticsEnabledForProcess } from "../../infra/diagnostic-events.js";
+import {
+  getDiagnosticSessionState,
+  resetDiagnosticSessionStateForTest,
+} from "../../logging/diagnostic-session-state.js";
+import { diagnosticLogger } from "../../logging/diagnostic.js";
 import {
   testing,
   abortAndDrainEmbeddedPiRun,
@@ -17,8 +26,10 @@ import {
   queueEmbeddedPiMessageWithOutcomeAsync,
   requestEmbeddedRunModelSwitch,
   resolveActiveEmbeddedRunHandleSessionId,
+  resolveActiveEmbeddedRunHandleSessionIdBySessionFile,
   setActiveEmbeddedRun,
   updateActiveEmbeddedRunSnapshot,
+  updateActiveEmbeddedRunSessionFile,
   waitForActiveEmbeddedRuns,
 } from "./runs.js";
 
@@ -46,6 +57,8 @@ describe("pi-embedded runner run registry", () => {
   afterEach(() => {
     testing.resetActiveEmbeddedRuns();
     replyRunTesting.resetReplyRunRegistry();
+    resetDiagnosticSessionStateForTest();
+    setDiagnosticsEnabledForProcess(false);
     vi.restoreAllMocks();
   });
 
@@ -78,6 +91,49 @@ describe("pi-embedded runner run registry", () => {
     expect(aborted).toBe(true);
     expect(abortA).toHaveBeenCalledTimes(1);
     expect(abortB).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves active embedded runs by canonical session file", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-run-registry-"));
+    try {
+      const sessionFile = path.join(tempDir, "session.jsonl");
+      const symlinkFile = path.join(tempDir, "session-link.jsonl");
+      await fs.writeFile(sessionFile, '{"type":"session"}\n', "utf8");
+      await fs.symlink(sessionFile, symlinkFile);
+      const handle = createRunHandle();
+
+      setActiveEmbeddedRun("session-file-run", handle, "agent:main:visible", sessionFile);
+
+      expect(resolveActiveEmbeddedRunHandleSessionIdBySessionFile(symlinkFile)).toBe(
+        "session-file-run",
+      );
+
+      clearActiveEmbeddedRun("session-file-run", handle, "agent:main:visible", sessionFile);
+      expect(resolveActiveEmbeddedRunHandleSessionIdBySessionFile(symlinkFile)).toBeUndefined();
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("records active run session files in diagnostic state for heartbeat recovery", () => {
+    setDiagnosticsEnabledForProcess(true);
+    const sessionFile = "/tmp/openclaw-run-registry-session.jsonl";
+    const handle = createRunHandle();
+
+    setActiveEmbeddedRun("session-file-diagnostics", handle, "agent:main:visible", sessionFile);
+
+    expect(getDiagnosticSessionState({ sessionId: "session-file-diagnostics" }).sessionFile).toBe(
+      sessionFile,
+    );
+
+    updateActiveEmbeddedRunSessionFile(
+      "session-file-diagnostics",
+      "/tmp/openclaw-run-registry-rotated.jsonl",
+    );
+
+    expect(getDiagnosticSessionState({ sessionId: "session-file-diagnostics" }).sessionFile).toBe(
+      "/tmp/openclaw-run-registry-rotated.jsonl",
+    );
   });
 
   it("passes steering options to active embedded runs", () => {
@@ -354,6 +410,35 @@ describe("pi-embedded runner run registry", () => {
 
     expect(isEmbeddedPiRunHandleActive("session-a")).toBe(false);
     expect(resolveActiveEmbeddedRunHandleSessionId("agent:main:main")).toBeUndefined();
+  });
+
+  it("treats repeated clears for a completed run handle as idempotent", () => {
+    const debugSpy = vi.spyOn(diagnosticLogger, "debug").mockImplementation(() => undefined);
+    const handle = createRunHandle();
+
+    setActiveEmbeddedRun("session-repeat-clear", handle, "agent:main:main");
+    clearActiveEmbeddedRun("session-repeat-clear", handle, "agent:main:main");
+    clearActiveEmbeddedRun("session-repeat-clear", handle, "agent:main:main");
+
+    expect(isEmbeddedPiRunHandleActive("session-repeat-clear")).toBe(false);
+    expect(resolveActiveEmbeddedRunHandleSessionId("agent:main:main")).toBeUndefined();
+    expect(
+      debugSpy.mock.calls.some(([message]) => message.includes("reason=handle_mismatch")),
+    ).toBe(false);
+  });
+
+  it("still logs handle mismatches when another run owns the session", () => {
+    const debugSpy = vi.spyOn(diagnosticLogger, "debug").mockImplementation(() => undefined);
+    const staleHandle = createRunHandle();
+    const activeHandle = createRunHandle();
+
+    setActiveEmbeddedRun("session-handle-replaced", activeHandle);
+    clearActiveEmbeddedRun("session-handle-replaced", staleHandle);
+
+    expect(isEmbeddedPiRunHandleActive("session-handle-replaced")).toBe(true);
+    expect(
+      debugSpy.mock.calls.some(([message]) => message.includes("reason=handle_mismatch")),
+    ).toBe(true);
   });
 
   it("tracks and clears per-session transcript snapshots for active runs", () => {
