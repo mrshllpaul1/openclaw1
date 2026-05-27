@@ -53,7 +53,7 @@ function makeRuntime(resolveMentionPatternsEnabled = vi.fn(() => true)): Gateway
         resolveStorePath: vi.fn(() => "/tmp/openclaw/qqbot-sessions.json"),
         recordInboundSession: vi.fn(async () => undefined),
       },
-      turn: { run: vi.fn() },
+      inbound: { run: vi.fn() },
       text: { chunkMarkdownText: (text: string) => [text] },
       mentions: { resolveMentionPatternsEnabled },
     },

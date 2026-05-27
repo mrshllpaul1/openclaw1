@@ -11,18 +11,18 @@ import {
   implicitMentionKindWhen,
   logInboundDrop,
   matchesMentionWithExplicit,
+  recordDroppedChannelInboundHistory,
   resolveEnvelopeFormatOptions,
   resolveMentionPatternsEnabled,
   resolveUnmentionedGroupInboundPolicy,
   toInboundMediaFacts,
 } from "openclaw/plugin-sdk/channel-inbound";
-import { resolveChannelMessageSourceReplyDeliveryMode } from "openclaw/plugin-sdk/channel-message";
+import { resolveChannelMessageSourceReplyDeliveryMode } from "openclaw/plugin-sdk/channel-outbound";
 import { hasControlCommand } from "openclaw/plugin-sdk/command-detection";
 import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
 import { shouldHandleTextCommands } from "openclaw/plugin-sdk/command-surface";
 import { ensureConfiguredBindingRouteReady } from "openclaw/plugin-sdk/conversation-runtime";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
-import { recordDroppedChannelTurnHistory } from "openclaw/plugin-sdk/inbound-reply-dispatch";
 import { mimeTypeFromFilePath } from "openclaw/plugin-sdk/media-mime";
 import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
 import type { FinalizedMsgContext } from "openclaw/plugin-sdk/reply-runtime";
@@ -982,7 +982,7 @@ export async function prepareSlackMessage(params: {
         : null;
     const timestamp = message.ts ? Math.round(Number(message.ts) * 1000) : undefined;
     const senderName = pendingBody ? await resolveSenderName() : undefined;
-    await recordDroppedChannelTurnHistory({
+    await recordDroppedChannelInboundHistory({
       input: {
         id: message.ts ?? `${message.channel}:${Date.now()}`,
         timestamp,
@@ -1247,8 +1247,6 @@ export async function prepareSlackMessage(params: {
 
   const ctxPayload = buildChannelInboundEventContext({
     channel: "slack",
-    provider: "slack",
-    surface: "slack",
     accountId: route.accountId,
     messageId: message.ts,
     timestamp: message.ts ? Math.round(Number(message.ts) * 1000) : undefined,
@@ -1265,10 +1263,6 @@ export async function prepareSlackMessage(params: {
       spaceId: ctx.teamId || undefined,
       threadId: directThreadRoutedToDmSession ? undefined : effectiveMessageThreadId,
       nativeChannelId: message.channel,
-      routePeer: {
-        kind: chatType,
-        id: message.channel,
-      },
     },
     route: {
       agentId: route.agentId,
@@ -1278,7 +1272,6 @@ export async function prepareSlackMessage(params: {
     },
     reply: {
       to: slackTo,
-      originatingTo: slackTo,
       replyToId: threadContext.replyToId,
       messageThreadId: directThreadRoutedToDmSession ? undefined : effectiveMessageThreadId,
       nativeChannelId: message.channel,
@@ -1289,7 +1282,6 @@ export async function prepareSlackMessage(params: {
       bodyForAgent: rawBody,
       rawBody,
       commandBody,
-      envelopeFrom,
       inboundHistory,
     },
     access: {
@@ -1305,9 +1297,6 @@ export async function prepareSlackMessage(params: {
       },
       commands: {
         authorized: commandAuthorized,
-        allowTextCommands,
-        useAccessGroups: false,
-        authorizers: [],
       },
     },
     media: toInboundMediaFacts(effectiveMedia),

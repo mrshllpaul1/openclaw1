@@ -1,4 +1,4 @@
-import type { MessageReceipt } from "openclaw/plugin-sdk/channel-message";
+import type { MessageReceipt } from "openclaw/plugin-sdk/channel-outbound";
 import type { MentionPatternsPolicyConfig } from "openclaw/plugin-sdk/config-contracts";
 import type { Style } from "./zca-constants.js";
 
