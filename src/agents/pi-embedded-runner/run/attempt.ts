@@ -3899,6 +3899,7 @@ export async function runEmbeddedAttempt(
             log.debug(orphanRepairMessage);
           }
         }
+        const promptForModelBeforeRuntimeContextSplit = effectivePrompt;
         if (!isRawModelRun) {
           effectivePrompt = annotateInterSessionPromptText(effectivePrompt, params.inputProvenance);
         }
@@ -3925,6 +3926,9 @@ export async function runEmbeddedAttempt(
           const promptSubmission = resolveRuntimeContextPromptParts({
             effectivePrompt,
             transcriptPrompt: effectiveTranscriptPrompt,
+            modelPrompt: effectiveTranscriptPrompt?.trim()
+              ? promptForModelBeforeRuntimeContextSplit
+              : undefined,
             emptyTranscriptMode: params.suppressNextUserMessagePersistence
               ? "model-prompt"
               : "runtime-event",
