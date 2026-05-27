@@ -281,6 +281,7 @@ export async function handlePendingApprovalRequest<
   requestEvent: RequestedApprovalEvent<TPayload>;
   twoPhase: boolean;
   approvalKind?: "exec" | "plugin";
+  keepPendingWithoutRoute?: boolean;
   deliverRequest: () => boolean | Promise<boolean>;
   afterDecision?: (
     decision: ExecApprovalDecision | null,
@@ -331,6 +332,7 @@ export async function handlePendingApprovalRequest<
 
   if (
     params.requireDeliveryRoute !== false &&
+    !params.keepPendingWithoutRoute &&
     !hasApprovalClients &&
     !hasTurnSourceRoute &&
     !delivered
