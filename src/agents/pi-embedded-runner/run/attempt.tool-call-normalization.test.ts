@@ -304,6 +304,118 @@ describe("wrapStreamFnPromoteStandaloneTextToolCalls", () => {
     expect(JSON.stringify(events)).not.toContain(rawToolText);
   });
 
+  it("preserves interleaved event content indexes when buffered text is scrubbed first", async () => {
+    const rawToolText = [
+      "[tool:exec]",
+      "<parameter=command>",
+      "pwd",
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        { type: "text", text: rawToolText },
+        { type: "thinking", thinking: "Need shell state." },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: rawToolText },
+          {
+            type: "thinking_delta",
+            contentIndex: 1,
+            delta: "Need shell state.",
+            partial: {
+              content: [
+                { type: "text", text: rawToolText },
+                { type: "thinking", thinking: "Need shell state." },
+              ],
+            },
+          },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "thinking_delta",
+      "toolcall_start",
+      "toolcall_delta",
+      "done",
+    ]);
+    const thinkingEvent = requireRecord(events[0], "thinking event");
+    expect(thinkingEvent.contentIndex).toBe(1);
+    expect(requireRecord(thinkingEvent.partial, "thinking partial").content).toEqual([
+      { type: "text", text: "" },
+      { type: "thinking", thinking: "Need shell state." },
+    ]);
+    expect(JSON.stringify(events)).not.toContain(rawToolText);
+  });
+
+  it("flushes false-positive buffered prefixes around interleaved events in source order", async () => {
+    const firstText = "[tool:ex";
+    const secondText = " not a call";
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        { type: "text", text: `${firstText}${secondText}` },
+        { type: "thinking", thinking: "Need shell state." },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: firstText },
+          {
+            type: "thinking_delta",
+            contentIndex: 1,
+            delta: "Need shell state.",
+            partial: {
+              content: [
+                { type: "text", text: firstText },
+                { type: "thinking", thinking: "Need shell state." },
+              ],
+            },
+          },
+          { type: "text_delta", contentIndex: 0, delta: secondText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "thinking_delta",
+      "text_delta",
+      "done",
+    ]);
+    expect(requireRecord(events[0], "first text").delta).toBe(firstText);
+    const thinkingEvent = requireRecord(events[1], "thinking event");
+    expect(requireRecord(thinkingEvent.partial, "thinking partial").content).toEqual([
+      { type: "text", text: firstText },
+      { type: "thinking", thinking: "Need shell state." },
+    ]);
+    expect(requireRecord(events[2], "second text").delta).toBe(secondText);
+  });
+
   it("closes the underlying stream iterator when consumers stop early", async () => {
     const returnIterator = vi.fn(async () => ({ done: true, value: undefined }));
     const nextIterator = vi
@@ -853,6 +965,52 @@ describe("wrapStreamFnPromoteStandaloneTextToolCalls", () => {
       "done",
     ]);
     expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("scrubs reclassified mixed text from terminal error partials", async () => {
+    const toolPrefix = ["[tool:exec]", "<parameter=command>", "x".repeat(256_001)].join("\n");
+    const visibleSuffix = "Visible answer before the stream error.";
+    const rawText = [toolPrefix, "</parameter>", "</function>", visibleSuffix].join("\n");
+    const errorEvent = {
+      type: "error",
+      partial: { content: [{ type: "text", text: rawText }] },
+      error: new Error("stream failed"),
+    };
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "error",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: toolPrefix },
+          {
+            type: "text_delta",
+            contentIndex: 0,
+            delta: ["</parameter>", "</function>", visibleSuffix].join("\n"),
+          },
+          errorEvent,
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "error",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(
+      requireRecord(requireRecord(events[1], "error event").partial, "error partial").content,
+    ).toEqual([{ type: "text", text: visibleSuffix }]);
     expect(JSON.stringify(events)).not.toContain("[tool:exec]");
   });
 

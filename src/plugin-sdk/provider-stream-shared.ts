@@ -883,6 +883,32 @@ function scrubPlainTextToolCallContent(
   return stripped.changed ? stripped : scrubbed;
 }
 
+function shouldPreserveEmptyTextBlocksForEventIndex(
+  content: unknown,
+  bufferedText: string,
+  toolNames: Set<string>,
+  eventContentIndex: unknown,
+): boolean {
+  if (
+    typeof eventContentIndex !== "number" ||
+    !Number.isInteger(eventContentIndex) ||
+    eventContentIndex < 0 ||
+    !Array.isArray(content)
+  ) {
+    return false;
+  }
+  const currentBlock = content[eventContentIndex];
+  if (currentBlock === undefined) {
+    return false;
+  }
+  const scrubbed = scrubPlainTextToolCallContent(content, bufferedText, toolNames);
+  return (
+    scrubbed.changed &&
+    Array.isArray(scrubbed.content) &&
+    scrubbed.content[eventContentIndex] !== currentBlock
+  );
+}
+
 function appendReclassifiedVisibleDelta(
   visibleText: string,
   event: Record<string, unknown>,
@@ -903,14 +929,23 @@ function scrubBufferedTextFromPartial(
   bufferedText: string,
   toolNames: Set<string>,
   contentIndex?: unknown,
+  options?: { preserveEmptyTextBlocks?: boolean },
 ): Record<string, unknown> {
   const partial = toRecord(event.partial);
   if (!partial) {
     return event;
   }
+  const preserveEmptyTextBlocks =
+    options?.preserveEmptyTextBlocks === true ||
+    shouldPreserveEmptyTextBlocksForEventIndex(
+      partial.content,
+      bufferedText,
+      toolNames,
+      event.contentIndex,
+    );
   const scrubbed = scrubPlainTextToolCallContent(partial.content, bufferedText, toolNames, {
     onlyTextIndex: contentIndex,
-    preserveEmptyTextBlocks: true,
+    preserveEmptyTextBlocks,
   });
   if (!scrubbed.changed) {
     return event;
@@ -1183,7 +1218,7 @@ function wrapPlainTextToolCallStream(
   const stream = output as unknown as { push(event: unknown): void; end(): void };
 
   void (async () => {
-    const bufferedTextEvents: unknown[] = [];
+    const bufferedEvents: unknown[] = [];
     let bufferedText = "";
     let ended = false;
     let suppressingOverCapTextToolCall = false;
@@ -1199,11 +1234,48 @@ function wrapPlainTextToolCallStream(
         stream.end();
       }
     };
-    const flushBufferedTextEvents = () => {
-      for (const event of bufferedTextEvents.splice(0)) {
+    const flushBufferedEvents = () => {
+      for (const event of bufferedEvents.splice(0)) {
         stream.push(event);
       }
       bufferedText = "";
+    };
+    const isBufferedTextEvent = (bufferedEvent: unknown): boolean => {
+      const bufferedRecord = toRecord(bufferedEvent);
+      const bufferedType = typeof bufferedRecord?.type === "string" ? bufferedRecord.type : "";
+      return (
+        bufferedType === "text_start" ||
+        bufferedType === "text_delta" ||
+        bufferedType === "text_end"
+      );
+    };
+    const flushScrubbedBufferedNonTextEvents = (resetBufferedText: boolean) => {
+      const events = bufferedEvents.splice(0);
+      const textToScrub = bufferedText;
+      if (resetBufferedText) {
+        bufferedText = "";
+      }
+      for (const bufferedEvent of events) {
+        if (isBufferedTextEvent(bufferedEvent)) {
+          continue;
+        }
+        const bufferedRecord = toRecord(bufferedEvent);
+        stream.push(
+          bufferedRecord
+            ? scrubBufferedTextFromPartial(
+                bufferedRecord,
+                textToScrub,
+                toolNames,
+                hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
+                { preserveEmptyTextBlocks: suppressingOverCapTextToolCall },
+              )
+            : bufferedEvent,
+        );
+      }
+    };
+    const suppressBufferedTextEvents = () => {
+      suppressingOverCapTextToolCall = true;
+      flushScrubbedBufferedNonTextEvents(false);
     };
 
     try {
@@ -1254,6 +1326,7 @@ function wrapPlainTextToolCallStream(
                       bufferedText,
                       toolNames,
                       suppressedTextContentIndex,
+                      { preserveEmptyTextBlocks: true },
                     )
                   : event,
               );
@@ -1274,8 +1347,7 @@ function wrapPlainTextToolCallStream(
             if (record && bufferState === "impossible") {
               const visibleText =
                 stripSerializedToolCallPrefixes(appended.scanText, toolNames) ?? "";
-              bufferedTextEvents.splice(0);
-              bufferedText = "";
+              flushScrubbedBufferedNonTextEvents(true);
               suppressingOverCapTextToolCall = false;
               suppressedTextContentIndex = undefined;
               hasSuppressedTextContentIndex = false;
@@ -1289,7 +1361,7 @@ function wrapPlainTextToolCallStream(
             }
             continue;
           }
-          bufferedTextEvents.push(event);
+          bufferedEvents.push(event);
           if (typeof record?.delta === "string") {
             bufferedText += record.delta;
           } else if (typeof record?.content === "string" && !bufferedText) {
@@ -1304,8 +1376,7 @@ function wrapPlainTextToolCallStream(
                 ? stripSerializedToolCallPrefixes(bufferedText.trimStart(), toolNames)
                 : null;
             if (record && visibleText?.trim()) {
-              bufferedTextEvents.splice(0);
-              bufferedText = "";
+              flushScrubbedBufferedNonTextEvents(true);
               reclassifiedMixedTextContentIndex = record.contentIndex;
               hasReclassifiedMixedTextContentIndex = true;
               scrubReclassifiedMixedTextFromDone = true;
@@ -1316,19 +1387,17 @@ function wrapPlainTextToolCallStream(
               stripSerializedToolCallPrefixes(scanBufferedText.trimStart(), toolNames) !== null
             ) {
               bufferedText = scanBufferedText;
-              bufferedTextEvents.splice(0);
-              suppressingOverCapTextToolCall = true;
               suppressedTextContentIndex = record?.contentIndex;
               hasSuppressedTextContentIndex = true;
+              suppressBufferedTextEvents();
             } else {
-              flushBufferedTextEvents();
+              flushBufferedEvents();
             }
           } else if (bufferState === "over-cap") {
             bufferedText = scanBufferedText;
-            bufferedTextEvents.splice(0);
-            suppressingOverCapTextToolCall = true;
             suppressedTextContentIndex = record?.contentIndex;
             hasSuppressedTextContentIndex = true;
+            suppressBufferedTextEvents();
           }
           continue;
         }
@@ -1355,8 +1424,7 @@ function wrapPlainTextToolCallStream(
                     : undefined,
                 );
           if (promotedMessage) {
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
+            flushScrubbedBufferedNonTextEvents(true);
             scrubReclassifiedMixedTextFromDone = false;
             suppressedTextContentIndex = undefined;
             hasSuppressedTextContentIndex = false;
@@ -1366,8 +1434,7 @@ function wrapPlainTextToolCallStream(
             emitPromotedToolCallEvents(stream, promotedMessage);
             stream.push({ ...record, reason: "toolUse", message: promotedMessage });
           } else if (scrubbedMessage) {
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
+            flushScrubbedBufferedNonTextEvents(true);
             suppressingOverCapTextToolCall = false;
             suppressedTextContentIndex = undefined;
             hasSuppressedTextContentIndex = false;
@@ -1377,8 +1444,7 @@ function wrapPlainTextToolCallStream(
             reclassifiedMixedVisibleText = undefined;
             stream.push({ ...record, message: scrubbedMessage });
           } else if (strippedMixedMessage) {
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
+            flushScrubbedBufferedNonTextEvents(true);
             scrubReclassifiedMixedTextFromDone = false;
             reclassifiedMixedTextContentIndex = undefined;
             hasReclassifiedMixedTextContentIndex = false;
@@ -1402,50 +1468,80 @@ function wrapPlainTextToolCallStream(
             hasReclassifiedMixedTextContentIndex = false;
             reclassifiedMixedVisibleText = undefined;
           } else {
-            flushBufferedTextEvents();
+            flushBufferedEvents();
             stream.push(event);
           }
           endStream();
           return;
         }
 
-        if (!suppressingOverCapTextToolCall) {
-          flushBufferedTextEvents();
-        }
-        const outputEvent =
-          type === "error" && suppressingOverCapTextToolCall && record
-            ? scrubBufferedTextFromError(
-                record,
-                bufferedText,
-                toolNames,
-                hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
-              )
-            : scrubReclassifiedMixedTextFromDone &&
-                reclassifiedMixedVisibleText !== undefined &&
-                record
-              ? scrubReclassifiedMixedTextFromPartial(
-                  record,
-                  reclassifiedMixedVisibleText,
-                  hasReclassifiedMixedTextContentIndex
-                    ? reclassifiedMixedTextContentIndex
-                    : undefined,
-                )
-              : suppressingOverCapTextToolCall && record
-                ? scrubBufferedTextFromPartial(
-                    record,
-                    bufferedText,
-                    toolNames,
-                    hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
-                  )
-                : event;
-        stream.push(outputEvent);
         if (type === "error") {
+          if (!suppressingOverCapTextToolCall) {
+            flushBufferedEvents();
+          }
+          stream.push(
+            suppressingOverCapTextToolCall && record
+              ? scrubBufferedTextFromError(
+                  record,
+                  bufferedText,
+                  toolNames,
+                  hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
+                )
+              : scrubReclassifiedMixedTextFromDone &&
+                  reclassifiedMixedVisibleText !== undefined &&
+                  record
+                ? scrubReclassifiedMixedTextFromPartial(
+                    record,
+                    reclassifiedMixedVisibleText,
+                    hasReclassifiedMixedTextContentIndex
+                      ? reclassifiedMixedTextContentIndex
+                      : undefined,
+                  )
+                : event,
+          );
           endStream();
           return;
         }
+
+        if (
+          scrubReclassifiedMixedTextFromDone &&
+          reclassifiedMixedVisibleText !== undefined &&
+          record
+        ) {
+          stream.push(
+            scrubReclassifiedMixedTextFromPartial(
+              record,
+              reclassifiedMixedVisibleText,
+              hasReclassifiedMixedTextContentIndex ? reclassifiedMixedTextContentIndex : undefined,
+            ),
+          );
+          continue;
+        }
+
+        if (bufferedEvents.length > 0 && !suppressingOverCapTextToolCall) {
+          bufferedEvents.push(event);
+          continue;
+        }
+
+        if (suppressingOverCapTextToolCall) {
+          stream.push(
+            record
+              ? scrubBufferedTextFromPartial(
+                  record,
+                  bufferedText,
+                  toolNames,
+                  hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
+                  { preserveEmptyTextBlocks: suppressingOverCapTextToolCall },
+                )
+              : event,
+          );
+          continue;
+        }
+
+        stream.push(event);
       }
       if (!suppressingOverCapTextToolCall) {
-        flushBufferedTextEvents();
+        flushBufferedEvents();
       }
     } catch (error) {
       stream.push({

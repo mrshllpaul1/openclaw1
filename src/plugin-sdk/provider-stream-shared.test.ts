@@ -332,6 +332,180 @@ describe("createPlainTextToolCallCompatWrapper", () => {
     });
   });
 
+  it("keeps possible tool-call text buffered across interleaved non-text events", async () => {
+    const rawToolText = [
+      "[tool:read]",
+      "<parameter=path>",
+      "src/index.ts",
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        { type: "text_delta", contentIndex: 1, delta: rawToolText },
+        {
+          type: "thinking_delta",
+          contentIndex: 0,
+          delta: "Need file contents.",
+          partial: {
+            content: [
+              { type: "thinking", thinking: "Need file contents." },
+              { type: "text", text: rawToolText },
+            ],
+          },
+        },
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Need file contents." },
+              { type: "text", text: rawToolText },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const stream = await resolveStream(
+      wrapped({} as never, { tools: [{ name: "read" }] } as never, {}),
+    );
+    const events: unknown[] = [];
+
+    for await (const event of stream as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(events.map((event) => (event as { type?: string }).type)).toEqual([
+      "thinking_delta",
+      "toolcall_start",
+      "toolcall_delta",
+      "done",
+    ]);
+    const thinkingEvent = requireRecord(events[0], "thinking event");
+    expect(requireRecord(thinkingEvent.partial, "thinking partial").content).toEqual([
+      { type: "thinking", thinking: "Need file contents." },
+    ]);
+    expect(JSON.stringify(events)).not.toContain(rawToolText);
+  });
+
+  it("preserves interleaved event content indexes when buffered text is scrubbed first", async () => {
+    const rawToolText = [
+      "[tool:read]",
+      "<parameter=path>",
+      "src/index.ts",
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        { type: "text_delta", contentIndex: 0, delta: rawToolText },
+        {
+          type: "thinking_delta",
+          contentIndex: 1,
+          delta: "Need file contents.",
+          partial: {
+            content: [
+              { type: "text", text: rawToolText },
+              { type: "thinking", thinking: "Need file contents." },
+            ],
+          },
+        },
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: rawToolText },
+              { type: "thinking", thinking: "Need file contents." },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const stream = await resolveStream(
+      wrapped({} as never, { tools: [{ name: "read" }] } as never, {}),
+    );
+    const events: unknown[] = [];
+
+    for await (const event of stream as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(events.map((event) => (event as { type?: string }).type)).toEqual([
+      "thinking_delta",
+      "toolcall_start",
+      "toolcall_delta",
+      "done",
+    ]);
+    const thinkingEvent = requireRecord(events[0], "thinking event");
+    expect(thinkingEvent.contentIndex).toBe(1);
+    expect(requireRecord(thinkingEvent.partial, "thinking partial").content).toEqual([
+      { type: "text", text: "" },
+      { type: "thinking", thinking: "Need file contents." },
+    ]);
+    expect(JSON.stringify(events)).not.toContain(rawToolText);
+  });
+
+  it("flushes false-positive buffered prefixes around interleaved events in source order", async () => {
+    const firstText = "[tool:re";
+    const secondText = " not a call";
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        { type: "text_delta", contentIndex: 0, delta: firstText },
+        {
+          type: "thinking_delta",
+          contentIndex: 1,
+          delta: "Need file contents.",
+          partial: {
+            content: [
+              { type: "text", text: firstText },
+              { type: "thinking", thinking: "Need file contents." },
+            ],
+          },
+        },
+        { type: "text_delta", contentIndex: 0, delta: secondText },
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: `${firstText}${secondText}` },
+              { type: "thinking", thinking: "Need file contents." },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const stream = await resolveStream(
+      wrapped({} as never, { tools: [{ name: "read" }] } as never, {}),
+    );
+    const events: unknown[] = [];
+
+    for await (const event of stream as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(events.map((event) => (event as { type?: string }).type)).toEqual([
+      "text_delta",
+      "thinking_delta",
+      "text_delta",
+      "done",
+    ]);
+    expect(requireRecord(events[0], "first text").delta).toBe(firstText);
+    const thinkingEvent = requireRecord(events[1], "thinking event");
+    expect(requireRecord(thinkingEvent.partial, "thinking partial").content).toEqual([
+      { type: "text", text: firstText },
+      { type: "thinking", thinking: "Need file contents." },
+    ]);
+    expect(requireRecord(events[2], "second text").delta).toBe(secondText);
+  });
+
   it("keeps CR-separated bracketed tool calls buffered for conversion", async () => {
     const { source, stream } = createControlledPlainTextToolCallCompatStream();
     const iterator = (await resolveStream(stream))[Symbol.asyncIterator]();
@@ -857,6 +1031,46 @@ describe("createPlainTextToolCallCompatWrapper", () => {
       "done",
     ]);
     expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+  });
+
+  it("scrubs reclassified mixed text from terminal error partials", async () => {
+    const toolPrefix = ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join("\n");
+    const visibleSuffix = "Visible answer before the stream error.";
+    const rawText = [toolPrefix, "</parameter>", "</function>", visibleSuffix].join("\n");
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        { type: "text_delta", contentIndex: 0, delta: toolPrefix },
+        {
+          type: "text_delta",
+          contentIndex: 0,
+          delta: ["</parameter>", "</function>", visibleSuffix].join("\n"),
+        },
+        {
+          type: "error",
+          partial: { content: [{ type: "text", text: rawText }] },
+          error: new Error("stream failed"),
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(events.map((event) => (event as { type?: string }).type)).toEqual([
+      "text_delta",
+      "error",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(
+      requireRecord(requireRecord(events[1], "error event").partial, "error partial").content,
+    ).toEqual([{ type: "text", text: visibleSuffix }]);
     expect(JSON.stringify(events)).not.toContain("[tool:read]");
   });
 

@@ -1750,6 +1750,32 @@ function scrubPlainTextToolCallContent(
   return stripped.changed ? stripped : scrubbed;
 }
 
+function shouldPreserveEmptyTextBlocksForEventIndex(
+  content: unknown,
+  bufferedText: string,
+  allowedToolNames: Set<string>,
+  eventContentIndex: unknown,
+): boolean {
+  if (
+    typeof eventContentIndex !== "number" ||
+    !Number.isInteger(eventContentIndex) ||
+    eventContentIndex < 0 ||
+    !Array.isArray(content)
+  ) {
+    return false;
+  }
+  const currentBlock = content[eventContentIndex];
+  if (currentBlock === undefined) {
+    return false;
+  }
+  const scrubbed = scrubPlainTextToolCallContent(content, bufferedText, allowedToolNames);
+  return (
+    scrubbed.changed &&
+    Array.isArray(scrubbed.content) &&
+    scrubbed.content[eventContentIndex] !== currentBlock
+  );
+}
+
 function appendReclassifiedVisibleDelta(
   visibleText: string,
   event: Record<string, unknown>,
@@ -1772,14 +1798,23 @@ function scrubBufferedTextFromPartial(
   bufferedText: string,
   allowedToolNames: Set<string>,
   contentIndex?: unknown,
+  options?: { preserveEmptyTextBlocks?: boolean },
 ): Record<string, unknown> {
   const partial = asRecord(event.partial);
   if (!partial) {
     return event;
   }
+  const preserveEmptyTextBlocks =
+    options?.preserveEmptyTextBlocks === true ||
+    shouldPreserveEmptyTextBlocksForEventIndex(
+      partial.content,
+      bufferedText,
+      allowedToolNames,
+      event.contentIndex,
+    );
   const scrubbed = scrubPlainTextToolCallContent(partial.content, bufferedText, allowedToolNames, {
     onlyTextIndex: contentIndex,
-    preserveEmptyTextBlocks: true,
+    preserveEmptyTextBlocks,
   });
   if (!scrubbed.changed) {
     return event;
@@ -2057,7 +2092,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
   (stream as unknown as { [Symbol.asyncIterator]: () => AsyncIterator<unknown> })[
     Symbol.asyncIterator
   ] = async function* () {
-    const bufferedTextEvents: unknown[] = [];
+    const bufferedEvents: unknown[] = [];
     let bufferedText = "";
     let suppressingOverCapTextToolCall = false;
     let suppressedTextContentIndex: unknown;
@@ -2066,15 +2101,46 @@ function wrapStreamPromoteStandaloneTextToolCalls(
     let hasReclassifiedMixedTextContentIndex = false;
     let scrubReclassifiedMixedTextFromDone = false;
     let reclassifiedMixedVisibleText: string | undefined;
-    const flushBufferedTextEvents = () => {
-      const events = bufferedTextEvents.splice(0);
+    const isBufferedTextEvent = (bufferedEvent: unknown): boolean => {
+      const bufferedRecord = asRecord(bufferedEvent);
+      const bufferedType = typeof bufferedRecord?.type === "string" ? bufferedRecord.type : "";
+      return (
+        bufferedType === "text_start" ||
+        bufferedType === "text_delta" ||
+        bufferedType === "text_end"
+      );
+    };
+    const flushBufferedEvents = () => {
+      const events = bufferedEvents.splice(0);
       bufferedText = "";
       return events;
     };
-    const suppressBufferedTextEvents = () => {
-      bufferedTextEvents.splice(0);
+    function* flushScrubbedBufferedNonTextEvents(resetBufferedText: boolean) {
+      const events = bufferedEvents.splice(0);
+      const textToScrub = bufferedText;
+      if (resetBufferedText) {
+        bufferedText = "";
+      }
+      for (const bufferedEvent of events) {
+        if (isBufferedTextEvent(bufferedEvent)) {
+          continue;
+        }
+        const bufferedRecord = asRecord(bufferedEvent);
+        yield bufferedRecord
+          ? scrubBufferedTextFromPartial(
+              bufferedRecord,
+              textToScrub,
+              allowedToolNames,
+              hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
+              { preserveEmptyTextBlocks: suppressingOverCapTextToolCall },
+            )
+          : bufferedEvent;
+      }
+    }
+    function* suppressBufferedTextEvents() {
       suppressingOverCapTextToolCall = true;
-    };
+      yield* flushScrubbedBufferedNonTextEvents(false);
+    }
 
     const iterator = originalAsyncIterator();
     try {
@@ -2128,6 +2194,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
                 bufferedText,
                 allowedToolNames,
                 suppressedTextContentIndex,
+                { preserveEmptyTextBlocks: true },
               );
               continue;
             }
@@ -2143,8 +2210,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
             if (bufferState === "impossible") {
               const visibleText =
                 stripSerializedToolCallPrefixes(appended.scanText, allowedToolNames) ?? "";
-              bufferedTextEvents.splice(0);
-              bufferedText = "";
+              yield* flushScrubbedBufferedNonTextEvents(true);
               suppressingOverCapTextToolCall = false;
               suppressedTextContentIndex = undefined;
               hasSuppressedTextContentIndex = false;
@@ -2158,7 +2224,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
             }
             continue;
           }
-          bufferedTextEvents.push(event);
+          bufferedEvents.push(event);
           bufferedText = appendTextToolCallBuffer(bufferedText, record);
           const scanBufferedText = truncateSuppressedTextToolCallBuffer(bufferedText);
           const scanWasTruncated = scanBufferedText.length !== bufferedText.length;
@@ -2172,8 +2238,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
                 ? stripSerializedToolCallPrefixes(bufferedText.trimStart(), allowedToolNames)
                 : null;
             if (visibleText?.trim()) {
-              bufferedTextEvents.splice(0);
-              bufferedText = "";
+              yield* flushScrubbedBufferedNonTextEvents(true);
               reclassifiedMixedTextContentIndex = record.contentIndex;
               hasReclassifiedMixedTextContentIndex = true;
               scrubReclassifiedMixedTextFromDone = true;
@@ -2187,15 +2252,15 @@ function wrapStreamPromoteStandaloneTextToolCalls(
               bufferedText = scanBufferedText;
               suppressedTextContentIndex = record.contentIndex;
               hasSuppressedTextContentIndex = true;
-              suppressBufferedTextEvents();
+              yield* suppressBufferedTextEvents();
             } else {
-              yield* flushBufferedTextEvents();
+              yield* flushBufferedEvents();
             }
           } else if (bufferState === "over-cap") {
             bufferedText = scanBufferedText;
             suppressedTextContentIndex = record.contentIndex;
             hasSuppressedTextContentIndex = true;
-            suppressBufferedTextEvents();
+            yield* suppressBufferedTextEvents();
           }
           continue;
         }
@@ -2212,8 +2277,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
                 ? { kind: "scrubbed" as const, message: scrubbedNonStopMessage }
                 : undefined;
           if (normalizedMessage?.kind === "promoted") {
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
+            yield* flushScrubbedBufferedNonTextEvents(true);
             suppressingOverCapTextToolCall = false;
             suppressedTextContentIndex = undefined;
             hasSuppressedTextContentIndex = false;
@@ -2226,8 +2290,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
             continue;
           }
           if (normalizedMessage?.kind === "scrubbed") {
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
+            yield* flushScrubbedBufferedNonTextEvents(true);
             suppressingOverCapTextToolCall = false;
             suppressedTextContentIndex = undefined;
             hasSuppressedTextContentIndex = false;
@@ -2252,8 +2315,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
                 )
               : undefined;
           if (strippedMixedMessage) {
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
+            yield* flushScrubbedBufferedNonTextEvents(true);
             scrubReclassifiedMixedTextFromDone = false;
             reclassifiedMixedTextContentIndex = undefined;
             hasReclassifiedMixedTextContentIndex = false;
@@ -2268,8 +2330,7 @@ function wrapStreamPromoteStandaloneTextToolCalls(
               allowedToolNames,
               hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
             );
-            bufferedTextEvents.splice(0);
-            bufferedText = "";
+            yield* flushScrubbedBufferedNonTextEvents(true);
             suppressingOverCapTextToolCall = false;
             suppressedTextContentIndex = undefined;
             hasSuppressedTextContentIndex = false;
@@ -2280,14 +2341,14 @@ function wrapStreamPromoteStandaloneTextToolCalls(
             yield scrubbedDoneEvent;
             continue;
           }
-          yield* flushBufferedTextEvents();
+          yield* flushBufferedEvents();
           yield event;
           continue;
         }
 
         if (type === "error") {
           if (!suppressingOverCapTextToolCall) {
-            yield* flushBufferedTextEvents();
+            yield* flushBufferedEvents();
           }
           yield suppressingOverCapTextToolCall
             ? scrubBufferedTextFromError(
@@ -2296,7 +2357,15 @@ function wrapStreamPromoteStandaloneTextToolCalls(
                 allowedToolNames,
                 hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
               )
-            : event;
+            : scrubReclassifiedMixedTextFromDone && reclassifiedMixedVisibleText !== undefined
+              ? scrubReclassifiedMixedTextFromPartial(
+                  record,
+                  reclassifiedMixedVisibleText,
+                  hasReclassifiedMixedTextContentIndex
+                    ? reclassifiedMixedTextContentIndex
+                    : undefined,
+                )
+              : event;
           return;
         }
 
@@ -2309,18 +2378,24 @@ function wrapStreamPromoteStandaloneTextToolCalls(
           continue;
         }
 
-        yield bufferedTextEvents.length > 0 || suppressingOverCapTextToolCall
+        if (bufferedEvents.length > 0 && !suppressingOverCapTextToolCall) {
+          bufferedEvents.push(event);
+          continue;
+        }
+
+        yield suppressingOverCapTextToolCall
           ? scrubBufferedTextFromPartial(
               record,
               bufferedText,
               allowedToolNames,
               hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
+              { preserveEmptyTextBlocks: suppressingOverCapTextToolCall },
             )
           : event;
       }
 
       if (!suppressingOverCapTextToolCall) {
-        yield* flushBufferedTextEvents();
+        yield* flushBufferedEvents();
       }
     } finally {
       await iterator.return?.();
