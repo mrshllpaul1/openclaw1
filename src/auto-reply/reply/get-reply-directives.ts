@@ -298,11 +298,7 @@ export async function resolveReplyDirectives(params: {
     }
   }
   if (isGroup && ctx.WasMentioned !== true && parsedDirectives.hasExecDirective) {
-    const unmentionedGroupExecAllowed =
-      parsedDirectives.execMode !== undefined
-        ? parsedDirectives.execMode === "deny"
-        : parsedDirectives.execSecurity === "deny";
-    if (!unmentionedGroupExecAllowed) {
+    if (parsedDirectives.execSecurity !== "deny") {
       parsedDirectives = clearExecInlineDirectives(parsedDirectives);
     }
   }
@@ -646,7 +642,6 @@ export async function resolveReplyDirectives(params: {
   const execOverrides = resolveReplyExecOverrides({
     directives,
     sessionEntry: targetSessionEntry,
-    globalExecDefaults: cfg.tools?.exec,
     agentExecDefaults: agentEntry?.tools?.exec,
   });
 

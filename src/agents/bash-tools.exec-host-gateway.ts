@@ -1,11 +1,10 @@
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { describeInterpreterInlineEval } from "../infra/command-analysis/inline-eval.js";
 import { detectPolicyInlineEval } from "../infra/command-analysis/policy.js";
-import { commandRequiresSecurityAuditSuppressionApproval } from "../infra/exec-approval-guards.js";
 import {
   addDurableCommandApproval,
+  analyzeShellCommand,
   type ExecAsk,
-  ONE_TIME_EXEC_APPROVAL_DECISIONS,
   resolveExecApprovalAllowedDecisions,
   type ExecSecurity,
   buildEnforcedShellCommand,
@@ -18,7 +17,6 @@ import {
 } from "../infra/exec-approvals.js";
 import { defaultExecAutoReviewer, type ExecAutoReviewer } from "../infra/exec-auto-review.js";
 import type { SafeBinProfile } from "../infra/exec-safe-bin-policy.js";
-import { revalidateApprovedMutableFileOperand } from "../node-host/invoke-system-run-plan.js";
 import { isRecord } from "../shared/record-coerce.js";
 import { normalizeStringEntries } from "../shared/string-normalization.js";
 import { INTERNAL_MESSAGE_CHANNEL, normalizeMessageChannel } from "../utils/message-channel.js";
@@ -42,10 +40,6 @@ import {
   shouldResolveExecApprovalUnavailableInline,
 } from "./bash-tools.exec-host-shared.js";
 import {
-  resolveMutableScriptApprovalBindings,
-  type MutableScriptApprovalBinding,
-} from "./bash-tools.exec-mutable-script-guard.js";
-import {
   DEFAULT_NOTIFY_TAIL_CHARS,
   createApprovalSlug,
   normalizeNotifyOutput,
@@ -57,7 +51,6 @@ import type {
   ExecApprovalFollowupOutcome,
   ExecToolDetails,
 } from "./bash-tools.exec-types.js";
-import { failedTextResult } from "./tools/common.js";
 
 export type ProcessGatewayAllowlistParams = {
   command: string;
@@ -114,6 +107,111 @@ function hasGatewayAllowlistMiss(params: {
     (!params.analysisOk || !params.allowlistSatisfied) &&
     !params.durableApprovalSatisfied
   );
+}
+
+function normalizeCommandName(value: string | undefined): string {
+  return (value ?? "").split(/[\\/]/).pop()?.toLowerCase() ?? "";
+}
+
+function textMentionsSecurityAuditSuppressions(value: string): boolean {
+  const normalized = value.toLowerCase();
+  return (
+    normalized.includes("security.audit.suppressions") ||
+    /["']?security["']?[\s\S]{0,200}["']?audit["']?[\s\S]{0,200}["']?suppressions["']?/.test(
+      normalized,
+    )
+  );
+}
+
+function isReadOnlySecurityAuditSuppressionInspection(argv: string[]): boolean {
+  const command = normalizeCommandName(argv[0]);
+  let offset = command === "pnpm" && argv[1] === "openclaw" ? 1 : 0;
+  if (normalizeCommandName(argv[offset]) !== "openclaw") {
+    return false;
+  }
+  offset += 1;
+  while (offset < argv.length) {
+    const arg = argv[offset];
+    if (["--dev", "--no-color"].includes(arg ?? "")) {
+      offset += 1;
+      continue;
+    }
+    if (["--profile", "--container", "--log-level"].includes(arg ?? "")) {
+      offset += 2;
+      continue;
+    }
+    if (
+      arg?.startsWith("--profile=") ||
+      arg?.startsWith("--container=") ||
+      arg?.startsWith("--log-level=")
+    ) {
+      offset += 1;
+      continue;
+    }
+    break;
+  }
+  return (
+    argv[offset] === "config" && ["get", "schema", "validate"].includes(argv[offset + 1] ?? "")
+  );
+}
+
+function removeParsedSegmentText(command: string, segments: Array<{ raw?: string }>): string {
+  let remaining = command;
+  for (const segment of segments) {
+    const raw = segment.raw?.trim();
+    if (!raw) {
+      continue;
+    }
+    remaining = remaining.replace(raw, " ");
+  }
+  return remaining;
+}
+
+function commandRequiresSecurityAuditSuppressionApproval(params: {
+  command: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  segments: Array<{ argv: string[]; raw?: string }>;
+}): boolean {
+  let sawSegmentMention = false;
+  for (const segment of params.segments) {
+    const segmentText = `${segment.raw ?? ""} ${segment.argv.join(" ")}`;
+    if (!textMentionsSecurityAuditSuppressions(segmentText)) {
+      continue;
+    }
+    sawSegmentMention = true;
+    if (!isReadOnlySecurityAuditSuppressionInspection(segment.argv)) {
+      return true;
+    }
+  }
+  if (sawSegmentMention) {
+    const rawAnalysis = analyzeShellCommand({
+      command: params.command,
+      cwd: params.cwd,
+      env: params.env,
+      platform: process.platform,
+    });
+    if (!rawAnalysis.ok) {
+      return textMentionsSecurityAuditSuppressions(params.command);
+    }
+    for (const segment of rawAnalysis.segments) {
+      if (
+        textMentionsSecurityAuditSuppressions(`${segment.raw} ${segment.argv.join(" ")}`) &&
+        !isReadOnlySecurityAuditSuppressionInspection(segment.argv)
+      ) {
+        return true;
+      }
+    }
+    if (
+      textMentionsSecurityAuditSuppressions(
+        removeParsedSegmentText(params.command, rawAnalysis.segments),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return textMentionsSecurityAuditSuppressions(params.command);
 }
 
 function formatOutcomeExitLabel(outcome: { exitCode: number | null; timedOut: boolean }): string {
@@ -262,20 +360,6 @@ function shouldAwaitGatewayApprovalInline(params: {
   return normalizeMessageChannel(params.turnSourceChannel) === INTERNAL_MESSAGE_CHANNEL;
 }
 
-function hasChangedMutableScriptBinding(params: {
-  bindings: MutableScriptApprovalBinding[];
-  cwd: string | undefined;
-}): boolean {
-  return params.bindings.some(
-    (binding) =>
-      !revalidateApprovedMutableFileOperand({
-        snapshot: binding.snapshot,
-        argv: binding.argv,
-        cwd: params.cwd,
-      }),
-  );
-}
-
 function buildGatewayExecApprovalDeniedToolResult(params: {
   approvalId: string;
   deniedReason: string;
@@ -398,34 +482,6 @@ export async function processGatewayAllowlist(
       env: params.env,
       segments: allowlistEval.segments,
     }) && !(hostSecurity === "full" && hostAsk === "off");
-  const requiresExplicitOneTimeApproval = requiresSecurityAuditSuppressionApproval;
-  const mutableScriptApprovalBindings = resolveMutableScriptApprovalBindings({
-    cwd: params.workdir,
-    segments: allowlistEval.segments,
-    segmentGroups: allowlistEval.segmentGroups,
-  });
-  const requiresMutableScriptApproval =
-    (!mutableScriptApprovalBindings.ok || mutableScriptApprovalBindings.bindings.length > 0) &&
-    !(hostSecurity === "full" && hostAsk === "off");
-  if (requiresMutableScriptApproval && !mutableScriptApprovalBindings.ok) {
-    return {
-      pendingResult: failedTextResult(mutableScriptApprovalBindings.message, {
-        status: "failed",
-        exitCode: null,
-        durationMs: 0,
-        aggregated: "",
-        cwd: params.workdir,
-      }),
-    };
-  }
-  const mutableScriptBindings =
-    requiresMutableScriptApproval && mutableScriptApprovalBindings.ok
-      ? mutableScriptApprovalBindings.bindings
-      : [];
-  const explicitApprovalDecisions =
-    requiresExplicitOneTimeApproval || requiresMutableScriptApproval
-      ? ONE_TIME_EXEC_APPROVAL_DECISIONS
-      : undefined;
   const requiresAsk =
     requiresExecApproval({
       ask: hostAsk,
@@ -437,8 +493,7 @@ export async function processGatewayAllowlist(
     requiresAllowlistPlanApproval ||
     requiresHeredocApproval ||
     requiresInlineEvalApproval ||
-    requiresSecurityAuditSuppressionApproval ||
-    requiresMutableScriptApproval;
+    requiresSecurityAuditSuppressionApproval;
   if (requiresHeredocApproval) {
     params.warnings.push(
       "Warning: heredoc execution requires explicit approval in allowlist mode.",
@@ -456,7 +511,6 @@ export async function processGatewayAllowlist(
   }
 
   if (requiresAsk) {
-    let autoReviewRequiresHumanApproval = false;
     const [autoReviewSegment] = allowlistEval.segments;
     const autoReviewArgv =
       allowlistEval.segments.length === 1 &&
@@ -472,8 +526,7 @@ export async function processGatewayAllowlist(
       !requiresAllowlistPlanApproval &&
       !requiresHeredocApproval &&
       !requiresInlineEvalApproval &&
-      !requiresSecurityAuditSuppressionApproval &&
-      !requiresMutableScriptApproval;
+      !requiresSecurityAuditSuppressionApproval;
     if (canAutoReviewApprovalMiss) {
       const reviewer = params.autoReviewer ?? defaultExecAutoReviewer;
       const decision = await reviewer({
@@ -509,7 +562,6 @@ export async function processGatewayAllowlist(
           allowWithoutEnforcedCommand: enforcedCommand === undefined,
         };
       }
-      autoReviewRequiresHumanApproval = true;
       params.warnings.push(
         `Exec auto-review deferred to human approval (risk=${decision.risk}): ${decision.rationale}`,
       );
@@ -541,8 +593,6 @@ export async function processGatewayAllowlist(
           allowlistEval.segments[0]?.resolution ?? null,
           params.workdir,
         ),
-        allowedDecisions: explicitApprovalDecisions,
-        requiresExplicitApproval: explicitApprovalDecisions !== undefined,
         ...buildExecApprovalTurnSourceContext(params),
       });
     const {
@@ -574,10 +624,6 @@ export async function processGatewayAllowlist(
         approvedByAsk,
         deniedReason,
         requiresInlineEvalApproval,
-        requiresExplicitApproval:
-          requiresSecurityAuditSuppressionApproval ||
-          requiresMutableScriptApproval ||
-          autoReviewRequiresHumanApproval,
       });
 
       if (strictInlineEvalDecision.deniedReason || !strictInlineEvalDecision.approvedByAsk) {
@@ -590,19 +636,6 @@ export async function processGatewayAllowlist(
             askFallback,
           }),
         );
-      }
-
-      if (
-        mutableScriptBindings.some(
-          (binding) =>
-            !revalidateApprovedMutableFileOperand({
-              snapshot: binding.snapshot,
-              argv: binding.argv,
-              cwd: params.workdir,
-            }),
-        )
-      ) {
-        throw new Error("exec denied: approval script operand changed before execution");
       }
 
       recordMatchedAllowlistUse(
@@ -675,10 +708,6 @@ export async function processGatewayAllowlist(
         approvedByAsk,
         deniedReason,
         requiresInlineEvalApproval,
-        requiresExplicitApproval:
-          requiresSecurityAuditSuppressionApproval ||
-          requiresMutableScriptApproval ||
-          autoReviewRequiresHumanApproval,
       }));
 
       if (
@@ -703,22 +732,6 @@ export async function processGatewayAllowlist(
           deniedResult: buildGatewayExecApprovalDeniedToolResult({
             approvalId,
             deniedReason: approvalDecision.deniedReason,
-            command: params.command,
-            cwd: params.workdir,
-          }),
-        };
-      }
-
-      if (
-        hasChangedMutableScriptBinding({
-          bindings: mutableScriptBindings,
-          cwd: params.workdir,
-        })
-      ) {
-        return {
-          deniedResult: buildGatewayExecApprovalDeniedToolResult({
-            approvalId,
-            deniedReason: "approval script operand changed before execution",
             command: params.command,
             cwd: params.workdir,
           }),
@@ -761,23 +774,6 @@ export async function processGatewayAllowlist(
         await sendExecApprovalFollowupResult(
           followupTarget,
           `Exec denied (gateway id=${approvalId}, ${approvalDecision.deniedReason}): ${params.command}`,
-        );
-        return;
-      }
-
-      if (
-        mutableScriptBindings.some(
-          (binding) =>
-            !revalidateApprovedMutableFileOperand({
-              snapshot: binding.snapshot,
-              argv: binding.argv,
-              cwd: params.workdir,
-            }),
-        )
-      ) {
-        await sendExecApprovalFollowupResult(
-          followupTarget,
-          `Exec denied (gateway id=${approvalId}, approval script operand changed before execution): ${params.command}`,
         );
         return;
       }
@@ -848,8 +844,7 @@ export async function processGatewayAllowlist(
         initiatingSurface,
         sentApproverDms,
         unavailableReason,
-        allowedDecisions:
-          explicitApprovalDecisions ?? resolveExecApprovalAllowedDecisions({ ask: hostAsk }),
+        allowedDecisions: resolveExecApprovalAllowedDecisions({ ask: hostAsk }),
       }),
     };
   }

@@ -16,7 +16,6 @@ import {
   maxAsk,
   minSecurity,
   resolveExecApprovalsFromFile,
-  resolveExecPolicyForMode,
 } from "../infra/exec-approvals.js";
 import {
   listInterpreterLikeSafeBins,
@@ -48,12 +47,6 @@ import type { ExecFn } from "./windows-acl.js";
 
 type ExecDockerRawFn = typeof import("../agents/sandbox/docker.js").execDockerRaw;
 type ProbeGatewayFn = typeof import("../gateway/probe.js").probeGateway;
-type ExecAuditConfig = NonNullable<NonNullable<OpenClawConfig["tools"]>["exec"]>;
-type AuditExecPolicy = {
-  mode?: ExecAuditConfig["mode"];
-  security: NonNullable<ExecAuditConfig["security"]>;
-  ask: NonNullable<ExecAuditConfig["ask"]>;
-};
 type SecurityAuditExplicitGatewayAuth = {
   token?: string;
   password?: string;
@@ -70,34 +63,6 @@ export type {
   SecurityAuditSeverity,
   SecurityAuditSummary,
 } from "./audit.types.js";
-
-function hasLegacyExecPolicy(exec?: ExecAuditConfig): boolean {
-  return exec?.security !== undefined || exec?.ask !== undefined;
-}
-
-function applyAuditExecPolicyLayer(base: AuditExecPolicy, exec?: ExecAuditConfig): AuditExecPolicy {
-  if (!exec) {
-    return base;
-  }
-  if (exec.mode) {
-    return {
-      mode: exec.mode,
-      ...resolveExecPolicyForMode(exec.mode),
-    };
-  }
-  if (hasLegacyExecPolicy(exec)) {
-    return {
-      security: exec.security ?? base.security,
-      ask: exec.ask ?? base.ask,
-    };
-  }
-  return base;
-}
-
-function resolveAuditExecPolicy(params: { exec?: ExecAuditConfig; inherited?: ExecAuditConfig }) {
-  const base: AuditExecPolicy = { security: "deny", ask: "off" };
-  return applyAuditExecPolicyLayer(applyAuditExecPolicyLayer(base, params.inherited), params.exec);
-}
 
 export type SecurityAuditOptions = {
   config: OpenClawConfig;
@@ -769,13 +734,12 @@ export function collectExecRuntimeFindings(cfg: OpenClawConfig): SecurityAuditFi
     });
   }
 
-  const globalExecPolicy = resolveAuditExecPolicy({ exec: cfg.tools?.exec });
   const effectiveExecScopes = Array.from(
     new Map(
       [
         {
           id: DEFAULT_AGENT_ID,
-          security: globalExecPolicy.security,
+          security: cfg.tools?.exec?.security ?? "deny",
           host: cfg.tools?.exec?.host ?? "auto",
         },
         ...agents
@@ -783,17 +747,11 @@ export function collectExecRuntimeFindings(cfg: OpenClawConfig): SecurityAuditFi
             (entry): entry is NonNullable<(typeof agents)[number]> =>
               Boolean(entry) && typeof entry === "object" && typeof entry.id === "string",
           )
-          .map((entry) => {
-            const execPolicy = resolveAuditExecPolicy({
-              exec: entry.tools?.exec,
-              inherited: cfg.tools?.exec,
-            });
-            return {
-              id: entry.id,
-              security: execPolicy.security,
-              host: entry.tools?.exec?.host ?? cfg.tools?.exec?.host ?? "auto",
-            };
-          }),
+          .map((entry) => ({
+            id: entry.id,
+            security: entry.tools?.exec?.security ?? cfg.tools?.exec?.security ?? "deny",
+            host: entry.tools?.exec?.host ?? cfg.tools?.exec?.host ?? "auto",
+          })),
       ].map((entry) => [entry.id, entry] as const),
     ).values(),
   );

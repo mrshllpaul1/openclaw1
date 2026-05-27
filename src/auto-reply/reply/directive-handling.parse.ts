@@ -1,4 +1,4 @@
-import type { ExecAsk, ExecMode, ExecSecurity, ExecTarget } from "../../infra/exec-approvals.js";
+import type { ExecAsk, ExecSecurity, ExecTarget } from "../../infra/exec-approvals.js";
 import { extractModelDirective } from "../model.js";
 import { isSessionDefaultDirectiveValue } from "../thinking.js";
 import type {
@@ -45,22 +45,18 @@ export type InlineDirectives = {
   rawElevatedLevel?: string;
   hasExecDirective: boolean;
   execHost?: ExecTarget;
-  execMode?: ExecMode;
   execSecurity?: ExecSecurity;
   execAsk?: ExecAsk;
   execNode?: string;
   rawExecHost?: string;
-  rawExecMode?: string;
   rawExecSecurity?: string;
   rawExecAsk?: string;
   rawExecNode?: string;
   hasExecOptions: boolean;
   invalidExecHost: boolean;
-  invalidExecMode: boolean;
   invalidExecSecurity: boolean;
   invalidExecAsk: boolean;
   invalidExecNode: boolean;
-  invalidExecPolicyCombination: boolean;
   hasStatusDirective: boolean;
   hasModelDirective: boolean;
   rawModelDirective?: string;
@@ -133,22 +129,18 @@ export function parseInlineDirectives(
   const {
     cleaned: execCleaned,
     execHost,
-    execMode,
     execSecurity,
     execAsk,
     execNode,
     rawExecHost,
-    rawExecMode,
     rawExecSecurity,
     rawExecAsk,
     rawExecNode,
     hasExecOptions,
     invalidHost: invalidExecHost,
-    invalidMode: invalidExecMode,
     invalidSecurity: invalidExecSecurity,
     invalidAsk: invalidExecAsk,
     invalidNode: invalidExecNode,
-    invalidPolicyCombination: invalidExecPolicyCombination,
     hasDirective: hasExecDirective,
   } = extractExecDirective(elevatedCleaned);
   const allowStatusDirective = options?.allowStatusDirective !== false;
@@ -203,22 +195,18 @@ export function parseInlineDirectives(
     rawElevatedLevel,
     hasExecDirective,
     execHost,
-    execMode,
     execSecurity,
     execAsk,
     execNode,
     rawExecHost,
-    rawExecMode,
     rawExecSecurity,
     rawExecAsk,
     rawExecNode,
     hasExecOptions,
     invalidExecHost,
-    invalidExecMode,
     invalidExecSecurity,
     invalidExecAsk,
     invalidExecNode,
-    invalidExecPolicyCombination,
     hasStatusDirective,
     hasModelDirective,
     rawModelDirective: rawModel,

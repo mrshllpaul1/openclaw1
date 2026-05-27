@@ -1,6 +1,3 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { ExecApprovalFollowupTarget } from "./bash-tools.exec-host-shared.js";
 import type { ExecApprovalFollowupFactory } from "./bash-tools.exec-types.js";
@@ -95,18 +92,8 @@ const sendExecApprovalFollowupResultMock = vi.hoisted(() =>
 );
 const enforceStrictInlineEvalApprovalBoundaryMock = vi.hoisted(() =>
   vi.fn<StrictInlineEvalBoundary>((value) => ({
-    approvedByAsk:
-      value.baseDecision.timedOut &&
-      value.approvedByAsk &&
-      (value.requiresInlineEvalApproval || value.requiresExplicitApproval === true)
-        ? false
-        : value.approvedByAsk,
-    deniedReason:
-      value.baseDecision.timedOut &&
-      value.approvedByAsk &&
-      (value.requiresInlineEvalApproval || value.requiresExplicitApproval === true)
-        ? (value.deniedReason ?? "approval-timeout")
-        : value.deniedReason,
+    approvedByAsk: value.approvedByAsk,
+    deniedReason: value.deniedReason,
   })),
 );
 const detectInterpreterInlineEvalArgvMock = vi.hoisted(() =>
@@ -121,7 +108,6 @@ const detectInterpreterInlineEvalArgvMock = vi.hoisted(() =>
 );
 
 vi.mock("../infra/exec-approvals.js", () => ({
-  ONE_TIME_EXEC_APPROVAL_DECISIONS: ["allow-once", "deny"],
   evaluateShellAllowlist: evaluateShellAllowlistMock,
   analyzeShellCommand: analyzeShellCommandMock,
   hasDurableExecApproval: hasDurableExecApprovalMock,
@@ -136,14 +122,14 @@ vi.mock("../infra/exec-approvals.js", () => ({
   addDurableCommandApproval: vi.fn(),
 }));
 
+vi.mock("../infra/exec-auto-review.js", () => ({
+  defaultExecAutoReviewer: defaultExecAutoReviewerMock,
+}));
+
 vi.mock("./bash-tools.exec-approval-request.js", () => ({
   buildExecApprovalRequesterContext: vi.fn(() => ({})),
   buildExecApprovalTurnSourceContext: vi.fn(() => ({})),
   registerExecApprovalRequestForHostOrThrow: vi.fn(async () => undefined),
-}));
-
-vi.mock("../infra/exec-auto-review.js", () => ({
-  defaultExecAutoReviewer: defaultExecAutoReviewerMock,
 }));
 
 vi.mock("./bash-tools.exec-host-shared.js", () => ({
@@ -282,18 +268,8 @@ describe("processGatewayAllowlist", () => {
     sendExecApprovalFollowupResultMock.mockReset();
     enforceStrictInlineEvalApprovalBoundaryMock.mockReset();
     enforceStrictInlineEvalApprovalBoundaryMock.mockImplementation((value) => ({
-      approvedByAsk:
-        value.baseDecision.timedOut &&
-        value.approvedByAsk &&
-        (value.requiresInlineEvalApproval || value.requiresExplicitApproval === true)
-          ? false
-          : value.approvedByAsk,
-      deniedReason:
-        value.baseDecision.timedOut &&
-        value.approvedByAsk &&
-        (value.requiresInlineEvalApproval || value.requiresExplicitApproval === true)
-          ? (value.deniedReason ?? "approval-timeout")
-          : value.deniedReason,
+      approvedByAsk: value.approvedByAsk,
+      deniedReason: value.deniedReason,
     }));
     detectInterpreterInlineEvalArgvMock.mockReset();
     detectInterpreterInlineEvalArgvMock.mockReturnValue(null);
@@ -376,10 +352,82 @@ describe("processGatewayAllowlist", () => {
     expect(result.pendingResult?.details.status).toBe("approval-pending");
   });
 
-  it("allows durable exact-command trust to bypass the synchronous allowlist miss", async () => {
+  it("auto-reviews simple read-only approval misses without prompting", async () => {
+    requiresExecApprovalMock.mockReturnValue(true);
     evaluateShellAllowlistMock.mockReturnValue({
       allowlistMatches: [],
       analysisOk: true,
+      allowlistSatisfied: false,
+      segments: [{ resolution: null, argv: ["echo", "ok"] }],
+      segmentAllowlistEntries: [],
+    });
+    resolveExecHostApprovalContextMock.mockReturnValue({
+      approvals: { allowlist: [], file: { version: 1, agents: {} } },
+      hostSecurity: "allowlist",
+      hostAsk: "on-miss",
+      askFallback: "deny",
+    });
+
+    const result = await runGatewayAllowlist({
+      command: "echo ok",
+      ask: "on-miss",
+      autoReview: true,
+    });
+
+    expect(defaultExecAutoReviewerMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        command: "echo ok",
+        argv: ["echo", "ok"],
+        host: "gateway",
+        reason: "approval-required",
+      }),
+    );
+    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      execCommandOverride: undefined,
+      allowWithoutEnforcedCommand: true,
+    });
+  });
+
+  it("requests human approval when auto-review asks on an approval miss", async () => {
+    requiresExecApprovalMock.mockReturnValue(true);
+    evaluateShellAllowlistMock.mockReturnValue({
+      allowlistMatches: [],
+      analysisOk: true,
+      allowlistSatisfied: false,
+      segments: [{ resolution: null, argv: ["echo", "ok"] }],
+      segmentAllowlistEntries: [],
+    });
+    defaultExecAutoReviewerMock.mockResolvedValue({
+      decision: "ask",
+      risk: "medium",
+      rationale: "needs a person",
+    });
+    const warnings: string[] = [];
+    resolveExecHostApprovalContextMock.mockReturnValue({
+      approvals: { allowlist: [], file: { version: 1, agents: {} } },
+      hostSecurity: "allowlist",
+      hostAsk: "on-miss",
+      askFallback: "deny",
+    });
+
+    const result = await runGatewayAllowlist({
+      command: "echo ok",
+      ask: "on-miss",
+      autoReview: true,
+      warnings,
+    });
+
+    expect(defaultExecAutoReviewerMock).toHaveBeenCalledTimes(1);
+    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
+    expect(warnings.join("\n")).toContain("needs a person");
+    expect(result.pendingResult?.details.status).toBe("approval-pending");
+  });
+
+  it("allows durable exact-command trust to bypass the synchronous allowlist miss", async () => {
+    evaluateShellAllowlistMock.mockReturnValue({
+      allowlistMatches: [],
+      analysisOk: false,
       allowlistSatisfied: false,
       segments: [{ resolution: null, argv: ["node", "--version"] }],
       segmentAllowlistEntries: [],
@@ -598,7 +646,7 @@ EOF`,
   it("keeps denying allowlist misses when durable trust does not match", async () => {
     evaluateShellAllowlistMock.mockReturnValue({
       allowlistMatches: [],
-      analysisOk: true,
+      analysisOk: false,
       allowlistSatisfied: false,
       segments: [{ resolution: null, argv: ["node", "--version"] }],
       segmentAllowlistEntries: [],
@@ -610,1012 +658,6 @@ EOF`,
         command: "node --version",
       }),
     ).rejects.toThrow("exec denied: allowlist miss");
-  });
-
-  it("auto-reviews simple read-only approval misses without prompting", async () => {
-    const warnings: string[] = [];
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["pwd"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "pwd",
-      ask: "on-miss",
-      autoReview: true,
-      warnings,
-    });
-
-    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-    expect(result).toEqual({ execCommandOverride: undefined, allowWithoutEnforcedCommand: true });
-    expect(warnings).toEqual(["Exec auto-review allowed once (risk=low): allowed"]);
-  });
-
-  it("keeps unparsable gateway commands on explicit approval in auto-review mode", async () => {
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: false,
-      allowlistSatisfied: false,
-      segments: [],
-      segmentAllowlistEntries: [],
-    });
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "cat <<EOF\n$SECRET\nEOF",
-      security: "allowlist",
-      ask: "on-miss",
-      autoReview: true,
-    });
-
-    expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-  });
-
-  it("keeps compound commands on explicit approval in auto-review mode", async () => {
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        { resolution: null, argv: ["pwd"] },
-        { resolution: null, argv: ["rm", "-rf", "dist"] },
-      ],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "pwd; rm -rf dist",
-      ask: "on-miss",
-      autoReview: true,
-    });
-
-    expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-  });
-
-  it("keeps mutable script operands on explicit approval in auto-review mode", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-auto-script-"));
-    try {
-      const scriptPath = path.join(tmp, "script.js");
-      fs.writeFileSync(scriptPath, 'console.log("reviewed");\n');
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: [{ resolution: null, argv: ["node", scriptPath] }],
-        segmentAllowlistEntries: [],
-      });
-      hasDurableExecApprovalMock.mockReturnValue(false);
-      requiresExecApprovalMock.mockReturnValue(true);
-
-      const result = await runGatewayAllowlist({
-        command: `node ${scriptPath}`,
-        ask: "on-miss",
-        autoReview: true,
-      });
-
-      expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-      expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-      expect(result.pendingResult?.details.status).toBe("approval-pending");
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("requires approval for allowlisted mutable script operands", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-allowlisted-script-"));
-    try {
-      const scriptPath = path.join(tmp, "script.js");
-      fs.writeFileSync(scriptPath, 'console.log("reviewed");\n');
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [{ resolution: null, argv: ["node", scriptPath] }],
-        segmentAllowlistEntries: [{ pattern: "node *", source: "allow-always" }],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: `node ${scriptPath}`,
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: `node ${scriptPath}`,
-        ask: "on-miss",
-        autoReview: true,
-      });
-
-      expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-      expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-      expect(buildExecApprovalPendingToolResultMock).toHaveBeenCalledWith(
-        expect.objectContaining({ allowedDecisions: ["allow-once", "deny"] }),
-      );
-      expect(result.pendingResult?.details.status).toBe("approval-pending");
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing script chains before approval", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-chain-"));
-    try {
-      fs.mkdirSync(path.join(tmp, "other"));
-      fs.writeFileSync(path.join(tmp, "read-info.js"), 'console.log("root");\n');
-      fs.writeFileSync(path.join(tmp, "other", "read-info.js"), 'console.log("other");\n');
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["node", "read-info.js"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "node *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && node read-info.js",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && node read-info.js",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing extensionless script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-extensionless-"));
-    try {
-      const toolsDir = path.join(tmp, "tools");
-      fs.mkdirSync(toolsDir);
-      fs.writeFileSync(path.join(toolsDir, "runner"), 'console.log("tool");\n');
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "tools"] },
-          { resolution: null, argv: ["node", "runner"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "node *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd tools && node runner",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd tools && node runner",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing shell script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-shell-script-"));
-    try {
-      const otherDir = path.join(tmp, "other");
-      fs.mkdirSync(otherDir);
-      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "run.sh"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh run.sh",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh run.sh",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing inline shell script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-script-"));
-    try {
-      const otherDir = path.join(tmp, "other");
-      fs.mkdirSync(otherDir);
-      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "-c", "./run.sh"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh -c ./run.sh",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh -c ./run.sh",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing inline shell env script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-env-"));
-    try {
-      const otherDir = path.join(tmp, "other");
-      fs.mkdirSync(otherDir);
-      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "-c", "env ./run.sh"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh -c 'env ./run.sh'",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh -c 'env ./run.sh'",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing inline shell source script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-source-"));
-    try {
-      const otherDir = path.join(tmp, "other");
-      fs.mkdirSync(otherDir);
-      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "-c", ". ./run.sh"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh -c '. ./run.sh'",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh -c '. ./run.sh'",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing inline shell exec script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-exec-"));
-    try {
-      const otherDir = path.join(tmp, "other");
-      fs.mkdirSync(otherDir);
-      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "-c", "exec ./run.sh"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh -c 'exec ./run.sh'",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh -c 'exec ./run.sh'",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing inline shell exec env script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-exec-env-"));
-    try {
-      const otherDir = path.join(tmp, "other");
-      fs.mkdirSync(otherDir);
-      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "-c", "exec env ./run.sh"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh -c 'exec env ./run.sh'",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh -c 'exec env ./run.sh'",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed for cwd-changing inline shell command script chains", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-command-"));
-    try {
-      const otherDir = path.join(tmp, "other");
-      fs.mkdirSync(otherDir);
-      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "-c", "command ./run.sh"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh -c 'command ./run.sh'",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh -c 'command ./run.sh'",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
-      );
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("allows cwd-changing chains without mutable script operands", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-non-script-"));
-    try {
-      fs.mkdirSync(path.join(tmp, "other"));
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["ls"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "ls", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({ ok: true, command: "cd other && ls" });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && ls",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult).toBeUndefined();
-      expect(result.deniedResult).toBeUndefined();
-      expect(result.execCommandOverride).toBe("cd other && ls");
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("allows cwd-changing inline shell chains without mutable script operands", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-echo-"));
-    try {
-      fs.mkdirSync(path.join(tmp, "other"));
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [
-          { resolution: null, argv: ["cd", "other"] },
-          { resolution: null, argv: ["sh", "-c", "echo ok"] },
-        ],
-        segmentAllowlistEntries: [
-          { pattern: "cd *", source: "allow-always" },
-          { pattern: "sh *", source: "allow-always" },
-        ],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command: "cd other && sh -c 'echo ok'",
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-
-      const result = await runGatewayAllowlist({
-        command: "cd other && sh -c 'echo ok'",
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult).toBeUndefined();
-      expect(result.deniedResult).toBeUndefined();
-      expect(result.execCommandOverride).toBe("cd other && sh -c 'echo ok'");
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("denies approved gateway mutable script execution when the script changes before run", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-script-drift-"));
-    try {
-      const scriptPath = path.join(tmp, "script.js");
-      const command = `node ${scriptPath}`;
-      fs.writeFileSync(scriptPath, 'console.log("reviewed");\n');
-      resolveExecHostApprovalContextMock.mockReturnValue({
-        approvals: { allowlist: [], file: { version: 1, agents: {} } },
-        hostSecurity: "allowlist",
-        hostAsk: "on-miss",
-        askFallback: "deny",
-      });
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [{ resolution: null, argv: ["node", scriptPath] }],
-        segmentAllowlistEntries: [{ pattern: "node *", source: "allow-always" }],
-      });
-      buildEnforcedShellCommandMock.mockReturnValue({
-        ok: true,
-        command,
-      });
-      hasDurableExecApprovalMock.mockReturnValue(true);
-      requiresExecApprovalMock.mockReturnValue(false);
-      resolveApprovalDecisionOrUndefinedMock.mockImplementation(async () => {
-        fs.writeFileSync(scriptPath, 'console.log("changed");\n');
-        return "allow-once";
-      });
-      createExecApprovalDecisionStateMock.mockReturnValue({
-        baseDecision: { timedOut: false },
-        approvedByAsk: false,
-        deniedReason: null,
-      });
-
-      const result = await runGatewayAllowlist({
-        command,
-        workdir: tmp,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("approval-pending");
-      await vi.waitFor(() => {
-        expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledWith(
-          null,
-          `Exec denied (gateway id=req-1, approval script operand changed before execution): ${command}`,
-        );
-      });
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("denies unbindable local Python module invocations in auto-review mode", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-python-module-"));
-    try {
-      const modulePath = path.join(tmp, "local_tool.py");
-      fs.writeFileSync(modulePath, 'print("reviewed")\n');
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: [{ resolution: null, argv: ["python", "-m", "local_tool"] }],
-        segmentAllowlistEntries: [],
-      });
-      hasDurableExecApprovalMock.mockReturnValue(false);
-      requiresExecApprovalMock.mockReturnValue(true);
-
-      const result = await runGatewayAllowlist({
-        command: "python -m local_tool",
-        workdir: tmp,
-        ask: "on-miss",
-        autoReview: true,
-      });
-
-      expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
-      );
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps installed Python modules on the normal approval path", async () => {
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["python", "-m", "pip", "--version"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "python -m pip --version",
-      ask: "on-miss",
-      autoReview: false,
-    });
-
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-    expect(JSON.stringify(result.pendingResult)).not.toContain(
-      "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
-    );
-  });
-
-  it("denies unbindable direct mutable script operands in auto-review mode", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-auto-unbindable-"));
-    try {
-      const scriptPath = path.join(tmp, "script.js");
-      const loaderPath = path.join(tmp, "loader.mjs");
-      fs.writeFileSync(scriptPath, 'console.log("reviewed");\n');
-      fs.writeFileSync(loaderPath, "export default {};\n");
-      const command = `node --loader ${loaderPath} ${scriptPath}`;
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: [{ resolution: null, argv: ["node", "--loader", loaderPath, scriptPath] }],
-        segmentAllowlistEntries: [],
-      });
-      hasDurableExecApprovalMock.mockReturnValue(false);
-      requiresExecApprovalMock.mockReturnValue(true);
-
-      const result = await runGatewayAllowlist({
-        command,
-        workdir: tmp,
-        ask: "on-miss",
-        autoReview: true,
-      });
-
-      expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
-      );
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("denies unbindable shell-wrapped mutable script operands in auto-review mode", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-auto-unbindable-"));
-    try {
-      const scriptPath = path.join(tmp, "script.js");
-      fs.writeFileSync(scriptPath, 'console.log("reviewed");\n');
-      const command = `/bin/sh -lc "node ${scriptPath}"`;
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: false,
-        segments: [{ resolution: null, argv: ["/bin/sh", "-lc", `node ${scriptPath}`] }],
-        segmentAllowlistEntries: [],
-      });
-      hasDurableExecApprovalMock.mockReturnValue(false);
-      requiresExecApprovalMock.mockReturnValue(true);
-
-      const result = await runGatewayAllowlist({
-        command,
-        ask: "on-miss",
-        autoReview: true,
-      });
-
-      expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-      expect(result.pendingResult?.details.status).toBe("failed");
-      expect(JSON.stringify(result.pendingResult)).toContain(
-        "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
-      );
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("shows reviewer rationale when auto-review defers to human approval", async () => {
-    const warnings: string[] = [];
-    defaultExecAutoReviewerMock.mockResolvedValueOnce({
-      decision: "ask",
-      risk: "unknown",
-      rationale: "command intent is unclear",
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["./script"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "./script",
-      ask: "on-miss",
-      autoReview: true,
-      warnings,
-    });
-
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-    expect(warnings).toEqual([
-      "Exec auto-review deferred to human approval (risk=unknown): command intent is unclear",
-    ]);
-  });
-
-  it("requests human approval when auto-review asks on an approval miss", async () => {
-    const warnings: string[] = [];
-    defaultExecAutoReviewerMock.mockResolvedValueOnce({
-      decision: "ask",
-      risk: "high",
-      rationale: "command mutates files",
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["rm", "-rf", "dist"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "rm -rf dist",
-      ask: "on-miss",
-      autoReview: true,
-      warnings,
-    });
-
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-    expect(warnings).toEqual([
-      "Exec auto-review deferred to human approval (risk=high): command mutates files",
-    ]);
-  });
-
-  it("requests human approval instead of running ssh-keygen when auto-review asks on SSH key generation", async () => {
-    defaultExecAutoReviewerMock.mockResolvedValueOnce({
-      decision: "ask",
-      risk: "high",
-      rationale: "command creates SSH key material",
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        {
-          resolution: null,
-          argv: [
-            "ssh-keygen",
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-f",
-            "~/.ssh/openclaw-pr70543-guard-test",
-          ],
-        },
-      ],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "ssh-keygen -t ed25519 -N '' -f ~/.ssh/openclaw-pr70543-guard-test",
-      ask: "on-miss",
-      autoReview: true,
-    });
-
-    expect(defaultExecAutoReviewerMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        argv: ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", "~/.ssh/openclaw-pr70543-guard-test"],
-        host: "gateway",
-        reason: "approval-required",
-      }),
-    );
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(runExecProcessMock).not.toHaveBeenCalled();
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-  });
-
-  it("does not let auto-review ask use timeout fallback approval", async () => {
-    defaultExecAutoReviewerMock.mockResolvedValueOnce({
-      decision: "ask",
-      risk: "high",
-      rationale: "command mutates files",
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "on-miss",
-      askFallback: "full",
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["rm", "-rf", "dist"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(null);
-    createExecApprovalDecisionStateMock.mockReturnValue({
-      baseDecision: { timedOut: true },
-      approvedByAsk: true,
-      deniedReason: null,
-    });
-
-    const result = await runGatewayAllowlist({
-      command: "rm -rf dist",
-      ask: "on-miss",
-      autoReview: true,
-    });
-
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-    await vi.waitFor(() => {
-      expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledWith(
-        null,
-        "Exec denied (gateway id=req-1, approval-timeout): rm -rf dist",
-      );
-    });
-  });
-
-  it("keeps security audit suppression edits on explicit approval in auto-review mode", async () => {
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "full",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-
-    const result = await runGatewayAllowlist({
-      command: "openclaw config set security.audit.suppressions '[]'",
-      security: "full",
-      ask: "on-miss",
-      autoReview: true,
-    });
-
-    expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(buildExecApprovalPendingToolResultMock).toHaveBeenCalledWith(
-      expect.objectContaining({ allowedDecisions: ["allow-once", "deny"] }),
-    );
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-  });
-
-  it("does not auto-review when host policy requires every command to ask", async () => {
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "always",
-      askFallback: "deny",
-    });
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["pwd"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "pwd",
-      ask: "on-miss",
-      autoReview: true,
-    });
-
-    expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-  });
-
-  it("keeps strict inline-eval gateway commands on explicit approval", async () => {
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
-    detectInterpreterInlineEvalArgvMock.mockReturnValue(INLINE_EVAL_HIT);
-    evaluateShellAllowlistMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["python3", "-c", "print(1)"] }],
-      segmentAllowlistEntries: [],
-    });
-    hasDurableExecApprovalMock.mockReturnValue(false);
-    requiresExecApprovalMock.mockReturnValue(true);
-
-    const result = await runGatewayAllowlist({
-      command: "python3 -c 'print(1)'",
-      ask: "on-miss",
-      autoReview: true,
-      strictInlineEval: true,
-    });
-
-    expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
   });
 
   it("uses sessionKey for followups when notifySessionKey is absent", async () => {
@@ -1785,50 +827,5 @@ EOF`,
     });
     expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledTimes(1);
     expect(runExecProcessMock).not.toHaveBeenCalled();
-  });
-
-  it("denies timed-out mutable script approvals instead of auto-running them", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-timeout-script-"));
-    try {
-      const scriptPath = path.join(tmp, "script.js");
-      const command = `node ${scriptPath}`;
-      fs.writeFileSync(scriptPath, 'console.log("reviewed");\n');
-      resolveExecHostApprovalContextMock.mockReturnValue({
-        approvals: { allowlist: [], file: { version: 1, agents: {} } },
-        hostSecurity: "full",
-        hostAsk: "on-miss",
-        askFallback: "full",
-      });
-      evaluateShellAllowlistMock.mockReturnValue({
-        allowlistMatches: [],
-        analysisOk: true,
-        allowlistSatisfied: true,
-        segments: [{ resolution: null, argv: ["node", scriptPath] }],
-        segmentAllowlistEntries: [],
-      });
-      resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(null);
-      createExecApprovalDecisionStateMock.mockReturnValue({
-        baseDecision: { timedOut: true },
-        approvedByAsk: true,
-        deniedReason: null,
-      });
-
-      const result = await runGatewayAllowlist({
-        command,
-        ask: "on-miss",
-      });
-
-      expect(result.pendingResult?.details.status).toBe("approval-pending");
-      await vi.waitFor(() => {
-        expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledWith(
-          null,
-          `Exec denied (gateway id=req-1, approval-timeout): ${command}`,
-        );
-      });
-      expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledTimes(1);
-      expect(runExecProcessMock).not.toHaveBeenCalled();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
   });
 });

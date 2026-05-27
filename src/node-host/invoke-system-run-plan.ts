@@ -1,14 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import {
-  envAssignmentName,
-  envInvocationChangesPath,
-  parseEnvInvocationPrelude,
-  resolveCarrierCommandArgv,
-  shellAssignmentName,
-} from "../infra/command-carriers.js";
-import { analyzeShellCommand } from "../infra/exec-approvals-analysis.js";
 import type {
   SystemRunApprovalFileOperand,
   SystemRunApprovalPlan,
@@ -18,36 +10,17 @@ import { isInterpreterLikeSafeBin } from "../infra/exec-safe-bin-runtime-policy.
 import {
   isBlockedShellWrapperCommand,
   POSIX_SHELL_WRAPPERS,
-  extractShellWrapperInlineCommand,
-  extractStartupFreeShellWrapperInlineCommand,
-  hasEnvManipulationBeforeShellWrapper,
   normalizeExecutableToken,
-  resolveShellWrapperTransportArgv,
   unwrapKnownDispatchWrapperInvocation,
   unwrapKnownShellMultiplexerInvocation,
 } from "../infra/exec-wrapper-resolution.js";
 import { sameFileIdentity } from "../infra/fs-safe-advanced.js";
 import {
-  commandArgvLooksLikeMutableScriptInvocation,
-  shellPayloadLooksLikeMutableScriptInvocation,
-} from "../infra/mutable-script-invocation-detection.js";
-import {
-  packageManagerExecInvocationNeedsFailClosedBinding,
-  normalizePackageManagerExecToken,
-  pnpmExecInvocationChangesCwd,
-  PNPM_DLX_OPTIONS_WITH_VALUE,
-  PNPM_FLAG_OPTIONS,
-  PNPM_OPTIONS_WITH_VALUE,
-  unwrapKnownPackageManagerExecInvocation,
-} from "../infra/package-manager-exec-wrapper.js";
-import {
   advancePosixInlineOptionScan,
   POSIX_INLINE_COMMAND_FLAGS,
   resolveInlineCommandMatch,
 } from "../infra/shell-inline-command.js";
-import { detectShellSegmentStateMutation } from "../infra/shell-state-mutation.js";
 import { formatExecCommand, resolveSystemRunCommandRequest } from "../infra/system-run-command.js";
-import { resolveXargsCommandArgv } from "../infra/xargs-command.js";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeNullableString,
@@ -58,10 +31,6 @@ export type ApprovedCwdSnapshot = {
   cwd: string;
   stat: fs.Stats;
 };
-
-const APPROVAL_SCRIPT_OPERAND_UNSAFE_BINDING_DENIED_MESSAGE =
-  "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command";
-const SHELL_STARTUP_ENV_KEYS = ["BASH_ENV", "ENV", "ZDOTDIR"] as const;
 
 const MUTABLE_ARGV1_INTERPRETER_PATTERNS = [
   /^(?:node|nodejs)$/,
@@ -199,6 +168,52 @@ const POSIX_SHELLS_WITH_PLUS_OPTIONS = new Set(["ash", "bash", "dash", "ksh", "s
 function isPosixShellOptionToken(token: string, supportsPlusOptions: boolean): boolean {
   return token.startsWith("-") || (supportsPlusOptions && token.startsWith("+"));
 }
+
+const NPM_EXEC_OPTIONS_WITH_VALUE = new Set([
+  "--cache",
+  "--package",
+  "--prefix",
+  "--script-shell",
+  "--userconfig",
+  "--workspace",
+  "-p",
+  "-w",
+]);
+
+const NPM_EXEC_FLAG_OPTIONS = new Set([
+  "--no",
+  "--quiet",
+  "--ws",
+  "--workspaces",
+  "--yes",
+  "-q",
+  "-y",
+]);
+
+const PNPM_OPTIONS_WITH_VALUE = new Set([
+  "--config",
+  "--dir",
+  "--filter",
+  "--reporter",
+  "--stream",
+  "--test-pattern",
+  "--workspace-concurrency",
+  "-C",
+]);
+
+const PNPM_FLAG_OPTIONS = new Set([
+  "--aggregate-output",
+  "--color",
+  "--parallel",
+  "--recursive",
+  "--silent",
+  "--workspace-root",
+  "-r",
+  "-s",
+  "-w",
+]);
+
+const PNPM_DLX_OPTIONS_WITH_VALUE = new Set(["--allow-build", "--package", "-p"]);
 
 type FileOperandCollection = {
   hits: number[];
@@ -376,289 +391,6 @@ function isLikelyScriptLikePathSync(targetPath: string): boolean {
   return true;
 }
 
-function resolvesToCurrentNodeExecutableSync(executablePath: string): boolean {
-  try {
-    return fs.realpathSync(executablePath) === fs.realpathSync(process.execPath);
-  } catch {
-    return false;
-  }
-}
-
-export function commandArgvResolvesToTrustedNativeExecutableSync(params: {
-  argv: readonly string[];
-  cwd: string | undefined;
-  env?: NodeJS.ProcessEnv;
-  rejectMutableSymlinkPath?: boolean;
-}): boolean {
-  const resolution = resolveCommandResolutionFromArgv(
-    Array.from(params.argv),
-    params.cwd,
-    params.env,
-  );
-  const executablePath = resolution?.execution.resolvedPath;
-  if (!executablePath || isLikelyScriptLikePathSync(executablePath)) {
-    return false;
-  }
-  if (params.rejectMutableSymlinkPath && hasMutableSymlinkPathComponentSync(executablePath)) {
-    return false;
-  }
-  const executableTrustPath = resolution.execution.resolvedRealPath ?? executablePath;
-  if (!pathLooksMutableForShellPayloadSync(executableTrustPath)) {
-    return true;
-  }
-  const command = normalizeExecutableToken(params.argv[0] ?? "");
-  return (
-    (command === "node" || command === "nodejs") &&
-    resolvesToCurrentNodeExecutableSync(executableTrustPath)
-  );
-}
-
-const READ_ONLY_INTERPRETER_INFO_COMMANDS = new Set([
-  "node",
-  "nodejs",
-  "python",
-  "python2",
-  "python3",
-  "ruby",
-  "perl",
-  "php",
-  "lua",
-  "bun",
-  "deno",
-]);
-
-const VERSIONED_READ_ONLY_INTERPRETER_INFO_COMMANDS = [
-  /^python\d+(?:\.\d+)?$/,
-  /^ruby\d+(?:\.\d+)?$/,
-  /^perl\d+(?:\.\d+)?$/,
-  /^php\d+(?:\.\d+)?$/,
-  /^node\d+(?:\.\d+)?$/,
-];
-
-function commandIsReadOnlyInterpreterInfoCommand(command: string): boolean {
-  return (
-    READ_ONLY_INTERPRETER_INFO_COMMANDS.has(command) ||
-    VERSIONED_READ_ONLY_INTERPRETER_INFO_COMMANDS.some((pattern) => pattern.test(command))
-  );
-}
-
-function commandIsPythonInterpreterInfoCommand(command: string): boolean {
-  return /^python(?:\d+(?:\.\d+)?)?$/.test(command);
-}
-
-function normalizeReadOnlyInterpreterCommand(rawCommand: string): string {
-  const command = rawCommand.split(/[\\/]/).pop()?.toLowerCase() ?? "";
-  return process.platform === "win32" ? command.replace(/\.(?:bat|cmd|com|exe)$/i, "") : command;
-}
-
-export function shellPayloadHasUnquotedCommentOrLineBreak(shellPayload: string): boolean {
-  let inSingleQuote = false;
-  let inDoubleQuote = false;
-  let escaped = false;
-
-  for (let index = 0; index < shellPayload.length; index += 1) {
-    const char = shellPayload[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (inSingleQuote) {
-      if (char === "'") {
-        inSingleQuote = false;
-      }
-      continue;
-    }
-    if (inDoubleQuote) {
-      if (char === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (char === '"') {
-        inDoubleQuote = false;
-      }
-      continue;
-    }
-    if (char === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (char === "'") {
-      inSingleQuote = true;
-      continue;
-    }
-    if (char === '"') {
-      inDoubleQuote = true;
-      continue;
-    }
-    if (char === "\n" || char === "\r") {
-      return true;
-    }
-    if (char === "#" && (index === 0 || /\s/.test(shellPayload[index - 1] ?? ""))) {
-      return true;
-    }
-  }
-
-  return escaped || inSingleQuote || inDoubleQuote;
-}
-
-export function commandArgvHasReadOnlyInterpreterInfoShape(argv: readonly string[]): boolean {
-  if (argv.length !== 2) {
-    return false;
-  }
-  const rawCommand = argv[0] ?? "";
-  if (!rawCommand) {
-    return false;
-  }
-  const command = normalizeReadOnlyInterpreterCommand(rawCommand);
-  if (!commandIsReadOnlyInterpreterInfoCommand(command)) {
-    return false;
-  }
-  const flag = argv[1];
-  if (flag === undefined || flag.length === 0 || flag !== flag.trim()) {
-    return false;
-  }
-  const allowedFlags = commandIsPythonInterpreterInfoCommand(command)
-    ? ["--version", "-V"]
-    : ["--version", "-v", "-V", "--help", "-h"];
-  return allowedFlags.includes(flag);
-}
-
-export function shellPayloadHasReadOnlyInterpreterInfoShape(shellPayload: string): boolean {
-  if (shellPayloadHasUnquotedCommentOrLineBreak(shellPayload)) {
-    return false;
-  }
-  const argv = splitShellArgs(shellPayload);
-  if (argv === null || !commandArgvHasReadOnlyInterpreterInfoShape(argv)) {
-    return false;
-  }
-  const [command, flag] = argv;
-  return (
-    command !== undefined &&
-    flag !== undefined &&
-    shellPayload === `${command} ${flag}` &&
-    !shellPayloadLooksLikeMutableScriptInvocation(shellPayload)
-  );
-}
-
-function commandArgvIsTrustedReadOnlyInterpreterInfo(params: {
-  argv: readonly string[];
-  cwd: string | undefined;
-  env?: NodeJS.ProcessEnv;
-  rejectMutableSymlinkPath?: boolean;
-}): boolean {
-  return (
-    commandArgvHasReadOnlyInterpreterInfoShape(params.argv) &&
-    !commandArgvLooksLikeMutableScriptInvocation(params.argv) &&
-    commandArgvResolvesToTrustedNativeExecutableSync(params)
-  );
-}
-
-function shellPayloadIsTrustedReadOnlyInterpreterInfo(params: {
-  shellPayload: string;
-  cwd: string | undefined;
-  env?: NodeJS.ProcessEnv;
-}): boolean {
-  if (!shellPayloadHasReadOnlyInterpreterInfoShape(params.shellPayload)) {
-    return false;
-  }
-  const argv = splitShellArgs(params.shellPayload);
-  return (
-    argv !== null &&
-    commandArgvIsTrustedReadOnlyInterpreterInfo({
-      argv,
-      cwd: params.cwd,
-      env: params.env,
-      rejectMutableSymlinkPath: true,
-    })
-  );
-}
-
-function shellWrapperTransportIsTrustedNativeExecutable(params: {
-  argv: readonly string[];
-  cwd: string | undefined;
-  env?: NodeJS.ProcessEnv;
-}): boolean {
-  const argv = Array.from(params.argv);
-  if (shellWrapperTransportUsesShellMultiplexer(argv)) {
-    return false;
-  }
-  const transportArgv = resolveShellWrapperTransportArgv(argv);
-  return (
-    transportArgv !== null &&
-    commandArgvResolvesToTrustedNativeExecutableSync({
-      argv: transportArgv,
-      cwd: params.cwd,
-      env: params.env,
-      rejectMutableSymlinkPath: true,
-    })
-  );
-}
-
-function shellWrapperTransportUsesShellMultiplexer(argv: string[]): boolean {
-  let current = argv;
-  for (let depth = 0; depth < 4; depth += 1) {
-    const shellMultiplexerUnwrap = unwrapKnownShellMultiplexerInvocation(current);
-    if (shellMultiplexerUnwrap.kind !== "not-wrapper") {
-      return true;
-    }
-    const dispatchUnwrap = unwrapKnownDispatchWrapperInvocation(current);
-    if (dispatchUnwrap.kind !== "unwrapped" || dispatchUnwrap.argv.length === 0) {
-      return false;
-    }
-    current = dispatchUnwrap.argv;
-  }
-  return unwrapKnownShellMultiplexerInvocation(current).kind !== "not-wrapper";
-}
-
-function shellWrapperHasStartupFreeReadOnlyInterpreterInfoPayload(params: {
-  argv: readonly string[];
-  shellPayload: string;
-  cwd: string | undefined;
-  env?: NodeJS.ProcessEnv;
-}): boolean {
-  const startupFreePayload = extractStartupFreeShellWrapperInlineCommand(Array.from(params.argv));
-  return (
-    startupFreePayload === params.shellPayload &&
-    shellPayloadIsTrustedReadOnlyInterpreterInfo({
-      shellPayload: params.shellPayload,
-      cwd: params.cwd,
-      env: params.env,
-    })
-  );
-}
-
-function shellWrapperEnvCanRunStartupScript(env: NodeJS.ProcessEnv | undefined): boolean {
-  const source = env ?? process.env;
-  return SHELL_STARTUP_ENV_KEYS.some((key) => source[key]?.trim());
-}
-
-export function systemRunCanSkipStableScriptBindingFailure(params: {
-  argv: readonly string[];
-  cwd: string | undefined;
-  env?: NodeJS.ProcessEnv;
-  shellPayload: string | null;
-}): boolean {
-  if (params.shellPayload !== null) {
-    return (
-      !shellWrapperEnvCanRunStartupScript(params.env) &&
-      !hasEnvManipulationBeforeShellWrapper(Array.from(params.argv)) &&
-      shellWrapperTransportIsTrustedNativeExecutable(params) &&
-      shellWrapperHasStartupFreeReadOnlyInterpreterInfoPayload({
-        argv: params.argv,
-        shellPayload: params.shellPayload,
-        cwd: params.cwd,
-        env: params.env,
-      })
-    );
-  }
-  return commandArgvIsTrustedReadOnlyInterpreterInfo({
-    argv: params.argv,
-    cwd: params.cwd,
-    env: params.env,
-    rejectMutableSymlinkPath: true,
-  });
-}
-
 function unwrapArgvForMutableOperand(argv: string[]): {
   argv: string[];
   baseIndex: number;
@@ -693,10 +425,172 @@ function unwrapArgvForMutableOperand(argv: string[]): {
   }
 }
 
-export function resolvePosixShellScriptOperandIndex(
-  argv: string[],
-  executable: string,
-): number | null {
+function unwrapKnownPackageManagerExecInvocation(argv: string[]): string[] | null {
+  const executable = normalizePackageManagerExecToken(argv[0] ?? "");
+  switch (executable) {
+    case "npm":
+      return unwrapNpmExecInvocation(argv);
+    case "npx":
+    case "bunx":
+      return unwrapDirectPackageExecInvocation(argv);
+    case "pnpm":
+      return unwrapPnpmExecInvocation(argv);
+    default:
+      return null;
+  }
+}
+
+function normalizePackageManagerExecToken(token: string): string {
+  const normalized = normalizeExecutableToken(token);
+  if (!normalized) {
+    return normalized;
+  }
+  // Approval binding only promises best-effort recovery of the effective runtime
+  // command for common package-manager shims; it is not full package-manager semantics.
+  return normalized.replace(/\.(?:c|m)?js$/i, "");
+}
+
+function unwrapPnpmExecInvocation(argv: string[]): string[] | null {
+  let idx = 1;
+  while (idx < argv.length) {
+    const token = readTrimmedArgToken(argv, idx);
+    if (!token) {
+      idx += 1;
+      continue;
+    }
+    if (token === "--") {
+      idx += 1;
+      continue;
+    }
+    if (!token.startsWith("-")) {
+      if (token === "exec") {
+        if (idx + 1 >= argv.length) {
+          return null;
+        }
+        const tail = argv.slice(idx + 1);
+        return tail[0] === "--" ? (tail.length > 1 ? tail.slice(1) : null) : tail;
+      }
+      if (token === "dlx") {
+        return unwrapPnpmDlxInvocation(argv.slice(idx + 1));
+      }
+      if (token === "node") {
+        const tail = argv.slice(idx + 1);
+        const normalizedTail = tail[0] === "--" ? tail.slice(1) : tail;
+        return ["node", ...normalizedTail];
+      }
+      return null;
+    }
+    const flag = normalizeOptionFlag(token);
+    if (PNPM_OPTIONS_WITH_VALUE.has(flag) || PNPM_DLX_OPTIONS_WITH_VALUE.has(flag)) {
+      idx += token.includes("=") ? 1 : 2;
+      continue;
+    }
+    if (PNPM_FLAG_OPTIONS.has(flag)) {
+      idx += 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function unwrapPnpmDlxInvocation(argv: string[]): string[] | null {
+  let idx = 0;
+  while (idx < argv.length) {
+    const token = readTrimmedArgToken(argv, idx);
+    if (!token) {
+      idx += 1;
+      continue;
+    }
+    if (token === "--") {
+      const tail = argv.slice(idx + 1);
+      return tail.length > 0 ? tail : null;
+    }
+    if (!token.startsWith("-")) {
+      // Once dlx-specific flags are stripped, the first positional token is the
+      // package binary pnpm will execute inside the temporary environment.
+      return argv.slice(idx);
+    }
+    const flag = normalizeOptionFlag(token);
+    if (flag === "-c" || flag === "--shell-mode") {
+      return null;
+    }
+    if (PNPM_OPTIONS_WITH_VALUE.has(flag) || PNPM_DLX_OPTIONS_WITH_VALUE.has(flag)) {
+      idx += token.includes("=") ? 1 : 2;
+      continue;
+    }
+    if (PNPM_FLAG_OPTIONS.has(flag)) {
+      idx += 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function unwrapDirectPackageExecInvocation(argv: string[]): string[] | null {
+  let idx = 1;
+  while (idx < argv.length) {
+    const token = readTrimmedArgToken(argv, idx);
+    if (!token) {
+      idx += 1;
+      continue;
+    }
+    if (!token.startsWith("-")) {
+      return argv.slice(idx);
+    }
+    const flag = normalizeOptionFlag(token);
+    if (flag === "-c" || flag === "--call") {
+      return null;
+    }
+    if (NPM_EXEC_OPTIONS_WITH_VALUE.has(flag)) {
+      idx += token.includes("=") ? 1 : 2;
+      continue;
+    }
+    if (NPM_EXEC_FLAG_OPTIONS.has(flag)) {
+      idx += 1;
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+function unwrapNpmExecInvocation(argv: string[]): string[] | null {
+  let idx = 1;
+  while (idx < argv.length) {
+    const token = readTrimmedArgToken(argv, idx);
+    if (!token) {
+      idx += 1;
+      continue;
+    }
+    if (!token.startsWith("-")) {
+      if (token !== "exec") {
+        return null;
+      }
+      idx += 1;
+      break;
+    }
+    if (
+      (token === "-C" || token === "--prefix" || token === "--userconfig") &&
+      !token.includes("=")
+    ) {
+      idx += 2;
+      continue;
+    }
+    idx += 1;
+  }
+  if (idx >= argv.length) {
+    return null;
+  }
+  const tail = argv.slice(idx);
+  if (tail[0] === "--") {
+    return tail.length > 1 ? tail.slice(1) : null;
+  }
+  return unwrapDirectPackageExecInvocation(["npx", ...tail]);
+}
+
+function resolvePosixShellScriptOperandIndex(argv: string[], executable: string): number | null {
   const supportsPlusOptions = POSIX_SHELLS_WITH_PLUS_OPTIONS.has(executable);
   if (
     resolveInlineCommandMatch(argv, POSIX_INLINE_COMMAND_FLAGS, {
@@ -977,9 +871,6 @@ function isMutableScriptRunner(executable: string): boolean {
 }
 
 function resolveMutableFileOperandIndex(argv: string[], cwd: string | undefined): number | null {
-  if (pnpmInvocationNeedsFailClosedBinding(argv)) {
-    return null;
-  }
   const unwrapped = unwrapArgvForMutableOperand(argv);
   const executable = normalizeExecutableToken(unwrapped.argv[0] ?? "");
   if (!executable) {
@@ -1039,260 +930,8 @@ function shellPayloadNeedsStableBinding(shellCommand: string, cwd: string | unde
   if (!argv || argv.length === 0) {
     return false;
   }
-  const analysis = analyzeShellCommand({ command: shellCommand, cwd, platform: process.platform });
-  if (!analysis.ok) {
-    return true;
-  }
-  const pipelineGroups =
-    analysis.chains ?? (analysis.segments.length > 1 ? [analysis.segments] : []);
-  if (
-    pipelineGroups.some((segments) => shellPipelineFeedsMutableFileIntoInterpreter(segments, cwd))
-  ) {
-    return true;
-  }
-  let shellCwdMayHaveChanged = false;
-  let shellPathMayHaveChanged = false;
-  for (const segment of analysis.segments) {
-    const stateMutation = detectShellSegmentStateMutation(segment.argv);
-    if (stateMutation.requiresStableBinding) {
-      return true;
-    }
-    if (stateMutation.cwdMayHaveChanged) {
-      shellCwdMayHaveChanged = true;
-    }
-    const pathMayHaveChanged =
-      stateMutation.pathMayHaveChanged || segmentPersistentlyMutatesShellPath(segment.argv);
-    if (pathMayHaveChanged) {
-      shellPathMayHaveChanged = true;
-    }
-    if (
-      (stateMutation.cwdMayHaveChanged && stateMutation.stateMutationOnly) ||
-      (pathMayHaveChanged &&
-        (stateMutation.stateMutationOnly || segmentOnlyMutatesShellPath(segment.argv)))
-    ) {
-      if (!shellPayloadSegmentNeedsStableBinding(segment.argv, cwd)) {
-        continue;
-      }
-      return true;
-    }
-    if (shellCwdMayHaveChanged && shellSegmentRunsRelativePathExecutable(segment.argv)) {
-      return true;
-    }
-    if (
-      shellCwdMayHaveChanged &&
-      shellPathSearchMayDependOnCwd() &&
-      shellSegmentRunsBarePathCommand(segment.argv)
-    ) {
-      return true;
-    }
-    if (shellPathMayHaveChanged && shellSegmentRunsBarePathCommand(segment.argv)) {
-      return true;
-    }
-    if (shellPayloadSegmentNeedsStableBinding(segment.argv, cwd)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function shellSourceSegmentNeedsStableBinding(argv: readonly string[]): boolean {
-  const executable = normalizeExecutableToken(argv[0] ?? "");
-  if (executable !== "." && executable !== "source") {
-    return false;
-  }
-  let operandIndex = 1;
-  while (operandIndex < argv.length) {
-    const token = readTrimmedArgToken(argv, operandIndex);
-    if (!token) {
-      operandIndex += 1;
-      continue;
-    }
-    if (token === "--") {
-      operandIndex += 1;
-      break;
-    }
-    if (executable === "source" && token === "-p") {
-      operandIndex += 1;
-      continue;
-    }
-    break;
-  }
-  return Boolean(readTrimmedArgToken(argv, operandIndex));
-}
-
-function shellEvalSegmentNeedsStableBinding(
-  argv: readonly string[],
-  cwd: string | undefined,
-): boolean {
-  if (normalizeExecutableToken(argv[0] ?? "") !== "eval") {
-    return false;
-  }
-  const payload = argv.slice(1).join(" ").trim();
-  return payload ? shellPayloadNeedsStableBinding(payload, cwd) : false;
-}
-
-function inlineShellSegmentNeedsStableBinding(
-  argv: readonly string[],
-  cwd: string | undefined,
-): boolean {
-  const inlineShellCommand = extractShellWrapperInlineCommand(Array.from(argv));
-  return inlineShellCommand !== null && shellPayloadNeedsStableBinding(inlineShellCommand, cwd);
-}
-
-function shellSegmentReferencesExistingFileOperand(
-  argv: readonly string[],
-  cwd: string | undefined,
-): boolean {
-  const commandArgv = resolveShellSegmentCommandArgv(argv);
-  let afterDoubleDash = false;
-  for (const token of commandArgv.slice(1)) {
-    const trimmed = token.trim();
-    if (!trimmed) {
-      continue;
-    }
-    if (!afterDoubleDash && trimmed === "--") {
-      afterDoubleDash = true;
-      continue;
-    }
-    if (!afterDoubleDash && (trimmed === "-" || trimmed.startsWith("-"))) {
-      continue;
-    }
-    try {
-      if (fs.statSync(path.resolve(cwd ?? process.cwd(), trimmed)).isFile()) {
-        return true;
-      }
-    } catch {
-      // Non-file arguments do not feed mutable script contents.
-    }
-  }
-  return false;
-}
-
-function shellSegmentMayExecuteStdinScript(
-  argv: readonly string[],
-  cwd: string | undefined,
-): boolean {
-  const commandArgv = resolveShellSegmentCommandArgv(argv);
-  const xargsCommand = resolveXargsCommandArgv(commandArgv);
-  if (xargsCommand) {
-    if (!xargsCommand.readsStdin && xargsCommand.argFile === null) {
-      return false;
-    }
-    if (xargsCommand.unparsed) {
-      return true;
-    }
-    const xargsCommandArgv = resolveShellSegmentCommandArgv(xargsCommand.commandArgv);
-    if (commandArgvHasReadOnlyInterpreterInfoShape(xargsCommandArgv)) {
-      return false;
-    }
-    const xargsExecutable = normalizeExecutableToken(xargsCommandArgv[0] ?? "");
-    return Boolean(
-      xargsExecutable &&
-      ((POSIX_SHELL_WRAPPERS as ReadonlySet<string>).has(xargsExecutable) ||
-        isMutableScriptRunner(xargsExecutable) ||
-        shellSegmentMayExecuteStdinScript(xargsCommandArgv, cwd)),
-    );
-  }
-  if (commandArgvHasReadOnlyInterpreterInfoShape(commandArgv)) {
-    return false;
-  }
-  const executable = normalizeExecutableToken(commandArgv[0] ?? "");
-  if (!executable) {
-    return false;
-  }
-  if ((POSIX_SHELL_WRAPPERS as ReadonlySet<string>).has(executable)) {
-    return (
-      extractShellWrapperInlineCommand(commandArgv) === null &&
-      resolvePosixShellScriptOperandIndex(commandArgv, executable) === null
-    );
-  }
-  return (
-    isMutableScriptRunner(executable) && resolveMutableFileOperandIndex(commandArgv, cwd) === null
-  );
-}
-
-function shellSegmentMayExecuteXargsArgFileScript(argv: readonly string[]): boolean {
-  const commandArgv = resolveShellSegmentCommandArgv(argv);
-  const xargsCommand = resolveXargsCommandArgv(commandArgv);
-  if (!xargsCommand?.argFile) {
-    return false;
-  }
-  if (xargsCommand.unparsed) {
-    return true;
-  }
-  const xargsCommandArgv = resolveShellSegmentCommandArgv(xargsCommand.commandArgv);
-  const xargsExecutable = normalizeExecutableToken(xargsCommandArgv[0] ?? "");
-  return Boolean(
-    xargsExecutable &&
-    ((POSIX_SHELL_WRAPPERS as ReadonlySet<string>).has(xargsExecutable) ||
-      isMutableScriptRunner(xargsExecutable) ||
-      shellSegmentMayExecuteXargsArgFileScript(xargsCommandArgv)),
-  );
-}
-
-function shellSegmentReadsXargsStdinIntoUnboundInterpreter(
-  argv: readonly string[],
-  cwd: string | undefined,
-): boolean {
-  const commandArgv = resolveShellSegmentCommandArgv(argv);
-  const xargsCommand = resolveXargsCommandArgv(commandArgv);
-  if (!xargsCommand?.readsStdin) {
-    return false;
-  }
-  if (xargsCommand.unparsed) {
-    return true;
-  }
-  const xargsCommandArgv = resolveShellSegmentCommandArgv(xargsCommand.commandArgv);
-  if (commandArgvHasReadOnlyInterpreterInfoShape(xargsCommandArgv)) {
-    return false;
-  }
   const snapshot = resolveMutableFileOperandSnapshotSync({
-    argv: xargsCommandArgv,
-    cwd,
-    shellCommand: null,
-  });
-  if (snapshot.ok && snapshot.snapshot) {
-    return false;
-  }
-  return shellSegmentMayExecuteStdinScript(xargsCommandArgv, cwd);
-}
-
-function shellPipelineFeedsMutableFileIntoInterpreter(
-  segments: ReadonlyArray<{ argv: string[] }>,
-  cwd: string | undefined,
-): boolean {
-  let upstreamFileSeen = false;
-  for (const segment of segments) {
-    if (shellSegmentReadsXargsStdinIntoUnboundInterpreter(segment.argv, cwd)) {
-      return true;
-    }
-    if (upstreamFileSeen && shellSegmentMayExecuteStdinScript(segment.argv, cwd)) {
-      return true;
-    }
-    upstreamFileSeen =
-      upstreamFileSeen || shellSegmentReferencesExistingFileOperand(segment.argv, cwd);
-  }
-  return false;
-}
-
-function shellPayloadSegmentNeedsStableBinding(
-  argv: readonly string[],
-  cwd: string | undefined,
-): boolean {
-  const commandArgv = resolveShellSegmentCommandArgv(argv);
-  if (
-    commandArgvStartsShellControlFlow(commandArgv) ||
-    commandArgvHasDynamicCommandToken(commandArgv) ||
-    inlineShellSegmentNeedsStableBinding(commandArgv, cwd) ||
-    shellEvalSegmentNeedsStableBinding(commandArgv, cwd) ||
-    shellSourceSegmentNeedsStableBinding(commandArgv) ||
-    shellSegmentMayExecuteXargsArgFileScript(commandArgv) ||
-    shellSegmentUsesPathMutationForBareCommand(argv)
-  ) {
-    return true;
-  }
-  const snapshot = resolveMutableFileOperandSnapshotSync({
-    argv: commandArgv,
+    argv,
     cwd,
     shellCommand: null,
   });
@@ -1302,7 +941,7 @@ function shellPayloadSegmentNeedsStableBinding(
   if (snapshot.snapshot) {
     return true;
   }
-  const firstToken = readTrimmedArgToken(commandArgv, 0);
+  const firstToken = readTrimmedArgToken(argv, 0);
   if (!resolvesToExistingFileSync(firstToken, cwd)) {
     return false;
   }
@@ -1328,14 +967,7 @@ function requiresStableInterpreterApprovalBindingWithShellCommand(params: {
   if (params.shellCommand !== null) {
     return shellPayloadNeedsStableBinding(params.shellCommand, params.cwd);
   }
-  if (
-    packageManagerExecInvocationNeedsFailClosedBinding(params.argv) ||
-    packageManagerExecInvocationNeedsFailClosedBinding(unwrapped.argv) ||
-    pnpmInvocationNeedsFailClosedBinding(params.argv) ||
-    pnpmInvocationNeedsFailClosedBinding(unwrapped.argv) ||
-    pnpmDlxInvocationNeedsFailClosedBinding(params.argv, params.cwd) ||
-    pnpmDlxInvocationNeedsFailClosedBinding(unwrapped.argv, params.cwd)
-  ) {
+  if (pnpmDlxInvocationNeedsFailClosedBinding(params.argv, params.cwd)) {
     return true;
   }
   const executable = normalizeExecutableToken(unwrapped.argv[0] ?? "");
@@ -1346,10 +978,6 @@ function requiresStableInterpreterApprovalBindingWithShellCommand(params: {
     return false;
   }
   return isMutableScriptRunner(executable);
-}
-
-function pnpmInvocationNeedsFailClosedBinding(argv: string[]): boolean {
-  return pnpmExecInvocationChangesCwd(argv);
 }
 
 function pnpmDlxInvocationNeedsFailClosedBinding(argv: string[], cwd: string | undefined): boolean {
@@ -1430,279 +1058,6 @@ function pnpmDlxTailMayNeedStableBinding(argv: string[], cwd: string | undefined
   return snapshot.ok && snapshot.snapshot !== null;
 }
 
-const SHELL_PATH_ASSIGNMENT_BUILTINS = new Set([
-  "declare",
-  "export",
-  "local",
-  "readonly",
-  "typeset",
-]);
-
-const SHELL_CONTROL_FLOW_COMMANDS = new Set([
-  "!",
-  "function",
-  "{",
-  "}",
-  "case",
-  "do",
-  "done",
-  "elif",
-  "else",
-  "esac",
-  "fi",
-  "for",
-  "if",
-  "select",
-  "then",
-  "until",
-  "while",
-]);
-
-function assignmentName(
-  token: string | undefined,
-  allowShellAppendAssignment: boolean,
-): string | null {
-  const name = allowShellAppendAssignment
-    ? shellAssignmentName(token ?? "")
-    : envAssignmentName(token ?? "");
-  return name?.toUpperCase() ?? null;
-}
-
-function tokenAssignsShellPath(
-  token: string | undefined,
-  allowShellAppendAssignment: boolean,
-): boolean {
-  return assignmentName(token, allowShellAppendAssignment) === "PATH";
-}
-
-function segmentPersistentlyMutatesShellPath(argv: readonly string[]): boolean {
-  if (tokenAssignsShellPath(argv[0], true)) {
-    return argv.length === 1;
-  }
-  const command = normalizeExecutableToken(argv[0] ?? "");
-  if (!SHELL_PATH_ASSIGNMENT_BUILTINS.has(command)) {
-    return false;
-  }
-  return argv.slice(1).some((token) => tokenAssignsShellPath(token, true));
-}
-
-function segmentOnlyMutatesShellPath(argv: readonly string[]): boolean {
-  if (tokenAssignsShellPath(argv[0], true)) {
-    return argv.length === 1;
-  }
-  return SHELL_PATH_ASSIGNMENT_BUILTINS.has(normalizeExecutableToken(argv[0] ?? ""));
-}
-
-function stripShellAssignmentPrefix(
-  argv: readonly string[],
-  allowShellAppendAssignment = true,
-): string[] {
-  let commandIndex = 0;
-  while (assignmentName(argv[commandIndex], allowShellAppendAssignment) !== null) {
-    commandIndex += 1;
-  }
-  return Array.from(argv.slice(commandIndex));
-}
-
-function stripShellAssignmentPrefixAndTrackPath(
-  argv: readonly string[],
-  allowShellAppendAssignment = true,
-): {
-  argv: string[];
-  pathAssignmentSeen: boolean;
-} {
-  let commandIndex = 0;
-  let pathAssignmentSeen = false;
-  while (assignmentName(argv[commandIndex], allowShellAppendAssignment) !== null) {
-    pathAssignmentSeen =
-      pathAssignmentSeen || tokenAssignsShellPath(argv[commandIndex], allowShellAppendAssignment);
-    commandIndex += 1;
-  }
-  return {
-    argv: Array.from(argv.slice(commandIndex)),
-    pathAssignmentSeen,
-  };
-}
-
-function resolveShellSegmentCommandArgv(argv: readonly string[]): string[] {
-  let commandArgv = stripShellAssignmentPrefix(argv);
-  for (let depth = 0; depth < 4; depth += 1) {
-    const carriedArgv = resolveCarrierCommandArgv(commandArgv, 0, { includeExec: true });
-    if (carriedArgv && carriedArgv.length > 0) {
-      commandArgv = stripShellAssignmentPrefix(carriedArgv, false);
-      continue;
-    }
-    const dispatchUnwrap = unwrapKnownDispatchWrapperInvocation(commandArgv);
-    if (dispatchUnwrap.kind === "unwrapped" && dispatchUnwrap.argv.length > 0) {
-      commandArgv = stripShellAssignmentPrefix(dispatchUnwrap.argv, false);
-      continue;
-    }
-    const packageManagerUnwrap = unwrapKnownPackageManagerExecInvocation(commandArgv);
-    if (packageManagerUnwrap && packageManagerUnwrap.length > 0) {
-      commandArgv = stripShellAssignmentPrefix(packageManagerUnwrap, false);
-      continue;
-    }
-    return commandArgv;
-  }
-  return commandArgv;
-}
-
-function commandTokenResolvesThroughPath(token: string | undefined): boolean {
-  const trimmed = token?.trim();
-  return Boolean(
-    trimmed && !path.isAbsolute(trimmed) && !trimmed.includes("/") && !trimmed.includes("\\"),
-  );
-}
-
-function shellPathSearchMayDependOnCwd(pathValue = process.env.PATH): boolean {
-  return (pathValue ?? "").split(path.delimiter).some((entry) => !entry || !path.isAbsolute(entry));
-}
-
-function commandArgvHasDynamicCommandToken(argv: readonly string[]): boolean {
-  const commandToken = stripShellAssignmentPrefix(argv)[0]?.trim();
-  return Boolean(commandToken && (commandToken.includes("$") || commandToken.includes("`")));
-}
-
-function commandArgvStartsShellControlFlow(argv: readonly string[]): boolean {
-  return SHELL_CONTROL_FLOW_COMMANDS.has(normalizeExecutableToken(argv[0] ?? ""));
-}
-
-function resolveBarePathCommandArgv(argv: readonly string[]): string[] {
-  let commandArgv = stripShellAssignmentPrefix(argv);
-  for (let depth = 0; depth < 4; depth += 1) {
-    const carriedArgv = resolveCarrierCommandArgv(commandArgv, 0, { includeExec: true });
-    if (carriedArgv && carriedArgv.length > 0) {
-      commandArgv = stripShellAssignmentPrefix(carriedArgv, false);
-      continue;
-    }
-    const dispatchUnwrap = unwrapKnownDispatchWrapperInvocation(commandArgv);
-    if (dispatchUnwrap.kind === "unwrapped" && dispatchUnwrap.argv.length > 0) {
-      commandArgv = stripShellAssignmentPrefix(dispatchUnwrap.argv, false);
-      continue;
-    }
-    const packageManagerUnwrap = unwrapKnownPackageManagerExecInvocation(commandArgv);
-    if (packageManagerUnwrap && packageManagerUnwrap.length > 0) {
-      commandArgv = stripShellAssignmentPrefix(packageManagerUnwrap, false);
-      continue;
-    }
-    return commandArgv;
-  }
-  return commandArgv;
-}
-
-function commandArgvUsesPathMutationForBareCommand(argv: readonly string[], depth = 0): boolean {
-  if (depth > 4) {
-    return true;
-  }
-  let current = Array.from(argv);
-  let pathAssignmentSeen = false;
-  let allowShellAppendAssignment = true;
-  for (let unwrapDepth = 0; unwrapDepth < 4; unwrapDepth += 1) {
-    const stripped = stripShellAssignmentPrefixAndTrackPath(current, allowShellAppendAssignment);
-    current = stripped.argv;
-    pathAssignmentSeen = pathAssignmentSeen || stripped.pathAssignmentSeen;
-    if (current.length === 0) {
-      return false;
-    }
-    const envPrelude = parseEnvInvocationPrelude(current);
-    if (envPrelude) {
-      pathAssignmentSeen =
-        pathAssignmentSeen ||
-        envPrelude.assignmentKeys.some((key) => key.toUpperCase() === "PATH") ||
-        envInvocationChangesPath(current);
-      current = envPrelude.splitArgv ?? current.slice(envPrelude.commandIndex);
-      allowShellAppendAssignment = false;
-      continue;
-    }
-    const carriedArgv = resolveCarrierCommandArgv(current, 0, { includeExec: true });
-    if (carriedArgv && carriedArgv.length > 0) {
-      current = stripShellAssignmentPrefix(carriedArgv, false);
-      allowShellAppendAssignment = false;
-      continue;
-    }
-    const dispatchUnwrap = unwrapKnownDispatchWrapperInvocation(current);
-    if (dispatchUnwrap.kind === "unwrapped" && dispatchUnwrap.argv.length > 0) {
-      current = stripShellAssignmentPrefix(dispatchUnwrap.argv, false);
-      allowShellAppendAssignment = false;
-      continue;
-    }
-    const packageManagerUnwrap = unwrapKnownPackageManagerExecInvocation(current);
-    if (packageManagerUnwrap && packageManagerUnwrap.length > 0) {
-      current = stripShellAssignmentPrefix(packageManagerUnwrap, false);
-      allowShellAppendAssignment = false;
-      continue;
-    }
-    const shellCommand = extractShellWrapperInlineCommand(current);
-    if (shellCommand !== null) {
-      if (pathAssignmentSeen) {
-        return shellPayloadRunsBarePathCommand(shellCommand, depth + 1);
-      }
-      const shellArgv = splitShellArgs(shellCommand);
-      return shellArgv !== null
-        ? commandArgvUsesPathMutationForBareCommand(shellArgv, depth + 1)
-        : true;
-    }
-    return pathAssignmentSeen && commandTokenResolvesThroughPath(current[0]);
-  }
-  return pathAssignmentSeen && commandTokenResolvesThroughPath(current[0]);
-}
-
-function shellSegmentUsesPathMutationForBareCommand(argv: readonly string[]): boolean {
-  return commandArgvUsesPathMutationForBareCommand(argv);
-}
-
-function shellPayloadRunsBarePathCommand(shellCommand: string, depth = 0): boolean {
-  if (depth > 4) {
-    return true;
-  }
-  const analysis = analyzeShellCommand({
-    command: shellCommand,
-    cwd: undefined,
-    platform: process.platform,
-  });
-  if (!analysis.ok) {
-    return true;
-  }
-  return analysis.segments.some((segment) =>
-    shellSegmentRunsBarePathCommand(segment.argv, depth + 1),
-  );
-}
-
-function shellSegmentRunsBarePathCommand(argv: readonly string[], depth = 0): boolean {
-  const inlineShellCommand = extractShellWrapperInlineCommand(Array.from(argv));
-  if (inlineShellCommand !== null) {
-    return shellPayloadRunsBarePathCommand(inlineShellCommand, depth + 1);
-  }
-  return commandTokenResolvesThroughPath(resolveBarePathCommandArgv(argv)[0]);
-}
-
-function shellPayloadRunsRelativePathExecutable(shellCommand: string, depth = 0): boolean {
-  if (depth > 4) {
-    return true;
-  }
-  const analysis = analyzeShellCommand({
-    command: shellCommand,
-    cwd: undefined,
-    platform: process.platform,
-  });
-  if (!analysis.ok) {
-    return true;
-  }
-  return analysis.segments.some((segment) =>
-    shellSegmentRunsRelativePathExecutable(segment.argv, depth + 1),
-  );
-}
-
-function shellSegmentRunsRelativePathExecutable(argv: readonly string[], depth = 0): boolean {
-  const inlineShellCommand = extractShellWrapperInlineCommand(Array.from(argv));
-  if (inlineShellCommand !== null) {
-    return shellPayloadRunsRelativePathExecutable(inlineShellCommand, depth + 1);
-  }
-  const commandArgv = resolveShellSegmentCommandArgv(argv);
-  const executable = readTrimmedArgToken(commandArgv, 0);
-  return Boolean(executable && looksLikePathToken(executable) && !path.isAbsolute(executable));
-}
-
 export function resolveMutableFileOperandSnapshotSync(params: {
   argv: string[];
   cwd: string | undefined;
@@ -1719,7 +1074,7 @@ export function resolveMutableFileOperandSnapshotSync(params: {
     ) {
       return {
         ok: false,
-        message: APPROVAL_SCRIPT_OPERAND_UNSAFE_BINDING_DENIED_MESSAGE,
+        message: "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
       };
     }
     return { ok: true, snapshot: null };
@@ -1966,7 +1321,7 @@ export function buildSystemRunApprovalPlan(params: {
   if (command.shellPayload === null && isBlockedShellWrapperCommand(command.argv)) {
     return {
       ok: false,
-      message: APPROVAL_SCRIPT_OPERAND_UNSAFE_BINDING_DENIED_MESSAGE,
+      message: "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
     };
   }
   const hardening = hardenApprovedExecutionPaths({
@@ -1989,37 +1344,7 @@ export function buildSystemRunApprovalPlan(params: {
     shellCommand: command.shellPayload,
   });
   if (!mutableFileOperand.ok) {
-    if (
-      systemRunCanSkipStableScriptBindingFailure({
-        argv: hardening.argv,
-        cwd: hardening.cwd,
-        shellPayload: command.shellPayload,
-      })
-    ) {
-      return {
-        ok: true,
-        plan: {
-          argv: hardening.argv,
-          cwd: hardening.cwd ?? null,
-          commandText,
-          commandPreview,
-          agentId: normalizeNullableString(params.agentId),
-          sessionKey: normalizeNullableString(params.sessionKey),
-          mutableFileOperand: undefined,
-        },
-      };
-    }
     return { ok: false, message: mutableFileOperand.message };
-  }
-  if (
-    mutableFileOperand.snapshot === null &&
-    command.shellPayload !== null &&
-    shellPayloadHasUnquotedCommentOrLineBreak(command.shellPayload)
-  ) {
-    return {
-      ok: false,
-      message: APPROVAL_SCRIPT_OPERAND_UNSAFE_BINDING_DENIED_MESSAGE,
-    };
   }
   return {
     ok: true,

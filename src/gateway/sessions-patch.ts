@@ -24,11 +24,7 @@ import {
 } from "../auto-reply/thinking.js";
 import type { SessionEntry } from "../config/sessions.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import {
-  normalizeExecMode,
-  normalizeExecTarget,
-  resolveExecPolicyForMode,
-} from "../infra/exec-approvals.js";
+import { normalizeExecTarget } from "../infra/exec-approvals.js";
 import {
   isAcpSessionKey,
   isSubagentSessionKey,
@@ -454,18 +450,6 @@ export async function applySessionsPatchToStore(params: {
     }
   }
 
-  const patchSetsExecMode =
-    "execMode" in patch && patch.execMode !== null && patch.execMode !== undefined;
-  const patchSetsLegacyExecPolicy =
-    ("execSecurity" in patch && patch.execSecurity !== null && patch.execSecurity !== undefined) ||
-    ("execAsk" in patch && patch.execAsk !== null && patch.execAsk !== undefined);
-  if (patchSetsExecMode && patchSetsLegacyExecPolicy) {
-    return invalid("Use either execMode or legacy execSecurity/execAsk, not both.");
-  }
-  const inheritedExecMode = normalizeExecMode(next.execMode);
-  const inheritedExecModePolicy =
-    inheritedExecMode !== null ? resolveExecPolicyForMode(inheritedExecMode) : undefined;
-
   if ("execSecurity" in patch) {
     const raw = patch.execSecurity;
     if (raw === null) {
@@ -475,28 +459,7 @@ export async function applySessionsPatchToStore(params: {
       if (!normalized) {
         return invalid('invalid execSecurity (use "deny"|"allowlist"|"full")');
       }
-      if (!patchSetsExecMode) {
-        next.execSecurity = normalized;
-        if (!("execAsk" in patch) && inheritedExecModePolicy) {
-          next.execAsk = inheritedExecModePolicy.ask;
-        }
-        delete next.execMode;
-      }
-    }
-  }
-
-  if ("execMode" in patch) {
-    const raw = patch.execMode;
-    if (raw === null) {
-      delete next.execMode;
-    } else if (raw !== undefined) {
-      const normalized = normalizeExecMode(raw);
-      if (!normalized) {
-        return invalid('invalid execMode (use "deny"|"allowlist"|"ask"|"auto"|"full")');
-      }
-      next.execMode = normalized;
-      delete next.execSecurity;
-      delete next.execAsk;
+      next.execSecurity = normalized;
     }
   }
 
@@ -509,13 +472,7 @@ export async function applySessionsPatchToStore(params: {
       if (!normalized) {
         return invalid('invalid execAsk (use "off"|"on-miss"|"always")');
       }
-      if (!patchSetsExecMode) {
-        if (!("execSecurity" in patch) && inheritedExecModePolicy) {
-          next.execSecurity = inheritedExecModePolicy.security;
-        }
-        next.execAsk = normalized;
-        delete next.execMode;
-      }
+      next.execAsk = normalized;
     }
   }
 

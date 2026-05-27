@@ -248,68 +248,6 @@ function isLegacyShLoginInlineForm(argv: string[], baseExecutable: string): bool
   return baseExecutable === "sh" && isLegacyLoginInlineForm(argv);
 }
 
-function zshSuppressesStartupFilesBeforeInlineCommand(argv: string[]): boolean {
-  let startupSuppressed = false;
-  for (let index = 1; index < argv.length; index += 1) {
-    const token = argv[index]?.trim();
-    if (!token || token === "--") {
-      return false;
-    }
-    if (token === "-c" || token === "-lc" || token === "--command") {
-      return startupSuppressed;
-    }
-    if ((!token.startsWith("-") && !token.startsWith("+")) || token.startsWith("--")) {
-      return false;
-    }
-    if (token === "-o" || token === "+o") {
-      const optionName = argv[index + 1]?.trim().replace(/_/g, "").toLowerCase();
-      if (!optionName) {
-        return false;
-      }
-      index += 1;
-      if (optionName === "rcs") {
-        startupSuppressed = token === "+o";
-      } else if (optionName === "norcs") {
-        startupSuppressed = token === "-o";
-      }
-      continue;
-    }
-    if (token.startsWith("-o") || token.startsWith("+o")) {
-      const optionName = token.slice(2).replace(/^=/, "").replace(/_/g, "").toLowerCase();
-      if (!optionName) {
-        return false;
-      }
-      if (optionName === "rcs") {
-        startupSuppressed = token.startsWith("+o");
-      } else if (optionName === "norcs") {
-        startupSuppressed = token.startsWith("-o");
-      }
-      continue;
-    }
-    if (token.startsWith("+")) {
-      for (const optionChar of token.slice(1)) {
-        if (optionChar === "f") {
-          startupSuppressed = false;
-        }
-      }
-      continue;
-    }
-    let inlineCommandFlagSeen = false;
-    for (const optionChar of token.slice(1)) {
-      if (optionChar === "f") {
-        startupSuppressed = true;
-      }
-      if (optionChar === "c") {
-        inlineCommandFlagSeen = true;
-      }
-    }
-    if (inlineCommandFlagSeen) {
-      return startupSuppressed;
-    }
-  }
-  return false;
-}
-
 function formatShellWrapperArgv(argv: string[]): string {
   return argv
     .map((arg) => {
@@ -331,12 +269,6 @@ function startupWrapperRequiresFullArgv(params: {
     return false;
   }
   if (params.baseExecutable === "fish" && hasFishInitCommandOption(params.argv)) {
-    return true;
-  }
-  if (
-    params.baseExecutable === "zsh" &&
-    !zshSuppressesStartupFilesBeforeInlineCommand(params.argv)
-  ) {
     return true;
   }
   if (
@@ -440,41 +372,6 @@ export function resolveShellWrapperTransportArgv(argv: string[]): string[] | nul
 
 export function extractShellWrapperInlineCommand(argv: string[]): string | null {
   return resolveShellWrapperSpecAndArgvInternal(argv, 0)?.payload ?? null;
-}
-
-export function extractStartupFreeShellWrapperInlineCommand(argv: string[]): string | null {
-  const candidate = resolveShellWrapperCandidate({ argv, depth: 0, state: null });
-  if (!candidate) {
-    return null;
-  }
-
-  const baseExecutable = normalizeExecutableToken(candidate.token0);
-  const wrapper = findShellWrapperSpec(baseExecutable);
-  if (!wrapper) {
-    return null;
-  }
-  const payload = extractShellWrapperPayload(candidate.argv, wrapper);
-  if (!payload) {
-    return null;
-  }
-  if (
-    wrapper.kind === "posix" &&
-    baseExecutable === "fish" &&
-    hasFishAttachedCommandOption(candidate.argv)
-  ) {
-    return null;
-  }
-  if (
-    startupWrapperRequiresFullArgv({
-      argv: candidate.argv,
-      spec: wrapper,
-      baseExecutable,
-      includeLegacyLoginInlineForm: true,
-    })
-  ) {
-    return null;
-  }
-  return payload;
 }
 
 export function extractBindableShellWrapperInlineCommand(

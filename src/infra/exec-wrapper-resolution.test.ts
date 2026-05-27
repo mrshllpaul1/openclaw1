@@ -4,7 +4,6 @@ import {
   extractEnvAssignmentKeysFromDispatchWrappers,
   extractShellWrapperCommand,
   extractShellWrapperInlineCommand,
-  extractStartupFreeShellWrapperInlineCommand,
   hasEnvManipulationBeforeShellWrapper,
   isDispatchWrapperExecutable,
   isShellWrapperExecutable,
@@ -594,65 +593,9 @@ describe("extractShellWrapperCommand", () => {
       expectedInline: null,
       expectedCommand: { isWrapper: false, command: null },
     },
-    {
-      argv: ["zsh", "-c", "node --version"],
-      expectedInline: "node --version",
-      expectedCommand: { isWrapper: true, command: null },
-    },
-    {
-      argv: ["zsh", "-f", "-c", "node --version"],
-      expectedInline: "node --version",
-      expectedCommand: { isWrapper: true, command: "node --version" },
-    },
   ])("extracts inline commands for %j", ({ argv, expectedInline, expectedCommand }) => {
     expect(extractShellWrapperInlineCommand(argv)).toBe(expectedInline);
     expect(extractShellWrapperCommand(argv)).toEqual(expectedCommand);
-  });
-
-  test("only treats zsh inline commands as startup-free when startup files are disabled", () => {
-    expect(extractStartupFreeShellWrapperInlineCommand(["zsh", "-c", "node --version"])).toBeNull();
-    expect(extractStartupFreeShellWrapperInlineCommand(["zsh", "-fc", "node --version"])).toBe(
-      "node --version",
-    );
-    expect(extractStartupFreeShellWrapperInlineCommand(["zsh", "-cf", "node --version"])).toBe(
-      "node --version",
-    );
-    expect(
-      extractStartupFreeShellWrapperInlineCommand([
-        "zsh",
-        "-f",
-        "-o",
-        "rcs",
-        "-c",
-        "node --version",
-      ]),
-    ).toBeNull();
-    expect(
-      extractStartupFreeShellWrapperInlineCommand(["zsh", "-f", "+f", "-c", "node --version"]),
-    ).toBeNull();
-    expect(
-      extractStartupFreeShellWrapperInlineCommand(["zsh", "-f", "-orcs", "-c", "node --version"]),
-    ).toBeNull();
-    expect(
-      extractStartupFreeShellWrapperInlineCommand([
-        "zsh",
-        "-f",
-        "+o",
-        "rcs",
-        "-c",
-        "node --version",
-      ]),
-    ).toBe("node --version");
-    expect(
-      extractStartupFreeShellWrapperInlineCommand([
-        "zsh",
-        "-f",
-        "-o",
-        "no_rcs",
-        "-c",
-        "node --version",
-      ]),
-    ).toBe("node --version");
   });
 
   test("prefers an explicit raw command override when provided", () => {

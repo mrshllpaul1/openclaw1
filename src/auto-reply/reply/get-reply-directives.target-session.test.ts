@@ -87,36 +87,6 @@ function parseInlineDirectivesForTest(body: string) {
       execSecurity: undefined,
     };
   }
-  if (normalized === "/exec mode=full security=deny") {
-    return {
-      cleaned: "",
-      hasThinkDirective: false,
-      hasVerboseDirective: false,
-      hasTraceDirective: false,
-      traceLevel: undefined,
-      rawTraceLevel: undefined,
-      hasFastDirective: false,
-      hasReasoningDirective: false,
-      hasElevatedDirective: false,
-      hasExecDirective: true,
-      hasModelDirective: false,
-      hasQueueDirective: false,
-      hasStatusDirective: false,
-      queueReset: false,
-      thinkLevel: undefined,
-      verboseLevel: undefined,
-      fastMode: undefined,
-      reasoningLevel: undefined,
-      elevatedLevel: undefined,
-      rawElevatedLevel: undefined,
-      rawModelDirective: undefined,
-      execMode: "full",
-      execSecurity: "deny",
-      rawExecMode: "full",
-      rawExecSecurity: "deny",
-      hasExecOptions: true,
-    };
-  }
   return {
     cleaned: body,
     hasThinkDirective: false,
@@ -174,12 +144,10 @@ async function resolveHelloWithModelDefaults(params: {
   body?: string;
   sessionEntry?: SessionEntry;
   agentCfg?: { reasoningDefault?: "off" | "on" | "stream" };
-  cfg?: Parameters<typeof resolveReplyDirectives>[0]["cfg"];
   commandAuthorized?: boolean;
   provider?: string;
   model?: string;
   ctx?: Parameters<typeof buildTestCtx>[0];
-  isGroup?: boolean;
 }) {
   const resolveDefaultThinkingLevel = vi.fn(async () => params.defaultThinking);
   const resolveDefaultReasoningLevel = vi.fn(async () => params.defaultReasoning);
@@ -199,7 +167,7 @@ async function resolveHelloWithModelDefaults(params: {
       CommandBody: params.body ?? "hello",
       ...params.ctx,
     }),
-    cfg: params.cfg ?? {},
+    cfg: {},
     agentId: "main",
     agentDir: "/tmp/main-agent",
     workspaceDir: "/tmp",
@@ -217,7 +185,7 @@ async function resolveHelloWithModelDefaults(params: {
     storePath: "/tmp/sessions.json",
     sessionScope: "per-sender",
     groupResolution: undefined,
-    isGroup: params.isGroup ?? false,
+    isGroup: false,
     triggerBodyNormalized: "hello",
     resetTriggered: false,
     commandAuthorized: params.commandAuthorized ?? false,
@@ -346,40 +314,6 @@ describe("resolveReplyDirectives", () => {
       enabled: sessionEntry?.sessionId === "target-session",
     }));
     mocks.resolveReplyExecOverrides.mockReturnValue(undefined);
-  });
-
-  it("clears mixed non-deny exec mode directives from unmentioned group messages", async () => {
-    await resolveHelloWithModelDefaults({
-      defaultThinking: "off",
-      defaultReasoning: "on",
-      body: "/exec mode=full security=deny",
-      isGroup: true,
-      ctx: {
-        WasMentioned: false,
-      },
-    });
-
-    const execOverrideInput = mockCallInput(mocks.resolveReplyExecOverrides);
-    expect((execOverrideInput.directives as { hasExecDirective?: boolean }).hasExecDirective).toBe(
-      false,
-    );
-  });
-
-  it("passes global exec defaults into reply exec override resolution", async () => {
-    await resolveHelloWithModelDefaults({
-      defaultThinking: "off",
-      defaultReasoning: "on",
-      cfg: {
-        tools: {
-          exec: {
-            mode: "deny",
-          },
-        },
-      } as never,
-    });
-
-    const execOverrideInput = mockCallInput(mocks.resolveReplyExecOverrides);
-    expect(execOverrideInput.globalExecDefaults).toEqual({ mode: "deny" });
   });
 
   it("prefers the target session entry from sessionStore for directive state", async () => {

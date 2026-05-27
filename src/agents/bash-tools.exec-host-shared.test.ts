@@ -330,15 +330,15 @@ describe("enforceStrictInlineEvalApprovalBoundary", () => {
     });
   });
 
-  it("denies timeout-based fallback when another explicit approval guard is required", () => {
+  it("denies timeout-based fallback when auto-review defers to human approval", () => {
     const params = {
       baseDecision: { timedOut: true },
       approvedByAsk: true,
       deniedReason: null,
       requiresInlineEvalApproval: false,
-      requiresExplicitApproval: true,
+      requiresAutoReviewHumanApproval: true,
     } satisfies Parameters<typeof enforceStrictInlineEvalApprovalBoundary>[0] & {
-      requiresExplicitApproval: true;
+      requiresAutoReviewHumanApproval: true;
     };
 
     expect(enforceStrictInlineEvalApprovalBoundary(params)).toEqual({

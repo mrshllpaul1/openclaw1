@@ -9,12 +9,7 @@ import { resolveGatewayAuthTokenSourceConflict } from "../gateway/auth-token-sou
 import { resolveGatewayAuth } from "../gateway/auth.js";
 import { isLoopbackHost, resolveGatewayBindHost } from "../gateway/net.js";
 import { resolveExecPolicyScopeSnapshot } from "../infra/exec-approvals-effective.js";
-import {
-  loadExecApprovals,
-  type ExecAsk,
-  type ExecMode,
-  type ExecSecurity,
-} from "../infra/exec-approvals.js";
+import { loadExecApprovals, type ExecAsk, type ExecSecurity } from "../infra/exec-approvals.js";
 import { isLikelySensitiveModelProviderHeaderName } from "../secrets/model-provider-header-policy.js";
 import { hasConfiguredPlaintextSecretValue } from "../secrets/secret-value.js";
 import { discoverConfigSecretTargets } from "../secrets/target-registry.js";
@@ -91,12 +86,11 @@ function collectExecPolicyConflictWarnings(cfg: OpenClawConfig): string[] {
   const approvals = loadExecApprovals();
   const defaultRequestedSecuritySource = "OpenClaw default (full)";
   const defaultRequestedAskSource = "OpenClaw default (off)";
-  type ExecPolicyConfig = { mode?: ExecMode; security?: ExecSecurity; ask?: ExecAsk };
 
   const maybeWarn = (params: {
     scopeLabel: string;
-    scopeExecConfig: ExecPolicyConfig | undefined;
-    globalExecConfig?: ExecPolicyConfig | undefined;
+    scopeExecConfig: { security?: ExecSecurity; ask?: ExecAsk } | undefined;
+    globalExecConfig?: { security?: ExecSecurity; ask?: ExecAsk } | undefined;
     agentId?: string;
   }) => {
     const scopeExecConfig = params.scopeExecConfig;
@@ -104,10 +98,8 @@ function collectExecPolicyConflictWarnings(cfg: OpenClawConfig): string[] {
     if (
       !scopeExecConfig?.security &&
       !scopeExecConfig?.ask &&
-      !scopeExecConfig?.mode &&
       !globalExecConfig?.security &&
-      !globalExecConfig?.ask &&
-      !globalExecConfig?.mode
+      !globalExecConfig?.ask
     ) {
       return;
     }
@@ -135,30 +127,12 @@ function collectExecPolicyConflictWarnings(cfg: OpenClawConfig): string[] {
 
     const configParts: string[] = [];
     const hostParts: string[] = [];
-    const formatRequestedField = (
-      field: "security" | "ask",
-      requestedSource: string,
-      requested: ExecSecurity | ExecAsk,
-    ) => {
-      if (requestedSource === snapshot.mode.requestedSource) {
-        return `${snapshot.mode.requestedSource}="${snapshot.mode.requested}" (derived ${field}="${requested}")`;
-      }
-      return `${requestedSource}="${requested}"`;
-    };
     if (securityConflict) {
-      configParts.push(
-        formatRequestedField(
-          "security",
-          snapshot.security.requestedSource,
-          snapshot.security.requested,
-        ),
-      );
+      configParts.push(`${snapshot.security.requestedSource}="${snapshot.security.requested}"`);
       hostParts.push(`${snapshot.security.hostSource}="${snapshot.security.host}"`);
     }
     if (askConflict) {
-      configParts.push(
-        formatRequestedField("ask", snapshot.ask.requestedSource, snapshot.ask.requested),
-      );
+      configParts.push(`${snapshot.ask.requestedSource}="${snapshot.ask.requested}"`);
       hostParts.push(`${snapshot.ask.hostSource}="${snapshot.ask.host}"`);
     }
 

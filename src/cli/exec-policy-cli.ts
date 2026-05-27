@@ -9,16 +9,13 @@ import {
 } from "../infra/exec-approvals-effective.js";
 import {
   normalizeExecAsk,
-  normalizeExecMode,
   normalizeExecSecurity,
   normalizeExecTarget,
   readExecApprovalsSnapshot,
-  resolveExecPolicyForMode,
   restoreExecApprovalsSnapshot,
   saveExecApprovals,
   type ExecApprovalsFile,
   type ExecAsk,
-  type ExecMode,
   type ExecSecurity,
   type ExecTarget,
 } from "../infra/exec-approvals.js";
@@ -32,15 +29,12 @@ type ExecPolicyPresetName = "yolo" | "cautious" | "deny-all";
 
 type ExecPolicyResolved = {
   host?: ExecTarget;
-  mode?: ExecMode;
   security?: ExecSecurity;
   ask?: ExecAsk;
   askFallback?: ExecSecurity;
 };
 
-type ExecPolicyPreset = Required<Omit<ExecPolicyResolved, "mode">>;
-
-const EXEC_POLICY_PRESETS: Record<ExecPolicyPresetName, ExecPolicyPreset> = {
+const EXEC_POLICY_PRESETS: Record<ExecPolicyPresetName, Required<ExecPolicyResolved>> = {
   yolo: {
     host: "gateway",
     security: "full",
@@ -73,19 +67,12 @@ type ExecPolicyShowPayload = {
 
 type ExecPolicyShowSecurity = ExecSecurity | "unknown";
 type ExecPolicyShowAsk = ExecAsk | "unknown";
-type ExecPolicyShowMode = ExecPolicyScopeSnapshot["mode"]["requested"] | "unknown";
 
 type ExecPolicyShowScope = Omit<
   ExecPolicyScopeSnapshot,
-  "mode" | "security" | "ask" | "askFallback" | "allowedDecisions"
+  "security" | "ask" | "askFallback" | "allowedDecisions"
 > & {
   runtimeApprovalsSource: "local-file" | "node-runtime";
-  mode: {
-    requested: ExecPolicyScopeSnapshot["mode"]["requested"];
-    requestedSource: string;
-    effective: ExecPolicyShowMode;
-    note: string;
-  };
   security: {
     requested: ExecSecurity;
     requestedSource: string;
@@ -147,7 +134,6 @@ function hashExecApprovalsFile(file: ExecApprovalsFile): string {
 
 function resolveExecPolicyInput(params: {
   host?: string;
-  mode?: string;
   security?: string;
   ask?: string;
   askFallback?: string;
@@ -159,13 +145,6 @@ function resolveExecPolicyInput(params: {
       failExecPolicy(`Invalid exec host: ${sanitizeExecPolicyMessage(params.host)}`);
     }
     resolved.host = host;
-  }
-  if (params.mode !== undefined) {
-    const mode = normalizeExecMode(params.mode);
-    if (!mode) {
-      failExecPolicy(`Invalid exec mode: ${sanitizeExecPolicyMessage(params.mode)}`);
-    }
-    resolved.mode = mode;
   }
   if (params.security !== undefined) {
     const security = normalizeExecSecurity(params.security);
@@ -180,12 +159,6 @@ function resolveExecPolicyInput(params: {
       failExecPolicy(`Invalid exec ask mode: ${sanitizeExecPolicyMessage(params.ask)}`);
     }
     resolved.ask = ask;
-  }
-  if (
-    resolved.mode !== undefined &&
-    (resolved.security !== undefined || resolved.ask !== undefined)
-  ) {
-    failExecPolicy("Use either --mode or legacy --security/--ask, not both.");
   }
   if (params.askFallback !== undefined) {
     const askFallback = normalizeExecSecurity(params.askFallback);
@@ -202,7 +175,6 @@ function applyConfigExecPolicy(draft: Record<string, unknown>, policy: ExecPolic
     tools?: {
       exec?: {
         host?: ExecTarget;
-        mode?: unknown;
         security?: ExecSecurity;
         ask?: ExecAsk;
       };
@@ -212,25 +184,6 @@ function applyConfigExecPolicy(draft: Record<string, unknown>, policy: ExecPolic
   root.tools.exec ??= {};
   if (policy.host !== undefined) {
     root.tools.exec.host = policy.host;
-  }
-  if (policy.mode !== undefined) {
-    root.tools.exec.mode = policy.mode;
-    delete root.tools.exec.security;
-    delete root.tools.exec.ask;
-  } else if (policy.security !== undefined || policy.ask !== undefined) {
-    const existingMode = normalizeExecMode(
-      typeof root.tools.exec.mode === "string" ? root.tools.exec.mode : undefined,
-    );
-    if (existingMode) {
-      const modePolicy = resolveExecPolicyForMode(existingMode);
-      if (policy.security === undefined) {
-        root.tools.exec.security = modePolicy.security;
-      }
-      if (policy.ask === undefined) {
-        root.tools.exec.ask = modePolicy.ask;
-      }
-    }
-    delete root.tools.exec.mode;
   }
   if (policy.security !== undefined) {
     root.tools.exec.security = policy.security;
@@ -245,16 +198,13 @@ function applyApprovalsDefaults(
   policy: ExecPolicyResolved,
 ): ExecApprovalsFile {
   const next: ExecApprovalsFile = structuredClone(file ?? { version: 1 });
-  const modePolicy = policy.mode !== undefined ? resolveExecPolicyForMode(policy.mode) : undefined;
   next.version = 1;
   next.defaults ??= {};
-  const security = policy.security ?? modePolicy?.security;
-  const ask = policy.ask ?? modePolicy?.ask;
-  if (security !== undefined) {
-    next.defaults.security = security;
+  if (policy.security !== undefined) {
+    next.defaults.security = policy.security;
   }
-  if (ask !== undefined) {
-    next.defaults.ask = ask;
+  if (policy.ask !== undefined) {
+    next.defaults.ask = policy.ask;
   }
   if (policy.askFallback !== undefined) {
     next.defaults.askFallback = policy.askFallback;
@@ -306,12 +256,6 @@ function buildExecPolicyShowScope(snapshot: ExecPolicyScopeSnapshot): ExecPolicy
   return {
     ...baseScope,
     runtimeApprovalsSource: "node-runtime",
-    mode: {
-      requested: snapshot.mode.requested,
-      requestedSource: snapshot.mode.requestedSource,
-      effective: "unknown",
-      note: "runtime policy resolved by node approvals",
-    },
     security: {
       requested: snapshot.security.requested,
       requestedSource: snapshot.security.requestedSource,
@@ -372,7 +316,6 @@ function renderExecPolicyShow(payload: ExecPolicyShowPayload): void {
         Scope: sanitizeExecPolicyTableCell(scope.scopeLabel),
         Requested: sanitizeExecPolicyTableCell(
           `host=${scope.host.requested} (${scope.host.requestedSource})\n` +
-            `mode=${scope.mode.requested} (${scope.mode.requestedSource})\n` +
             `security=${scope.security.requested} (${scope.security.requestedSource})\n` +
             `ask=${scope.ask.requested} (${scope.ask.requestedSource})`,
         ),
@@ -382,7 +325,7 @@ function renderExecPolicyShow(payload: ExecPolicyShowPayload): void {
             `askFallback=${scope.askFallback.effective} (${scope.askFallback.source})`,
         ),
         Effective: sanitizeExecPolicyTableCell(
-          `mode=${scope.mode.effective}\nsecurity=${scope.security.effective}\nask=${scope.ask.effective}`,
+          `security=${scope.security.effective}\nask=${scope.ask.effective}`,
         ),
       })),
     }).trimEnd(),
@@ -469,7 +412,6 @@ export function registerExecPolicyCli(program: Command) {
     .command("set")
     .description("Synchronize local config and host approvals using explicit values")
     .option("--host <host>", "Exec host target: auto|sandbox|gateway|node")
-    .option("--mode <mode>", "Exec mode: deny|allowlist|ask|auto|full")
     .option("--security <mode>", "Exec security: deny|allowlist|full")
     .option("--ask <mode>", "Exec ask mode: off|on-miss|always")
     .option("--ask-fallback <mode>", "Host approvals fallback: deny|allowlist|full")
@@ -477,7 +419,6 @@ export function registerExecPolicyCli(program: Command) {
     .action(
       async (opts: {
         host?: string;
-        mode?: string;
         security?: string;
         ask?: string;
         askFallback?: string;
@@ -486,9 +427,7 @@ export function registerExecPolicyCli(program: Command) {
         await runExecPolicyAction(async () => {
           const policy = resolveExecPolicyInput(opts);
           if (Object.keys(policy).length === 0) {
-            failExecPolicy(
-              "Provide at least one of --host, --mode, --security, --ask, or --ask-fallback.",
-            );
+            failExecPolicy("Provide at least one of --host, --security, --ask, or --ask-fallback.");
           }
           const payload = await applyLocalExecPolicy(policy);
           if (opts.json) {

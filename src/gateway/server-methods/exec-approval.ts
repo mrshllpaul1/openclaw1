@@ -188,8 +188,6 @@ export function createExecApprovalHandlers(
         turnSourceThreadId?: string | number;
         requireDeliveryRoute?: boolean;
         suppressDelivery?: boolean;
-        allowedDecisions?: string[];
-        requiresExplicitApproval?: boolean;
         timeoutMs?: number;
         twoPhase?: boolean;
       };
@@ -325,11 +323,7 @@ export function createExecApprovalHandlers(
         warningText: warningText ? sanitizeExecApprovalWarningText(warningText) : null,
         commandAnalysis,
         commandSpans,
-        allowedDecisions: resolveExecApprovalRequestAllowedDecisions({
-          ask: p.ask ?? null,
-          allowedDecisions: p.allowedDecisions,
-        }),
-        requiresExplicitApproval: p.requiresExplicitApproval === true,
+        allowedDecisions: resolveExecApprovalRequestAllowedDecisions({ ask: p.ask ?? null }),
         agentId: effectiveAgentId ?? null,
         resolvedPath: p.resolvedPath ?? null,
         sessionKey: effectiveSessionKey ?? null,

@@ -57,7 +57,7 @@ final class ExecApprovalsGatewayPrompter {
                 return
             }
             guard presentation.canPresent else {
-                let decision = Self.nonPresentableDecision(
+                let decision = Self.fallbackDecision(
                     request: request.request,
                     askFallback: presentation.askFallback,
                     allowlist: presentation.allowlist)
@@ -88,17 +88,14 @@ final class ExecApprovalsGatewayPrompter {
     /// Whether the ask policy requires prompting the user.
     /// Note: this only determines if a prompt is shown, not whether the action is allowed.
     /// The security policy (full/deny/allowlist) decides the actual outcome.
-    private static func shouldAsk(request: ExecApprovalPromptRequest? = nil, security: ExecSecurity, ask: ExecAsk) -> Bool {
-        if request?.requiresExplicitApproval == true {
-            return true
-        }
+    private static func shouldAsk(security: ExecSecurity, ask: ExecAsk) -> Bool {
         switch ask {
         case .always:
-            return true
+            true
         case .onMiss:
-            return security == .allowlist
+            security == .allowlist
         case .off:
-            return false
+            false
         }
     }
 
@@ -124,7 +121,7 @@ final class ExecApprovalsGatewayPrompter {
         let security = approvals.agent.security
         let ask = approvals.agent.ask
 
-        let shouldAsk = Self.shouldAsk(request: request.request, security: security, ask: ask)
+        let shouldAsk = Self.shouldAsk(security: security, ask: ask)
 
         let canPresent = shouldAsk && Self.shouldPresent(
             mode: mode,
@@ -139,20 +136,6 @@ final class ExecApprovalsGatewayPrompter {
             security: security,
             askFallback: approvals.agent.askFallback,
             allowlist: approvals.allowlist)
-    }
-
-    private static func nonPresentableDecision(
-        request: ExecApprovalPromptRequest,
-        askFallback: ExecSecurity,
-        allowlist: [ExecAllowlistEntry]) -> ExecApprovalDecision
-    {
-        if request.requiresExplicitApproval == true {
-            return .deny
-        }
-        return self.fallbackDecision(
-            request: request,
-            askFallback: askFallback,
-            allowlist: allowlist)
     }
 
     private static func fallbackDecision(
@@ -238,32 +221,6 @@ extension ExecApprovalsGatewayPrompter {
 
     static func _testShouldAsk(security: ExecSecurity, ask: ExecAsk) -> Bool {
         self.shouldAsk(security: security, ask: ask)
-    }
-
-    static func _testShouldAsk(request: ExecApprovalPromptRequest, security: ExecSecurity, ask: ExecAsk) -> Bool {
-        self.shouldAsk(request: request, security: security, ask: ask)
-    }
-
-    static func _testNonPresentableDecision(
-        command: String,
-        resolvedPath: String?,
-        askFallback: ExecSecurity,
-        allowlistPatterns: [String],
-        requiresExplicitApproval: Bool = false) -> ExecApprovalDecision
-    {
-        self.nonPresentableDecision(
-            request: ExecApprovalPromptRequest(
-                command: command,
-                cwd: nil,
-                host: nil,
-                security: nil,
-                ask: nil,
-                agentId: nil,
-                resolvedPath: resolvedPath,
-                sessionKey: nil,
-                requiresExplicitApproval: requiresExplicitApproval),
-            askFallback: askFallback,
-            allowlist: allowlistPatterns.map { ExecAllowlistEntry(pattern: $0) })
     }
 
     static func _testFallbackDecision(

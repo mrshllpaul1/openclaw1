@@ -10,10 +10,7 @@ import { resolveFastModeState } from "../../agents/fast-mode.js";
 import { runAgentHarnessBeforeMessageWriteHook } from "../../agents/harness/hook-helpers.js";
 import { resolveAgentHarnessPolicy } from "../../agents/harness/selection.js";
 import { listOpenAIAuthProfileProvidersForAgentRuntime } from "../../agents/openai-codex-routing.js";
-import {
-  resolveEmbeddedFullAccessState,
-  resolveEmbeddedSandboxInfoExecPolicy,
-} from "../../agents/pi-embedded-runner/sandbox-info.js";
+import { resolveEmbeddedFullAccessState } from "../../agents/pi-embedded-runner/sandbox-info.js";
 import type { EmbeddedFullAccessBlockedReason } from "../../agents/pi-embedded-runner/types.js";
 import { normalizeProviderId } from "../../agents/provider-id.js";
 import { resolveIngressWorkspaceOverrideForSpawnedRun } from "../../agents/spawned-context.js";
@@ -120,7 +117,7 @@ type InternalGetReplyOptions = GetReplyOptions & {
 };
 
 type AgentDefaults = NonNullable<OpenClawConfig["agents"]>["defaults"];
-type ExecOverrides = Pick<ExecToolDefaults, "host" | "mode" | "security" | "ask" | "node">;
+type ExecOverrides = Pick<ExecToolDefaults, "host" | "security" | "ask" | "node">;
 
 function hasResolvedThinkingCatalogEntry(params: {
   catalog?: readonly ThinkingCatalogEntry[];
@@ -282,7 +279,6 @@ export function buildExecOverridePromptHint(params: {
   }
   const parts = [
     exec?.host ? `host=${exec.host}` : undefined,
-    exec?.mode ? `mode=${exec.mode}` : undefined,
     exec?.security ? `security=${exec.security}` : undefined,
     exec?.ask ? `ask=${exec.ask}` : undefined,
     exec?.node ? `node=${exec.node}` : undefined,
@@ -305,30 +301,6 @@ export function buildExecOverridePromptHint(params: {
   ]
     .filter(Boolean)
     .join("\n");
-}
-
-export function resolveReplyFullAccessState(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  sessionKey?: string;
-  execOverrides?: ExecOverrides;
-  elevatedEnabled: boolean;
-  elevatedAllowed: boolean;
-  elevatedLevel: ElevatedLevel;
-}): ReturnType<typeof resolveEmbeddedFullAccessState> {
-  return resolveEmbeddedFullAccessState({
-    execElevated: {
-      enabled: params.elevatedEnabled,
-      allowed: params.elevatedAllowed,
-      defaultLevel: params.elevatedLevel,
-    },
-    execPolicy: resolveEmbeddedSandboxInfoExecPolicy({
-      config: params.cfg,
-      agentId: params.agentId,
-      sessionKey: params.sessionKey,
-      execOverrides: params.execOverrides,
-    }),
-  });
 }
 
 const piEmbeddedRuntimeLoader = createLazyImportLoader(
@@ -534,14 +506,12 @@ export async function runPreparedReply(
     cfg,
     isFastTestEnv: process.env.OPENCLAW_TEST_FAST === "1",
   });
-  const fullAccessState = resolveReplyFullAccessState({
-    cfg,
-    agentId,
-    sessionKey,
-    execOverrides,
-    elevatedEnabled,
-    elevatedAllowed,
-    elevatedLevel: resolvedElevatedLevel ?? "off",
+  const fullAccessState = resolveEmbeddedFullAccessState({
+    execElevated: {
+      enabled: elevatedEnabled,
+      allowed: elevatedAllowed,
+      defaultLevel: resolvedElevatedLevel ?? "off",
+    },
   });
   let currentSystemSent = systemSent;
 

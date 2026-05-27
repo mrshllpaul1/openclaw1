@@ -453,59 +453,6 @@ describe("noteSecurityWarnings gateway exposure", () => {
     expect(message).toContain("stricter side wins");
   });
 
-  it("warns when mode-only tools.exec is broader than host exec defaults", async () => {
-    await withExecApprovalsFile(
-      {
-        version: 1,
-        defaults: {
-          security: "allowlist",
-          ask: "on-miss",
-        },
-      },
-      async () => {
-        await noteSecurityWarnings({
-          tools: {
-            exec: {
-              mode: "full",
-            },
-          },
-        } as OpenClawConfig);
-      },
-    );
-
-    const message = lastMessage();
-    expect(message).toContain("tools.exec is broader than the host exec policy");
-    expect(message).toContain('tools.exec.mode="full"');
-    expect(message).toContain('defaults.security="allowlist"');
-    expect(message).toContain("stricter side wins");
-  });
-
-  it("renders mode-derived ask conflicts without inventing a mode value", async () => {
-    await withExecApprovalsFile(
-      {
-        version: 1,
-        defaults: {
-          security: "allowlist",
-          ask: "always",
-        },
-      },
-      async () => {
-        await noteSecurityWarnings({
-          tools: {
-            exec: {
-              mode: "auto",
-            },
-          },
-        } as OpenClawConfig);
-      },
-    );
-
-    const message = lastMessage();
-    expect(message).toContain('tools.exec.mode="auto" (derived ask="on-miss")');
-    expect(message).not.toContain('tools.exec.mode="on-miss"');
-    expect(message).toContain('defaults.ask="always"');
-  });
-
   it("attributes broader host policy warnings to wildcard agent entries", async () => {
     await expectAgentExecHostPolicyWarning("*");
   });

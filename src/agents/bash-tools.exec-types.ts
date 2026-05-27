@@ -1,3 +1,4 @@
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { EventSessionRoutingPolicy } from "../infra/event-session-routing.js";
 import type { ExecApprovalDecision } from "../infra/exec-approvals.js";
 import type {
@@ -8,10 +9,9 @@ import type {
   ExecTarget,
 } from "../infra/exec-approvals.js";
 import type { ExecAutoReviewer } from "../infra/exec-auto-review.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { SafeBinProfileFixture } from "../infra/exec-safe-bin-policy.js";
-import type { ExecReviewerConfig } from "./exec-auto-reviewer.js";
 import type { BashSandboxConfig } from "./bash-tools.shared.js";
+import type { ExecReviewerConfig } from "./exec-auto-reviewer.js";
 import type { EmbeddedFullAccessBlockedReason } from "./pi-embedded-runner/types.js";
 
 export type ExecToolDefaults = {

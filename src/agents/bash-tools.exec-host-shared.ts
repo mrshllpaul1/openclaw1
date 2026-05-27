@@ -353,13 +353,13 @@ export function enforceStrictInlineEvalApprovalBoundary(params: {
   approvedByAsk: boolean;
   deniedReason: string | null;
   requiresInlineEvalApproval: boolean;
-  requiresExplicitApproval?: boolean;
+  requiresAutoReviewHumanApproval?: boolean;
 }): {
   approvedByAsk: boolean;
   deniedReason: string | null;
 } {
   const requiresRealApproval =
-    params.requiresInlineEvalApproval || params.requiresExplicitApproval === true;
+    params.requiresInlineEvalApproval || params.requiresAutoReviewHumanApproval === true;
   if (!params.baseDecision.timedOut || !requiresRealApproval || !params.approvedByAsk) {
     return {
       approvedByAsk: params.approvedByAsk,

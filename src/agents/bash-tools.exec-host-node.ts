@@ -2,12 +2,10 @@ import crypto from "node:crypto";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import { APPROVALS_SCOPE, WRITE_SCOPE } from "../gateway/operator-scopes.js";
 import {
-  ONE_TIME_EXEC_APPROVAL_DECISIONS,
   requiresExecApproval,
   resolveExecApprovalAllowedDecisions,
 } from "../infra/exec-approvals.js";
 import { defaultExecAutoReviewer } from "../infra/exec-auto-review.js";
-import { revalidateApprovedMutableFileOperand } from "../node-host/invoke-system-run-plan.js";
 import {
   buildExecApprovalRequesterContext,
   buildExecApprovalTurnSourceContext,
@@ -24,33 +22,17 @@ import {
 } from "./bash-tools.exec-host-node-phases.js";
 import type { ExecuteNodeHostCommandParams } from "./bash-tools.exec-host-node.types.js";
 import * as execHostShared from "./bash-tools.exec-host-shared.js";
-import type { MutableScriptApprovalBinding } from "./bash-tools.exec-mutable-script-guard.js";
 import {
   DEFAULT_NOTIFY_TAIL_CHARS,
   createApprovalSlug,
   normalizeNotifyOutput,
 } from "./bash-tools.exec-runtime.js";
 import type { ExecToolDetails } from "./bash-tools.exec-types.js";
-import { failedTextResult } from "./tools/common.js";
 import { callGatewayTool } from "./tools/gateway.js";
 
 export type { ExecuteNodeHostCommandParams } from "./bash-tools.exec-host-node.types.js";
 
 const APPROVED_NODE_INVOKE_SCOPES = [WRITE_SCOPE, APPROVALS_SCOPE];
-
-function hasChangedMutableScriptBinding(params: {
-  bindings: MutableScriptApprovalBinding[];
-  cwd: string | undefined;
-}): boolean {
-  return params.bindings.some(
-    (binding) =>
-      !revalidateApprovedMutableFileOperand({
-        snapshot: binding.snapshot,
-        argv: binding.argv,
-        cwd: params.cwd,
-      }),
-  );
-}
 
 export async function executeNodeHostCommand(
   params: ExecuteNodeHostCommandParams,
@@ -85,10 +67,6 @@ export async function executeNodeHostCommand(
     allowlistSatisfied,
     durableApprovalSatisfied,
     inlineEvalHit,
-    requiresSecurityAuditSuppressionApproval,
-    requiresMutableScriptApproval,
-    mutableScriptBindings,
-    mutableScriptBindingError,
     autoReviewArgv,
   } = approvalAnalysis;
   const requiresAsk =
@@ -98,28 +76,7 @@ export async function executeNodeHostCommand(
       analysisOk,
       allowlistSatisfied,
       durableApprovalSatisfied,
-    }) ||
-    inlineEvalHit !== null ||
-    requiresSecurityAuditSuppressionApproval ||
-    requiresMutableScriptApproval;
-  const explicitApprovalDecisions =
-    requiresSecurityAuditSuppressionApproval || requiresMutableScriptApproval
-      ? ONE_TIME_EXEC_APPROVAL_DECISIONS
-      : undefined;
-  if (requiresSecurityAuditSuppressionApproval) {
-    params.warnings.push(
-      "Warning: security audit suppression changes require explicit approval unless exec is running in yolo mode.",
-    );
-  }
-  if (requiresMutableScriptApproval && mutableScriptBindingError) {
-    return failedTextResult(mutableScriptBindingError, {
-      status: "failed",
-      exitCode: null,
-      durationMs: 0,
-      aggregated: "",
-      cwd: prepared.cwd,
-    });
-  }
+    }) || inlineEvalHit !== null;
   const registerNodeApproval = async (
     approvalId: string,
     options: { requireDeliveryRoute?: boolean; suppressDelivery?: boolean } = {},
@@ -144,8 +101,6 @@ export async function executeNodeHostCommand(
       ...(options.suppressDelivery !== undefined
         ? { suppressDelivery: options.suppressDelivery }
         : {}),
-      allowedDecisions: explicitApprovalDecisions,
-      requiresExplicitApproval: explicitApprovalDecisions !== undefined,
       ...buildExecApprovalTurnSourceContext(params),
     });
 
@@ -159,9 +114,7 @@ export async function executeNodeHostCommand(
       hostAsk !== "always" &&
       analysisOk &&
       autoReviewArgv !== undefined &&
-      inlineEvalHit === null &&
-      !requiresSecurityAuditSuppressionApproval &&
-      !requiresMutableScriptApproval
+      inlineEvalHit === null
     ) {
       const reviewer = params.autoReviewer ?? defaultExecAutoReviewer;
       const decision = await reviewer({
@@ -244,10 +197,7 @@ export async function executeNodeHostCommand(
           approvedByAsk,
           deniedReason,
           requiresInlineEvalApproval: inlineEvalHit !== null,
-          requiresExplicitApproval:
-            requiresSecurityAuditSuppressionApproval ||
-            requiresMutableScriptApproval ||
-            autoReviewRequiresHumanApproval,
+          requiresAutoReviewHumanApproval: autoReviewRequiresHumanApproval,
         });
         if (strictInlineEvalDecision.deniedReason || !strictInlineEvalDecision.approvedByAsk) {
           throw new Error(
@@ -316,10 +266,7 @@ export async function executeNodeHostCommand(
               approvedByAsk,
               deniedReason,
               requiresInlineEvalApproval: inlineEvalHit !== null,
-              requiresExplicitApproval:
-                requiresSecurityAuditSuppressionApproval ||
-                requiresMutableScriptApproval ||
-                autoReviewRequiresHumanApproval,
+              requiresAutoReviewHumanApproval: autoReviewRequiresHumanApproval,
             },
           ));
           if (deniedReason) {
@@ -330,19 +277,6 @@ export async function executeNodeHostCommand(
             await execHostShared.sendExecApprovalFollowupResult(
               followupTarget,
               `Exec denied (node=${target.nodeId} id=${approvalId}, ${deniedReason}): ${params.command}`,
-            );
-            return;
-          }
-
-          if (
-            hasChangedMutableScriptBinding({
-              bindings: mutableScriptBindings,
-              cwd: prepared.cwd,
-            })
-          ) {
-            await execHostShared.sendExecApprovalFollowupResult(
-              followupTarget,
-              `Exec denied (node=${target.nodeId} id=${approvalId}, approval script operand changed before execution): ${params.command}`,
             );
             return;
           }
@@ -412,8 +346,7 @@ export async function executeNodeHostCommand(
           initiatingSurface,
           sentApproverDms,
           unavailableReason,
-          allowedDecisions:
-            explicitApprovalDecisions ?? resolveExecApprovalAllowedDecisions({ ask: hostAsk }),
+          allowedDecisions: resolveExecApprovalAllowedDecisions({ ask: hostAsk }),
           nodeId: target.nodeId,
         });
       }
@@ -421,22 +354,6 @@ export async function executeNodeHostCommand(
   }
 
   const startedAt = Date.now();
-  if (
-    inlineApprovedByAsk &&
-    inlineApprovalId &&
-    hasChangedMutableScriptBinding({
-      bindings: mutableScriptBindings,
-      cwd: prepared.cwd,
-    })
-  ) {
-    return failedTextResult("exec denied: approval script operand changed before execution", {
-      status: "failed",
-      exitCode: null,
-      durationMs: Date.now() - startedAt,
-      aggregated: "",
-      cwd: prepared.cwd,
-    });
-  }
   const invoke = buildNodeSystemRunInvoke({
     target,
     command: prepared.argv,

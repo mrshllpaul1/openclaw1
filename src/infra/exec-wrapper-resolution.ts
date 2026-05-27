@@ -11,7 +11,6 @@ export {
   extractBindableShellWrapperInlineCommand,
   extractShellWrapperCommand,
   extractShellWrapperInlineCommand,
-  extractStartupFreeShellWrapperInlineCommand,
   hasEnvManipulationBeforeShellWrapper,
   isBlockedShellWrapperCommand,
   isShellWrapperExecutable,

@@ -840,16 +840,10 @@ export function buildBuiltinChatCommands(
       tier: "power",
       args: [
         {
-          name: "mode",
-          description: "deny, allowlist, ask, auto, or full",
-          type: "string",
-          choices: ["deny", "allowlist", "ask", "auto", "full"],
-        },
-        {
           name: "host",
-          description: "auto, sandbox, gateway, or node",
+          description: "sandbox, gateway, or node",
           type: "string",
-          choices: ["auto", "sandbox", "gateway", "node"],
+          choices: ["sandbox", "gateway", "node"],
         },
         {
           name: "security",

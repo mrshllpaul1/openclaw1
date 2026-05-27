@@ -15,7 +15,6 @@ struct ExecApprovalPromptRequest: Codable {
     var resolvedPath: String?
     var sessionKey: String?
     var allowedDecisions: [ExecApprovalDecision]?
-    var requiresExplicitApproval: Bool?
 
     init(
         command: String,
@@ -26,8 +25,7 @@ struct ExecApprovalPromptRequest: Codable {
         agentId: String? = nil,
         resolvedPath: String? = nil,
         sessionKey: String? = nil,
-        allowedDecisions: [ExecApprovalDecision]? = nil,
-        requiresExplicitApproval: Bool? = nil)
+        allowedDecisions: [ExecApprovalDecision]? = nil)
     {
         self.command = command
         self.cwd = cwd
@@ -38,7 +36,6 @@ struct ExecApprovalPromptRequest: Codable {
         self.resolvedPath = resolvedPath
         self.sessionKey = sessionKey
         self.allowedDecisions = allowedDecisions
-        self.requiresExplicitApproval = requiresExplicitApproval
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -51,7 +48,6 @@ struct ExecApprovalPromptRequest: Codable {
         case resolvedPath
         case sessionKey
         case allowedDecisions
-        case requiresExplicitApproval
     }
 
     init(from decoder: Decoder) throws {
@@ -68,9 +64,6 @@ struct ExecApprovalPromptRequest: Codable {
             [DecodedExecApprovalDecision].self,
             forKey: .allowedDecisions)) ?? []
         self.allowedDecisions = decodedDecisions.compactMap(\.decision)
-        self.requiresExplicitApproval = try container.decodeIfPresent(
-            Bool.self,
-            forKey: .requiresExplicitApproval)
     }
 
     static func allowedDecisions(forAsk ask: String?) -> [ExecApprovalDecision] {
