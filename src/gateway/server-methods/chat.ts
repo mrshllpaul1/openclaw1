@@ -955,6 +955,60 @@ function stripTrailingOffloadedMediaMarkers(message: string, refs: OffloadedRef[
   return lines.join("\n").trimEnd();
 }
 
+// Removes staged chat.send media paths only when they stay under the workspace root.
+async function cleanupStagedChatSendMediaPaths(params: {
+  mediaPathOffloadPaths: string[];
+  mediaPathOffloadWorkspaceDir?: string;
+  logGateway?: GatewayRequestContext["logGateway"];
+}) {
+  if (!params.mediaPathOffloadWorkspaceDir) {
+    return;
+  }
+  const workspaceRoot = path.resolve(params.mediaPathOffloadWorkspaceDir);
+  const cleanupTasks: Promise<unknown>[] = [];
+  for (const stagedPath of new Set(params.mediaPathOffloadPaths)) {
+    if (!stagedPath || path.isAbsolute(stagedPath)) {
+      continue;
+    }
+    const target = path.resolve(workspaceRoot, stagedPath);
+    if (target === workspaceRoot || !target.startsWith(`${workspaceRoot}${path.sep}`)) {
+      continue;
+    }
+    cleanupTasks.push(fs.promises.rm(target, { force: true }));
+  }
+  const results = await Promise.allSettled(cleanupTasks);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      params.logGateway?.warn(
+        `chat.send aborted attachment cleanup failed: ${formatForLog(result.reason)}`,
+      );
+    }
+  }
+}
+
+async function cleanupChatSendPreDispatchMedia(params: {
+  offloadedRefs: OffloadedRef[];
+  mediaPathOffloadPaths: string[];
+  mediaPathOffloadWorkspaceDir?: string;
+  logGateway: GatewayRequestContext["logGateway"];
+}) {
+  const results = await Promise.allSettled(
+    params.offloadedRefs.map((ref) => deleteMediaBuffer(ref.id, "inbound")),
+  );
+  for (const result of results) {
+    if (result.status === "rejected") {
+      params.logGateway.warn(
+        `chat.send aborted attachment cleanup failed: ${formatForLog(result.reason)}`,
+      );
+    }
+  }
+  await cleanupStagedChatSendMediaPaths({
+    mediaPathOffloadPaths: params.mediaPathOffloadPaths,
+    mediaPathOffloadWorkspaceDir: params.mediaPathOffloadWorkspaceDir,
+    logGateway: params.logGateway,
+  });
+}
+
 // Stages media-path offloads into the agent sandbox synchronously so chat.send
 // can surface 5xx before respond(). Throws MediaOffloadError on any staging
 // failure (ENOSPC / EPERM / partial-stage) so the outer chat.send handler can
@@ -1034,6 +1088,10 @@ async function prestageMediaPathOffloads(params: {
     const stagedSources = stageResult.staged;
     const missing = mediaPathRefs.filter((ref) => !stagedSources.has(ref.path));
     if (missing.length > 0) {
+      await cleanupStagedChatSendMediaPaths({
+        mediaPathOffloadPaths: [...stagedSources.values()],
+        mediaPathOffloadWorkspaceDir: sandbox.workspaceDir,
+      });
       throw new Error(
         `attachment staging incomplete: ${stagedSources.size}/${mediaPathRefs.length} paths staged into sandbox workspace (missing: ${missing.map((ref) => ref.path).join(", ")})`,
       );
@@ -2567,6 +2625,32 @@ export const chatHandlers: GatewayRequestHandlers = {
     const explicitOriginTargetsPlugin = explicitOriginTargetsPluginBinding(
       explicitOriginResult.value,
     );
+    const ackPayload = {
+      runId: clientRunId,
+      status: "started" as const,
+    };
+    // Register before awaited attachment/model preprocessing so an immediate
+    // chat.abort can find and cancel the run (issue #84176).
+    const activeRunAbort = registerChatAbortController({
+      chatAbortControllers: context.chatAbortControllers,
+      runId: clientRunId,
+      sessionId: backingSessionId ?? clientRunId,
+      sessionKey: rawSessionKey,
+      timeoutMs,
+      now,
+      ownerConnId: normalizeOptionalText(client?.connId),
+      ownerDeviceId: normalizeOptionalText(client?.connect?.device?.id),
+      providerId: resolvedSessionModel.provider,
+      authProviderId: resolvedSessionAuthProvider,
+      kind: "chat-send",
+    });
+    if (!activeRunAbort.registered) {
+      respond(true, { runId: clientRunId, status: "in_flight" as const }, undefined, {
+        cached: true,
+        runId: clientRunId,
+      });
+      return;
+    }
     if (normalizedAttachments.length > 0) {
       try {
         await measureDiagnosticsTimelineSpan(
@@ -2630,6 +2714,12 @@ export const chatHandlers: GatewayRequestHandlers = {
           },
         );
       } catch (err) {
+        if (activeRunAbort.controller.signal.aborted) {
+          activeRunAbort.cleanup();
+          respond(true, ackPayload, undefined, { runId: clientRunId });
+          return;
+        }
+        activeRunAbort.cleanup();
         logAttachmentFailure(context.logGateway, "chat.send attachment parse/stage failed", err);
         respond(
           false,
@@ -2643,27 +2733,19 @@ export const chatHandlers: GatewayRequestHandlers = {
       }
     }
 
-    try {
-      const activeRunAbort = registerChatAbortController({
-        chatAbortControllers: context.chatAbortControllers,
-        runId: clientRunId,
-        sessionId: backingSessionId ?? clientRunId,
-        sessionKey: rawSessionKey,
-        timeoutMs,
-        now,
-        ownerConnId: normalizeOptionalText(client?.connId),
-        ownerDeviceId: normalizeOptionalText(client?.connect?.device?.id),
-        providerId: resolvedSessionModel.provider,
-        authProviderId: resolvedSessionAuthProvider,
-        kind: "chat-send",
+    if (activeRunAbort.controller.signal.aborted) {
+      await cleanupChatSendPreDispatchMedia({
+        offloadedRefs,
+        mediaPathOffloadPaths,
+        mediaPathOffloadWorkspaceDir,
+        logGateway: context.logGateway,
       });
-      if (!activeRunAbort.registered) {
-        respond(true, { runId: clientRunId, status: "in_flight" as const }, undefined, {
-          cached: true,
-          runId: clientRunId,
-        });
-        return;
-      }
+      activeRunAbort.cleanup();
+      respond(true, ackPayload, undefined, { runId: clientRunId });
+      return;
+    }
+
+    try {
       if (activeChatSendDedupeKey) {
         context.dedupe.set(activeChatSendDedupeKey, {
           ts: now,
@@ -2675,10 +2757,6 @@ export const chatHandlers: GatewayRequestHandlers = {
         sessionKey,
         clientRunId,
       });
-      const ackPayload = {
-        runId: clientRunId,
-        status: "started" as const,
-      };
       respond(true, ackPayload, undefined, { runId: clientRunId });
       const persistedImagesPromise = persistChatSendImages({
         images: parsedImages,
@@ -3645,7 +3723,7 @@ export const chatHandlers: GatewayRequestHandlers = {
           context.removeChatRun(clientRunId, clientRunId, sessionKey);
         });
     } catch (err) {
-      context.chatAbortControllers.delete(clientRunId);
+      activeRunAbort.cleanup();
       context.removeChatRun(clientRunId, clientRunId, sessionKey);
       const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));
       const payload = {
