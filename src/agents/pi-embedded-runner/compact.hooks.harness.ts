@@ -548,6 +548,10 @@ export async function loadCompactHooksHarness(): Promise<{
     resolveContextEngineOwnerPluginId: vi.fn(() => "lossless-claw"),
   }));
 
+  vi.doMock("../../plugins/provider-runtime.js", () => ({
+    prepareProviderRuntimeAuth: vi.fn(async () => undefined),
+  }));
+
   vi.doMock("../../process/command-queue.js", () => ({
     enqueueCommandInLane: enqueueCommandInLaneMock,
     clearCommandLane: vi.fn(() => 0),
@@ -811,6 +815,14 @@ export async function loadCompactHooksHarness(): Promise<{
 
   vi.doMock("../pi-project-settings.js", () => ({
     createPreparedEmbeddedPiSettingsManager: createPreparedEmbeddedPiSettingsManagerMock,
+  }));
+
+  vi.doMock("../pi-bundle-mcp-tools.js", () => ({
+    createBundleMcpToolRuntime: vi.fn(async () => undefined),
+  }));
+
+  vi.doMock("../pi-bundle-lsp-runtime.js", () => ({
+    createBundleLspToolRuntime: vi.fn(async () => undefined),
   }));
 
   vi.doMock("./sandbox-info.js", () => ({
