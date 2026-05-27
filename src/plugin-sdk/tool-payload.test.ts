@@ -183,6 +183,16 @@ describe("parseStandalonePlainTextToolCallBlocks", () => {
     });
   });
 
+  it("rejects serialized XML parameter calls without a function close", () => {
+    const raw = ["<function=exec>", "<parameter=command>", "pwd", "</parameter>"].join("\n");
+
+    expect(
+      parseStandalonePlainTextToolCallBlocks(raw, {
+        allowedToolNames: ["exec"],
+      }),
+    ).toBeNull();
+  });
+
   it("finds XML parameter close tags without lowercased string offsets", () => {
     const dottedCapitalI = "\u0130";
     const raw = [

@@ -358,10 +358,14 @@ function extractXmlishParameterValue(text: string, start: number, end: number): 
 }
 
 function consumeOptionalXmlishFunctionClose(text: string, start: number): number {
+  return consumeXmlishFunctionClose(text, start) ?? start;
+}
+
+function consumeXmlishFunctionClose(text: string, start: number): number | null {
   const cursor = skipWhitespace(text, start);
   return text.slice(cursor).toLowerCase().startsWith("</function>")
     ? cursor + "</function>".length
-    : start;
+    : null;
 }
 
 function parseXmlishPlainTextToolCallBlockEndAt(
@@ -436,7 +440,10 @@ function parseXmlishPlainTextToolCallBlockAt(
     return null;
   }
 
-  const end = consumeOptionalXmlishFunctionClose(text, cursor);
+  const end = consumeXmlishFunctionClose(text, cursor);
+  if (end === null) {
+    return null;
+  }
   return {
     arguments: args,
     end,
