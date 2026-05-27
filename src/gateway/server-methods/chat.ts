@@ -120,13 +120,15 @@ import { CHAT_SEND_SESSION_KEY_MAX_LENGTH } from "../protocol/schema/primitives.
 import { getMaxChatHistoryMessagesBytes } from "../server-constants.js";
 import { readSessionTranscriptIndex } from "../session-transcript-index.fs.js";
 import {
+  attachOpenClawTranscriptMeta,
   capArrayByJsonBytes,
   loadSessionEntry,
   resolveGatewayModelSupportsImages,
   resolveGatewaySessionThinkingDefault,
   resolveDeletedAgentIdFromSessionKey,
-  readRecentSessionMessagesAsync,
+  readRecentSessionMessagesWithStatsAsync,
   resolveSessionModelRef,
+  visitSessionMessagesReverseAsync,
 } from "../session-utils.js";
 import { formatForLog } from "../ws-log.js";
 import { injectTimestamp, timestampOptsFromConfig } from "./agent-timestamp.js";
@@ -1199,7 +1201,10 @@ function messageContainsToolHistoryContent(message: unknown): boolean {
   });
 }
 
-export function augmentChatHistoryWithCanvasBlocks(messages: unknown[]): unknown[] {
+export function augmentChatHistoryWithCanvasBlocks(
+  messages: unknown[],
+  options?: { flushPendingToLastAssistant?: boolean },
+): unknown[] {
   if (messages.length === 0) {
     return messages;
   }
@@ -1257,7 +1262,7 @@ export function augmentChatHistoryWithCanvasBlocks(messages: unknown[]): unknown
       rawText: text ?? null,
     });
   }
-  if (pending.length > 0) {
+  if (pending.length > 0 && options?.flushPendingToLastAssistant !== false) {
     const targetIndex =
       lastRenderableAssistantIndex >= 0 ? lastRenderableAssistantIndex : lastAssistantIndex;
     if (targetIndex >= 0) {
@@ -1289,11 +1294,20 @@ export function buildOversizedHistoryPlaceholder(message?: unknown): Record<stri
     typeof (message as { timestamp?: unknown }).timestamp === "number"
       ? (message as { timestamp: number }).timestamp
       : Date.now();
+  const openclaw =
+    message &&
+    typeof message === "object" &&
+    !Array.isArray(message) &&
+    (message as { __openclaw?: unknown }).__openclaw &&
+    typeof (message as { __openclaw?: unknown }).__openclaw === "object" &&
+    !Array.isArray((message as { __openclaw?: unknown }).__openclaw)
+      ? (message as { __openclaw: Record<string, unknown> }).__openclaw
+      : {};
   return {
     role,
     timestamp,
     content: [{ type: "text", text: CHAT_HISTORY_OVERSIZED_PLACEHOLDER }],
-    __openclaw: { truncated: true, reason: "oversized" },
+    __openclaw: { ...openclaw, truncated: true, reason: "oversized" },
   };
 }
 
@@ -1336,6 +1350,249 @@ export function enforceChatHistoryFinalBudget(params: { messages: unknown[]; max
     return { messages: [placeholder], placeholderCount: 1 };
   }
   return { messages: [], placeholderCount: 0 };
+}
+
+function extractChatHistoryTranscriptSeq(message: unknown): number | null {
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    return null;
+  }
+  const marker = (message as { __openclaw?: unknown }).__openclaw;
+  if (!marker || typeof marker !== "object" || Array.isArray(marker)) {
+    return null;
+  }
+  const seq = (marker as { seq?: unknown }).seq;
+  return typeof seq === "number" && Number.isInteger(seq) && seq > 0 ? seq : null;
+}
+
+function buildChatHistoryPageMetadata(params: { hasMore: boolean; messages: unknown[] }): {
+  hasMore: boolean;
+  newestSeq?: number;
+  nextBeforeSeq: number | null;
+  oldestSeq?: number;
+} {
+  const seqs = params.messages.flatMap((message) => {
+    const seq = extractChatHistoryTranscriptSeq(message);
+    return typeof seq === "number" ? [seq] : [];
+  });
+  const oldestSeq = seqs.length > 0 ? Math.min(...seqs) : undefined;
+  const newestSeq = seqs.length > 0 ? Math.max(...seqs) : undefined;
+  return {
+    hasMore: params.hasMore && typeof oldestSeq === "number",
+    ...(typeof newestSeq === "number" ? { newestSeq } : {}),
+    nextBeforeSeq: params.hasMore && typeof oldestSeq === "number" ? oldestSeq : null,
+    ...(typeof oldestSeq === "number" ? { oldestSeq } : {}),
+  };
+}
+
+function attachChatHistoryPageSeqs(messages: unknown[]): unknown[] {
+  return messages.map((message, index) => {
+    const transcriptSeq = extractChatHistoryTranscriptSeq(message);
+    return attachOpenClawTranscriptMeta(message, {
+      seq: index + 1,
+      ...(typeof transcriptSeq === "number" ? { transcriptSeq } : {}),
+    });
+  });
+}
+
+async function readProjectedChatHistoryPageAsync(params: {
+  beforeSeq?: number;
+  effectiveMaxChars?: number;
+  entry: Parameters<typeof augmentChatHistoryWithCliSessionImports>[0]["entry"];
+  maxHistoryBytes: number;
+  maxMessages: number;
+  provider?: string;
+  sessionFile?: string;
+  sessionId: string | undefined;
+  storePath: string | undefined;
+}): Promise<{ hasMore: boolean; messages: unknown[] }> {
+  const hasImportedMessages =
+    augmentChatHistoryWithCliSessionImports({
+      entry: params.entry,
+      provider: params.provider,
+      localMessages: [],
+    }).length > 0;
+  let localCursorBeforeSeq = params.beforeSeq;
+  if (hasImportedMessages) {
+    const localMessages =
+      params.sessionId && params.storePath
+        ? (
+            await readRecentSessionMessagesWithStatsAsync(
+              params.sessionId,
+              params.storePath,
+              params.sessionFile,
+              {
+                maxMessages: 1000,
+                maxBytes: Math.max(params.maxHistoryBytes * 2, 1024 * 1024),
+              },
+            )
+          ).messages
+        : [];
+    const localTailOldestSeq = localMessages
+      .map((message) => extractChatHistoryTranscriptSeq(message))
+      .find((seq) => typeof seq === "number");
+    const longLocalTail =
+      localMessages.length >= 1000 &&
+      typeof localTailOldestSeq === "number" &&
+      localTailOldestSeq > 1;
+    const mergedMessages = attachChatHistoryPageSeqs(
+      augmentChatHistoryWithCliSessionImports({
+        entry: params.entry,
+        provider: params.provider,
+        localMessages,
+      }),
+    );
+    const cursorTranscriptSeq =
+      typeof params.beforeSeq === "number"
+        ? mergedMessages.flatMap((message) => {
+            if (extractChatHistoryTranscriptSeq(message) !== params.beforeSeq) {
+              return [];
+            }
+            const marker =
+              message &&
+              typeof message === "object" &&
+              !Array.isArray(message) &&
+              (message as { __openclaw?: unknown }).__openclaw &&
+              typeof (message as { __openclaw?: unknown }).__openclaw === "object" &&
+              !Array.isArray((message as { __openclaw?: unknown }).__openclaw)
+                ? (message as { __openclaw: Record<string, unknown> }).__openclaw
+                : undefined;
+            const transcriptSeq = marker?.transcriptSeq;
+            return typeof transcriptSeq === "number" ? [transcriptSeq] : [];
+          })[0]
+        : undefined;
+    const shouldUseLocalCursor =
+      typeof params.beforeSeq === "number" &&
+      typeof localTailOldestSeq === "number" &&
+      localTailOldestSeq > 1;
+    if (!longLocalTail && !shouldUseLocalCursor) {
+      const projected = augmentChatHistoryWithCanvasBlocks(
+        projectRecentChatDisplayMessages(mergedMessages, {
+          maxChars: params.effectiveMaxChars,
+        }),
+        typeof params.beforeSeq === "number" ? { flushPendingToLastAssistant: false } : undefined,
+      );
+      const candidates =
+        typeof params.beforeSeq === "number"
+          ? projected.filter((message) => {
+              const seq = extractChatHistoryTranscriptSeq(message);
+              return typeof seq === "number" && seq < params.beforeSeq!;
+            })
+          : projected;
+      const messages = candidates.slice(-params.maxMessages);
+      const oldestSeq = messages
+        .map((message) => extractChatHistoryTranscriptSeq(message))
+        .find((seq) => typeof seq === "number");
+      if (typeof oldestSeq === "number") {
+        return {
+          hasMore: oldestSeq > 1,
+          messages,
+        };
+      }
+    } else {
+      localCursorBeforeSeq =
+        typeof cursorTranscriptSeq === "number" ? cursorTranscriptSeq : params.beforeSeq;
+    }
+  }
+  const localMessagesReversed: unknown[] = [];
+  const displayMessagesReversed: Array<Record<string, unknown>> = [];
+  let displayableCount = 0;
+  let hasMore = false;
+  if (typeof params.beforeSeq !== "number") {
+    const recentMaxMessages = Math.min(1000, Math.max(params.maxMessages, params.maxMessages * 10));
+    const recent =
+      params.sessionId && params.storePath
+        ? await readRecentSessionMessagesWithStatsAsync(
+            params.sessionId,
+            params.storePath,
+            params.sessionFile,
+            {
+              maxMessages: recentMaxMessages,
+              maxBytes: Math.max(params.maxHistoryBytes * 2, 1024 * 1024),
+            },
+          )
+        : { messages: [], totalMessages: 0 };
+    let projected = augmentChatHistoryWithCanvasBlocks(
+      projectRecentChatDisplayMessages(recent.messages, {
+        maxChars: params.effectiveMaxChars,
+      }),
+    );
+    let messages = projected.slice(-params.maxMessages);
+    let oldestSeq = messages
+      .map((message) => extractChatHistoryTranscriptSeq(message))
+      .find((seq) => typeof seq === "number");
+    if (
+      oldestSeq === undefined &&
+      recentMaxMessages < 1000 &&
+      params.sessionId &&
+      params.storePath
+    ) {
+      const broaderRecent = await readRecentSessionMessagesWithStatsAsync(
+        params.sessionId,
+        params.storePath,
+        params.sessionFile,
+        {
+          maxMessages: 1000,
+          maxBytes: Math.max(params.maxHistoryBytes * 2, 1024 * 1024),
+        },
+      );
+      projected = augmentChatHistoryWithCanvasBlocks(
+        projectRecentChatDisplayMessages(broaderRecent.messages, {
+          maxChars: params.effectiveMaxChars,
+        }),
+      );
+      messages = projected.slice(-params.maxMessages);
+      oldestSeq = messages
+        .map((message) => extractChatHistoryTranscriptSeq(message))
+        .find((seq) => typeof seq === "number");
+    }
+    if (typeof oldestSeq === "number") {
+      return {
+        hasMore: oldestSeq > 1,
+        messages,
+      };
+    }
+  }
+  if (params.sessionId && params.storePath) {
+    await visitSessionMessagesReverseAsync(
+      params.sessionId,
+      params.storePath,
+      params.sessionFile,
+      (message, seq) => {
+        if (typeof localCursorBeforeSeq === "number" && seq >= localCursorBeforeSeq) {
+          return;
+        }
+        localMessagesReversed.push(message);
+        const displayMessage = projectChatDisplayMessage(message, {
+          maxChars: params.effectiveMaxChars,
+        });
+        if (displayMessage) {
+          displayMessagesReversed.push(displayMessage);
+          displayableCount += 1;
+          if (displayableCount > params.maxMessages) {
+            hasMore = true;
+            return false;
+          }
+        }
+      },
+      { mode: "full", reason: "chat.history" },
+    );
+  }
+  if (typeof params.beforeSeq !== "number") {
+    return {
+      hasMore,
+      messages: displayMessagesReversed.reverse().slice(-params.maxMessages),
+    };
+  }
+  const projected = augmentChatHistoryWithCanvasBlocks(
+    projectRecentChatDisplayMessages(localMessagesReversed.reverse(), {
+      maxChars: params.effectiveMaxChars,
+    }),
+    { flushPendingToLastAssistant: false },
+  );
+  return {
+    hasMore,
+    messages: projected.slice(-params.maxMessages),
+  };
 }
 
 function resolveTranscriptPath(params: {
@@ -2062,7 +2319,8 @@ export const chatHandlers: GatewayRequestHandlers = {
       );
       return;
     }
-    const { sessionKey, limit, maxChars } = params as {
+    const { sessionKey, limit, maxChars, beforeSeq } = params as {
+      beforeSeq?: number;
       sessionKey: string;
       limit?: number;
       maxChars?: number;
@@ -2076,28 +2334,21 @@ export const chatHandlers: GatewayRequestHandlers = {
     const requested = typeof limit === "number" ? limit : defaultLimit;
     const max = Math.min(hardMax, requested);
     const maxHistoryBytes = getMaxChatHistoryMessagesBytes();
-    const localMessages =
-      sessionId && storePath
-        ? await readRecentSessionMessagesAsync(sessionId, storePath, entry?.sessionFile, {
-            maxMessages: max,
-            maxBytes: Math.max(maxHistoryBytes * 2, 1024 * 1024),
-          })
-        : [];
-    const rawMessages = augmentChatHistoryWithCliSessionImports({
-      entry,
-      provider: resolvedSessionModel.provider,
-      localMessages,
-    });
     const effectiveMaxChars = resolveEffectiveChatHistoryMaxChars(cfg, maxChars);
-    const normalized = augmentChatHistoryWithCanvasBlocks(
-      projectRecentChatDisplayMessages(rawMessages, {
-        maxChars: effectiveMaxChars,
-        maxMessages: max,
-      }),
-    );
+    const page = await readProjectedChatHistoryPageAsync({
+      beforeSeq,
+      effectiveMaxChars,
+      entry,
+      maxHistoryBytes,
+      maxMessages: max,
+      provider: resolvedSessionModel.provider,
+      sessionFile: entry?.sessionFile,
+      sessionId,
+      storePath,
+    });
     const perMessageHardCap = Math.min(CHAT_HISTORY_MAX_SINGLE_MESSAGE_BYTES, maxHistoryBytes);
     const replaced = replaceOversizedChatHistoryMessages({
-      messages: normalized,
+      messages: page.messages,
       maxSingleMessageBytes: perMessageHardCap,
     });
     scheduleChatHistoryManagedImageCleanup({ sessionKey, context });
@@ -2109,7 +2360,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       logLargePayload({
         surface: "gateway.chat.history",
         action: "truncated",
-        bytes: jsonUtf8Bytes(normalized),
+        bytes: jsonUtf8Bytes(page.messages),
         limitBytes: maxHistoryBytes,
         count: placeholderCount,
         reason: "chat_history_budget",
@@ -2128,10 +2379,28 @@ export const chatHandlers: GatewayRequestHandlers = {
       });
     }
     const verboseLevel = entry?.verboseLevel ?? cfg.agents?.defaults?.verboseDefault;
+    const preBudgetOldestSeq = replaced.messages
+      .map((message) => extractChatHistoryTranscriptSeq(message))
+      .find((seq) => typeof seq === "number");
+    const finalOldestSeq = bounded.messages
+      .map((message) => extractChatHistoryTranscriptSeq(message))
+      .find((seq) => typeof seq === "number");
+    const budgetDroppedOlderMessages =
+      typeof preBudgetOldestSeq === "number" &&
+      typeof finalOldestSeq === "number" &&
+      preBudgetOldestSeq < finalOldestSeq;
+    const pagination = buildChatHistoryPageMetadata({
+      hasMore: page.hasMore || budgetDroppedOlderMessages,
+      messages: bounded.messages,
+    });
     respond(true, {
       sessionKey,
       sessionId,
       messages: bounded.messages,
+      hasMore: pagination.hasMore,
+      nextBeforeSeq: pagination.nextBeforeSeq,
+      ...(typeof pagination.oldestSeq === "number" ? { oldestSeq: pagination.oldestSeq } : {}),
+      ...(typeof pagination.newestSeq === "number" ? { newestSeq: pagination.newestSeq } : {}),
       thinkingLevel,
       fastMode: entry?.fastMode,
       verboseLevel,
