@@ -393,6 +393,25 @@ function findHarmonyJsonPayloadStart(text: string): number | null {
   return text[cursor] === "{" ? cursor : null;
 }
 
+function startsWithAsciiMarkerIgnoreCase(text: string, cursor: number, marker: string): boolean {
+  return text.slice(cursor, cursor + marker.length).toLowerCase() === marker;
+}
+
+function indexOfAsciiMarkerIgnoreCase(text: string, marker: string, start: number): number {
+  let cursor = start;
+  while (cursor < text.length) {
+    const next = text.indexOf(marker[0] ?? "", cursor);
+    if (next === -1) {
+      return -1;
+    }
+    if (startsWithAsciiMarkerIgnoreCase(text, next, marker)) {
+      return next;
+    }
+    cursor = next + 1;
+  }
+  return -1;
+}
+
 function findXmlishToolCallEnd(text: string): number | null {
   let cursor: number;
   const xmlFunction = /^<function=[A-Za-z0-9_.:-]+>/i.exec(text);
@@ -410,16 +429,15 @@ function findXmlishToolCallEnd(text: string): number | null {
     cursor = skipSerializedToolCallTrailingLineBreak(text, cursor);
   }
 
-  const lowerText = text.toLowerCase();
   while (cursor < text.length && /\s/.test(text[cursor] ?? "")) {
     cursor += 1;
   }
-  if (!lowerText.slice(cursor).startsWith("<parameter=")) {
+  if (!startsWithAsciiMarkerIgnoreCase(text, cursor, "<parameter=")) {
     return null;
   }
 
   while (cursor < text.length) {
-    const parameterClose = lowerText.indexOf("</parameter>", cursor);
+    const parameterClose = indexOfAsciiMarkerIgnoreCase(text, "</parameter>", cursor);
     if (parameterClose === -1) {
       return null;
     }
@@ -427,10 +445,10 @@ function findXmlishToolCallEnd(text: string): number | null {
     while (cursor < text.length && /\s/.test(text[cursor] ?? "")) {
       cursor += 1;
     }
-    if (lowerText.slice(cursor).startsWith("</function>")) {
+    if (startsWithAsciiMarkerIgnoreCase(text, cursor, "</function>")) {
       return skipSerializedToolCallTrailingLineBreak(text, cursor + "</function>".length);
     }
-    if (!lowerText.slice(cursor).startsWith("<parameter=")) {
+    if (!startsWithAsciiMarkerIgnoreCase(text, cursor, "<parameter=")) {
       return skipSerializedToolCallTrailingLineBreak(text, cursor);
     }
   }

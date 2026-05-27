@@ -1034,6 +1034,45 @@ describe("createPlainTextToolCallCompatWrapper", () => {
     expect(JSON.stringify(events)).not.toContain("[tool:read]");
   });
 
+  it("preserves XML visible suffix after Unicode payload text", async () => {
+    const toolPrefix = ["[tool:read]", "<parameter=path>", `${"x".repeat(256_001)}İ`].join("\n");
+    const visibleSuffix = "Visible suffix after Unicode payload.";
+    const rawText = [toolPrefix, "</parameter>", "</function>", visibleSuffix].join("\n");
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        { type: "text_delta", contentIndex: 0, delta: toolPrefix },
+        {
+          type: "text_delta",
+          contentIndex: 0,
+          delta: ["</parameter>", "</function>", visibleSuffix].join("\n"),
+        },
+        { type: "text_end", contentIndex: 0, content: rawText },
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: rawText }],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("</parameter>");
+    expect(JSON.stringify(events)).not.toContain("</function>");
+  });
+
   it("scrubs reclassified mixed text from terminal error partials", async () => {
     const toolPrefix = ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join("\n");
     const visibleSuffix = "Visible answer before the stream error.";
