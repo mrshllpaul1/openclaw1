@@ -214,9 +214,6 @@ function unwrapStdbufInvocation(argv: string[]): string[] | null {
   return unwrapDashOptionInvocation(argv, {
     onFlag: (flag, lower) => {
       if (!STDBUF_OPTIONS_WITH_VALUE.has(flag)) {
-        if (/^-[ioe].+/u.test(lower)) {
-          return "continue";
-        }
         return "invalid";
       }
       return lower.includes("=") ? "continue" : "consume-next";

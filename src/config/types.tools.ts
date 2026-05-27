@@ -301,7 +301,7 @@ export type ExecToolConfig = {
   host?: "auto" | "sandbox" | "gateway" | "node";
   /** Normalized exec policy mode. Prefer this over raw security/ask knobs. */
   mode?: "deny" | "allowlist" | "ask" | "auto" | "full";
-  /** Exec security mode (default: deny). */
+  /** Exec security mode (default: full; sandbox host defaults to deny). */
   security?: "deny" | "allowlist" | "full";
   /** Exec ask mode (default: off). */
   ask?: "off" | "on-miss" | "always";

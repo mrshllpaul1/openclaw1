@@ -433,8 +433,8 @@ describe("commandRequiresMutableScriptApproval", () => {
           argv: ["PATH=.", "/usr/bin/timeout", "10", "run"],
         },
         {
-          raw: "PATH=. /usr/bin/stdbuf -o0 run",
-          argv: ["PATH=.", "/usr/bin/stdbuf", "-o0", "run"],
+          raw: "PATH=. /usr/bin/stdbuf -o 0 run",
+          argv: ["PATH=.", "/usr/bin/stdbuf", "-o", "0", "run"],
         },
       ]) {
         expect(requiresApprovalForSegments(tmp, [wrapperCase])).toBe(true);

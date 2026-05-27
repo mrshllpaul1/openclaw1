@@ -183,10 +183,6 @@ describe("unwrapKnownDispatchWrapperInvocation", () => {
       expected: { kind: "unwrapped", wrapper: "stdbuf", argv: ["bash", "-lc", "echo hi"] },
     },
     {
-      argv: ["stdbuf", "-o0", "bash", "-lc", "echo hi"],
-      expected: { kind: "unwrapped", wrapper: "stdbuf", argv: ["bash", "-lc", "echo hi"] },
-    },
-    {
       argv: ["time", "-p", "bash", "-lc", "echo hi"],
       expected: { kind: "unwrapped", wrapper: "time", argv: ["bash", "-lc", "echo hi"] },
     },

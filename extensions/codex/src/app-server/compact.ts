@@ -1,20 +1,14 @@
 import {
   embeddedAgentLog,
-  resolveSandboxContext,
-  resolveSessionAgentIds,
   type CompactEmbeddedPiSessionParams,
   type EmbeddedPiCompactResult,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { loadExecApprovals } from "openclaw/plugin-sdk/exec-approvals-runtime";
 import { asOptionalRecord as readRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   defaultCodexAppServerClientFactory,
   type CodexAppServerClientFactory,
 } from "./client-factory.js";
-import {
-  resolveCodexAppServerRuntimeOptions,
-  resolveOpenClawExecPolicyForCodexAppServer,
-} from "./config.js";
+import { resolveCodexAppServerRuntimeOptions } from "./config.js";
 import type { JsonObject } from "./protocol.js";
 import { resolveCodexNativeExecutionBlock } from "./sandbox-guard.js";
 import { readCodexAppServerBinding } from "./session-binding.js";
@@ -155,37 +149,12 @@ async function compactCodexNativeThread(
     config: params.config,
     sessionKey: params.sandboxSessionKey ?? params.sessionKey,
     sessionId: params.sessionId,
-    execOverrides: params.execOverrides,
     surface: "native compaction",
   });
   if (nativeExecutionBlock) {
     return { ok: false, compacted: false, reason: nativeExecutionBlock };
   }
-  const { sessionAgentId } = resolveSessionAgentIds({
-    sessionKey: params.sessionKey,
-    config: params.config,
-  });
-  const execPolicy = resolveOpenClawExecPolicyForCodexAppServer({
-    config: params.config,
-    agentId: sessionAgentId,
-    execOverrides: params.execOverrides,
-    approvals: loadExecApprovals(),
-  });
-  const sandboxSessionKey =
-    params.sandboxSessionKey?.trim() || params.sessionKey?.trim() || params.sessionId;
-  const sandboxForPolicy =
-    execPolicy.touched && execPolicy.security === "full" && execPolicy.ask !== "off"
-      ? await resolveSandboxContext({
-          config: params.config,
-          sessionKey: sandboxSessionKey,
-          workspaceDir: params.workspaceDir,
-        })
-      : undefined;
-  const appServer = resolveCodexAppServerRuntimeOptions({
-    pluginConfig: options.pluginConfig,
-    execPolicy,
-    openClawSandboxActive: sandboxForPolicy?.enabled === true,
-  });
+  const appServer = resolveCodexAppServerRuntimeOptions({ pluginConfig: options.pluginConfig });
   const binding = await readCodexAppServerBinding(params.sessionFile, { config: params.config });
   if (!binding?.threadId) {
     return failedCodexThreadBindingCompactionResult(params, {

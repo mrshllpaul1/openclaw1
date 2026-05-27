@@ -21,7 +21,6 @@ struct ExecApprovalPromptLayoutTests {
         #expect(decisions == [.allowOnce, .deny])
     }
 
-
     @Test func `accessory view reserves nonzero alert layout space`() {
         let accessory = ExecApprovalsPromptPresenter.buildAccessoryView(
             ExecApprovalPromptRequest(

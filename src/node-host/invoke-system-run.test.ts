@@ -1162,7 +1162,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
         const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
         const invoke = await runSystemInvoke({
           preferMacAppExecHost: false,
-          command: ["stdbuf", "-o0", "node", "--version"],
+          command: ["stdbuf", "-o", "0", "node", "--version"],
           cwd: tmp,
           runCommand,
           resolveExecSecurity: resolveProductionExecSecurity,
