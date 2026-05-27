@@ -421,7 +421,24 @@ function enforcePostRegisterLimits(params: {
       | CountRow
       | undefined,
   );
-  if (pluginCount > MAX_ENTRIES_PER_PLUGIN) {
+  if (pluginCount <= MAX_ENTRIES_PER_PLUGIN) {
+    return;
+  }
+
+  // Shed rows from the namespace that grew before failing the plugin write.
+  params.store.statements.deleteOldestNamespace.run(
+    params.pluginId,
+    params.namespace,
+    params.protectedKey,
+    params.now,
+    pluginCount - MAX_ENTRIES_PER_PLUGIN,
+  );
+  const remainingPluginCount = countRow(
+    params.store.statements.countLivePlugin.get(params.pluginId, params.now) as
+      | CountRow
+      | undefined,
+  );
+  if (remainingPluginCount > MAX_ENTRIES_PER_PLUGIN) {
     throw createPluginStateError({
       code: "PLUGIN_STATE_LIMIT_EXCEEDED",
       operation: "register",
