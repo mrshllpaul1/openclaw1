@@ -109,8 +109,9 @@ function extractMarkedRuntimeContext(text: string): {
       start + INTERNAL_RUNTIME_CONTEXT_BEGIN.length,
     );
     if (end === -1) {
+      const before = remaining.slice(0, start).trimEnd();
       return {
-        prompt: remaining.trim(),
+        prompt: before,
         ...(blocks.length > 0 ? { runtimeContext: blocks.join("\n\n") } : {}),
       };
     }

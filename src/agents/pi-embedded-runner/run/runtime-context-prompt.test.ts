@@ -135,6 +135,27 @@ describe("runtime context prompt submission", () => {
     );
   });
 
+  it("fails closed for unterminated hidden runtime context blocks", () => {
+    const effectivePrompt = [
+      "visible ask",
+      "",
+      "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
+      "secret runtime context",
+      "",
+      "still secret",
+    ].join("\n");
+
+    expect(
+      resolveRuntimeContextPromptParts({
+        effectivePrompt,
+        transcriptPrompt: "visible ask",
+        modelPrompt: effectivePrompt,
+      }),
+    ).toEqual({
+      prompt: "visible ask",
+    });
+  });
+
   it("uses a marker prompt for runtime-only events", () => {
     const parts = resolveRuntimeContextPromptParts({
       effectivePrompt: "internal event",
