@@ -238,7 +238,7 @@ describe("handleQaInbound", () => {
       agentId: "main",
       providerPolicy: mentionPatterns,
     });
-    expect(runtime.channel.turn.runAssembled).toHaveBeenCalledTimes(1);
+    expect(runtime.channel.inbound.dispatchReply).toHaveBeenCalledTimes(1);
     expect(firstRunAssembledParams(runtime).ctxPayload.WasMentioned).toBe(true);
   });
 
@@ -276,7 +276,7 @@ describe("handleQaInbound", () => {
       providerPolicy: undefined,
     });
     expect(runtime.channel.mentions.buildMentionRegexes).not.toHaveBeenCalled();
-    expect(runtime.channel.turn.runAssembled).toHaveBeenCalledTimes(1);
+    expect(runtime.channel.inbound.dispatchReply).toHaveBeenCalledTimes(1);
     expect(firstRunAssembledParams(runtime).ctxPayload.WasMentioned).toBeUndefined();
   });
 });
