@@ -1636,6 +1636,12 @@ export async function runEmbeddedPiAgent(
             onToolOutcome: observePostCompactionToolOutcome,
             onRunProgress: notifyRunProgress,
             fastMode: attemptFastMode,
+            ...(params.fastMode === "auto"
+              ? {
+                  fastModeStartedAtMs: fastModeStarted,
+                  fastModeAutoOnSeconds: fastModeAutoOnSeconds,
+                }
+              : {}),
             verboseLevel: params.verboseLevel,
             reasoningLevel: params.reasoningLevel,
             toolResultFormat: resolvedToolResultFormat,

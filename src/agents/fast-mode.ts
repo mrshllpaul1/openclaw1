@@ -2,9 +2,7 @@ import { normalizeFastMode } from "../auto-reply/thinking.shared.js";
 import type { SessionEntry } from "../config/sessions.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
-  DEFAULT_FAST_MODE_AUTO_ON_SECONDS,
   type FastModeSource,
-  normalizeFastModeAutoOnSeconds,
   resolveFastModeModelAutoOnSeconds,
   resolveFastModeModelParams,
 } from "../shared/fast-mode.js";
@@ -19,6 +17,7 @@ export {
   formatFastModeStatusValue,
   formatFastModeValue,
   normalizeFastModeAutoOnSeconds,
+  resolveFastModeForElapsed,
   resolveFastModeModelAutoOnSeconds,
 } from "../shared/fast-mode.js";
 export type { FastMode } from "../shared/string-coerce.js";
@@ -37,32 +36,6 @@ function resolveConfiguredFastModeRaw(params: {
 }): unknown {
   const modelParams = resolveFastModeModelParams(params);
   return modelParams?.fastMode ?? modelParams?.fast_mode;
-}
-
-export function resolveFastModeForElapsed(params: {
-  mode?: FastMode;
-  startedAtMs: number;
-  fastAutoOnSeconds?: number;
-  nowMs?: number;
-}): {
-  mode: FastMode | undefined;
-  enabled: boolean;
-  elapsedSeconds: number;
-  fastAutoOnSeconds: number;
-} {
-  const nowMs = params.nowMs ?? Date.now();
-  const elapsedMs = Math.max(0, nowMs - params.startedAtMs);
-  const fastAutoOnSeconds =
-    normalizeFastModeAutoOnSeconds(params.fastAutoOnSeconds) ?? DEFAULT_FAST_MODE_AUTO_ON_SECONDS;
-  const thresholdMs = fastAutoOnSeconds * 1000;
-  const enabled = params.mode === "auto" ? elapsedMs <= thresholdMs : params.mode === true;
-  const elapsedSeconds = Math.floor(elapsedMs / 1000);
-  return {
-    mode: params.mode,
-    enabled,
-    elapsedSeconds,
-    fastAutoOnSeconds,
-  };
 }
 
 export function resolveFastModeState(params: {

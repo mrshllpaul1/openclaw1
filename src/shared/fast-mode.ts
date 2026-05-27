@@ -77,6 +77,32 @@ export function resolveFastModeModelAutoOnSeconds(params: {
   );
 }
 
+export function resolveFastModeForElapsed(params: {
+  mode?: FastMode;
+  startedAtMs: number;
+  fastAutoOnSeconds?: number;
+  nowMs?: number;
+}): {
+  mode: FastMode | undefined;
+  enabled: boolean;
+  elapsedSeconds: number;
+  fastAutoOnSeconds: number;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const elapsedMs = Math.max(0, nowMs - params.startedAtMs);
+  const fastAutoOnSeconds =
+    normalizeFastModeAutoOnSeconds(params.fastAutoOnSeconds) ?? DEFAULT_FAST_MODE_AUTO_ON_SECONDS;
+  const thresholdMs = fastAutoOnSeconds * 1000;
+  const enabled = params.mode === "auto" ? elapsedMs <= thresholdMs : params.mode === true;
+  const elapsedSeconds = Math.floor(elapsedMs / 1000);
+  return {
+    mode: params.mode,
+    enabled,
+    elapsedSeconds,
+    fastAutoOnSeconds,
+  };
+}
+
 export function formatFastModeAutoProgressText(params: {
   enabled: boolean;
   elapsedSeconds: number;
