@@ -538,6 +538,7 @@ export async function processDiscordMessage(
     draftPreview.markFinalReplyStarted();
     observer?.onFinalReplyStart?.();
   };
+  let visibleFinalReplyQueuedOrStarted = false;
 
   const { dispatcher, replyOptions, markDispatchIdle, markRunComplete } =
     createReplyDispatcherWithTyping({
@@ -570,6 +571,10 @@ export async function processDiscordMessage(
           );
           return;
         }
+        if (isFinal && payload.isError === true && visibleFinalReplyQueuedOrStarted) {
+          logVerbose("discord: suppressing late error final after visible final reply delivery");
+          return;
+        }
         if (isFinal) {
           draftPreview.markFinalReplyStarted();
         }
@@ -590,10 +595,7 @@ export async function processDiscordMessage(
           }
         }
         const shouldFinalizeDraftPreview =
-          draftStream &&
-          isFinal &&
-          (!draftPreview.isProgressMode || draftPreview.hasProgressDraftStarted) &&
-          !payload.isError;
+          draftStream && isFinal && !draftPreview.isProgressMode && !payload.isError;
         if (shouldFinalizeDraftPreview) {
           const reply = resolveSendableOutboundReplyParts(effectivePayload);
           const hasMedia = reply.hasMedia;
@@ -646,6 +648,7 @@ export async function processDiscordMessage(
               onPreviewFinalized: () => {
                 draftPreview.markFinalReplyDelivered();
                 draftPreview.markPreviewFinalized();
+                visibleFinalReplyQueuedOrStarted = true;
                 replyReference.markSent();
                 observer?.onFinalReplyDelivered?.();
               },
@@ -702,6 +705,7 @@ export async function processDiscordMessage(
                   : effectivePayload;
               const replyToId = replyReference.use();
               notifyFinalReplyStart();
+              visibleFinalReplyQueuedOrStarted = true;
               await deliverDiscordReply({
                 cfg,
                 replies: [fallbackPayload],
@@ -747,9 +751,15 @@ export async function processDiscordMessage(
           return;
         }
 
+        if (isFinal && draftPreview.isProgressMode) {
+          await draftStream?.clear();
+        }
         const replyToId = replyReference.use();
         if (isFinal) {
           notifyFinalReplyStart();
+          if (payload.isError !== true) {
+            visibleFinalReplyQueuedOrStarted = true;
+          }
         }
         await deliverDiscordReply({
           cfg,
@@ -796,6 +806,20 @@ export async function processDiscordMessage(
         await statusReactions.setThinking();
       },
     });
+  const visibleReplyDispatcher: typeof dispatcher = {
+    ...dispatcher,
+    sendFinalReply: (payload) => {
+      if (payload.isError === true && visibleFinalReplyQueuedOrStarted) {
+        logVerbose("discord: suppressing late error final after visible final reply was queued");
+        return false;
+      }
+      const queued = dispatcher.sendFinalReply(payload);
+      if (queued && payload.isError !== true) {
+        visibleFinalReplyQueuedOrStarted = true;
+      }
+      return queued;
+    },
+  };
 
   const resolvedBlockStreamingEnabled = resolveChannelStreamingBlockEnabled(discordConfig);
   let dispatchResult: Awaited<ReturnType<typeof dispatchInboundMessage>> | null = null;
@@ -839,7 +863,7 @@ export async function processDiscordMessage(
         await dispatchInboundMessage({
           ctx: ctxPayload,
           cfg,
-          dispatcher,
+          dispatcher: visibleReplyDispatcher,
           replyOptions: {
             ...replyOptions,
             abortSignal,
@@ -950,7 +974,7 @@ export async function processDiscordMessage(
                 return;
               }
               await draftPreview.pushToolProgress(
-                buildChannelProgressDraftLine({
+                buildChannelProgressDraftLineForEntry(discordConfig, {
                   event: "command-output",
                   phase: payload.phase,
                   title: payload.title,
