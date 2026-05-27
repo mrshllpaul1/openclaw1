@@ -154,6 +154,7 @@ export function canExecRequestNode(params: {
 export function resolveExecDefaults(params: {
   cfg?: OpenClawConfig;
   sessionEntry?: SessionEntry;
+  execOverrides?: ResolvedExecConfig;
   agentId?: string;
   sessionKey?: string;
   sandboxAvailable?: boolean;
