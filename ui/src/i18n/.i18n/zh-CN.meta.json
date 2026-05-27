@@ -29,12 +29,12 @@
     "subtitles.activity",
     "tabs.activity"
   ],
-  "generatedAt": "2026-05-27T02:52:44.017Z",
+  "generatedAt": "2026-05-27T07:02:04.466Z",
   "locale": "zh-CN",
   "model": "claude-opus-4-7",
   "provider": "anthropic",
-  "sourceHash": "24e6aff2cfb534faf3b6a9c96ccafee1470519c2f4498c07841072435a0565ea",
-  "totalKeys": 1155,
-  "translatedKeys": 1127,
+  "sourceHash": "4ffcc4ed7c8207df3e1b3fabb6de71e23a4c58b92d1405bc45efcfb769336450",
+  "totalKeys": 1156,
+  "translatedKeys": 1128,
   "workflow": 1
 }

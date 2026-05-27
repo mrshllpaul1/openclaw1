@@ -21,6 +21,7 @@ function createState(request: RequestFn, overrides: Partial<UsageState> = {}): U
     usageStartDate: "2026-02-16",
     usageEndDate: "2026-02-16",
     usageScope: "family",
+    usageAgentId: undefined,
     usageSelectedSessions: [],
     usageSelectedDays: [],
     usageTimeSeries: null,
@@ -109,6 +110,83 @@ describe("usage controller date interpretation params", () => {
     await loadUsage(state);
 
     expect(state.usageError).toBe("request failed");
+  });
+
+  it("includes agentId in sessions.usage request when usageAgentId is set", async () => {
+    const request = vi.fn(async () => ({}));
+    const state = createState(request, { usageAgentId: "opus", usageTimeZone: "utc" });
+
+    await loadUsage(state);
+
+    expect(request).toHaveBeenNthCalledWith(1, "sessions.usage", {
+      startDate: "2026-02-16",
+      endDate: "2026-02-16",
+      agentId: "opus",
+      mode: "utc",
+      groupBy: "family",
+      includeHistorical: true,
+      limit: 1000,
+      includeContextWeight: true,
+    });
+  });
+
+  it("omits agentId from sessions.usage request when usageAgentId is not set", async () => {
+    const request = vi.fn(async () => ({}));
+    const state = createState(request, { usageAgentId: undefined, usageTimeZone: "utc" });
+
+    await loadUsage(state);
+
+    const sessionsCall = (request.mock.calls[0] as Record<string, unknown>[])[1] as Record<
+      string,
+      unknown
+    >;
+    expect(sessionsCall).not.toHaveProperty("agentId");
+  });
+
+  it("surfaces a clear error and remembers compatibility when sessions.usage rejects agentId", async () => {
+    const storage = createStorageMock();
+    vi.stubGlobal("localStorage", storage as unknown as Storage);
+
+    const request = vi.fn(async (method: string, params?: unknown) => {
+      if (method === "sessions.usage") {
+        const record = (params ?? {}) as Record<string, unknown>;
+        if ("agentId" in record) {
+          throw new Error("invalid sessions.usage params: at root: unexpected property 'agentId'");
+        }
+        return { sessions: [] };
+      }
+      return {};
+    });
+
+    const state = createState(request, {
+      usageAgentId: "opus",
+      usageTimeZone: "utc",
+      settings: { gatewayUrl: "ws://127.0.0.1:18789" },
+    });
+
+    await loadUsage(state);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenNthCalledWith(1, "sessions.usage", {
+      startDate: "2026-02-16",
+      endDate: "2026-02-16",
+      agentId: "opus",
+      mode: "utc",
+      groupBy: "family",
+      includeHistorical: true,
+      limit: 1000,
+      includeContextWeight: true,
+    });
+    expect(state.usageResult).toBeNull();
+    expect(state.usageCostSummary).toBeNull();
+    expect(state.usageError).toBe(
+      'This gateway does not support filtering usage by agent yet, so "opus" cannot be loaded here.',
+    );
+
+    testApi.resetLegacyUsageDateParamsCache();
+    expect(testApi.shouldSendLegacyUsageAgentId(state)).toBe(false);
+
+    vi.unstubAllGlobals();
   });
 
   it("serializes non-Error objects without object-to-string coercion", () => {

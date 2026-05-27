@@ -204,7 +204,12 @@ export function renderUsage(props: UsageProps) {
     }
     return Array.from(set);
   };
-  const agentOptions = unique(sortedSessions.map((s) => s.agentId)).slice(0, 12);
+  const configuredAgentIds =
+    data.allAgentIds.length > 0 ? data.allAgentIds : unique(sortedSessions.map((s) => s.agentId));
+  const agentOptions = unique([
+    ...configuredAgentIds,
+    ...(filters.usageAgentId ? [filters.usageAgentId] : []),
+  ]);
   const channelOptions = unique(sortedSessions.map((s) => s.channel)).slice(0, 12);
   const providerOptions = unique([
     ...sortedSessions.map((s) => s.modelProvider),
@@ -278,25 +283,31 @@ export function renderUsage(props: UsageProps) {
           ? dayFilteredSessions
           : sortedSessions;
   const activeAggregates = buildAggregatesFromSessions(aggregateSessions, data.aggregates);
+  const shouldUseSessionDerivedDaily =
+    Boolean(filters.usageAgentId) ||
+    filters.selectedSessions.length > 0 ||
+    filters.selectedDays.length > 0 ||
+    filters.selectedHours.length > 0 ||
+    hasQuery;
 
-  // Filter daily chart data if sessions are selected
-  const filteredDaily =
-    filters.selectedSessions.length > 0
-      ? (() => {
-          const selectedEntries = filteredSessions.filter((s) =>
-            filters.selectedSessions.includes(s.key),
-          );
-          const allActivityDates = new Set<string>();
-          for (const entry of selectedEntries) {
-            for (const date of entry.usage?.activityDates ?? []) {
-              allActivityDates.add(date);
-            }
-          }
-          return allActivityDates.size > 0
-            ? data.costDaily.filter((d) => allActivityDates.has(d.date))
-            : data.costDaily;
-        })()
-      : data.costDaily;
+  const filteredDaily = shouldUseSessionDerivedDaily
+    ? activeAggregates.daily.map((day) => {
+        return {
+          date: day.date,
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: day.tokens,
+          totalCost: day.cost,
+          inputCost: 0,
+          outputCost: 0,
+          cacheReadCost: 0,
+          cacheWriteCost: 0,
+          missingCostEntries: 0,
+        };
+      })
+    : data.costDaily;
 
   const insightStats = buildUsageInsightStats(aggregateSessions, displayTotals, activeAggregates);
   const isEmpty = !data.loading && !data.totals && data.sessions.length === 0;
@@ -587,6 +598,27 @@ export function renderUsage(props: UsageProps) {
               <option value="local">${t("usage.filters.timeZoneLocal")}</option>
               <option value="utc">${t("usage.filters.timeZoneUtc")}</option>
             </select>
+            ${agentOptions.length > 0
+              ? html`
+                  <select
+                    class="usage-select"
+                    title=${t("usage.filters.agent")}
+                    aria-label=${t("usage.filters.agent")}
+                    .value=${filters.usageAgentId ?? ""}
+                    @change=${(e: Event) => {
+                      const value = (e.target as HTMLSelectElement).value;
+                      filterActions.onAgentChange(value || undefined);
+                    }}
+                  >
+                    <option value="">${t("usage.filters.defaultAgent")}</option>
+                    ${agentOptions.map(
+                      (id) => html`<option value="${id}" ?selected=${filters.usageAgentId === id}>
+                        ${id}
+                      </option>`,
+                    )}
+                  </select>
+                `
+              : nothing}
             <div class="chart-toggle">
               <button
                 class="btn btn--sm toggle-btn ${filters.scope === "instance" ? "active" : ""}"
