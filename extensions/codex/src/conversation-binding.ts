@@ -679,7 +679,7 @@ function readSessionExecOverrides(params: {
   config?: CodexConversationConfig;
   agentId?: string;
   sessionKey?: string;
-}): { mode?: string; security?: string; ask?: string } | undefined {
+}): { security?: string; ask?: string } | undefined {
   const sessionKey = params.sessionKey?.trim();
   if (!params.config || !sessionKey) {
     return undefined;
@@ -689,11 +689,10 @@ function readSessionExecOverrides(params: {
     store: loadSessionStore(storePath, { skipCache: true }),
     sessionKey,
   }).existing;
-  if (!entry?.execMode && !entry?.execSecurity && !entry?.execAsk) {
+  if (!entry?.execSecurity && !entry?.execAsk) {
     return undefined;
   }
   return {
-    mode: entry.execMode,
     security: entry.execSecurity,
     ask: entry.execAsk,
   };

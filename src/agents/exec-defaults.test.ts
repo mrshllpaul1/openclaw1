@@ -164,28 +164,6 @@ describe("resolveExecDefaults", () => {
     });
   });
 
-  it("ignores stale persisted session exec modes that are no longer valid", () => {
-    expect(
-      resolveExecDefaults({
-        cfg: {
-          tools: {
-            exec: {
-              mode: "auto",
-            },
-          },
-        },
-        sessionEntry: {
-          execMode: "bogus",
-        } as SessionEntry,
-        sandboxAvailable: false,
-      }),
-    ).toMatchObject({
-      mode: "auto",
-      security: "allowlist",
-      ask: "on-miss",
-    });
-  });
-
   it("reports host approval floors after normalized exec modes", () => {
     vi.mocked(execApprovals.loadExecApprovals).mockReturnValue({
       version: 1,

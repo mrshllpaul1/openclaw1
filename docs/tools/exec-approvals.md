@@ -259,13 +259,13 @@ If you want a more conservative setup, tighten OpenClaw exec policy back to
   </Step>
 </Steps>
 
-### Local setup
+### Local shortcut
 
 ```bash
 openclaw exec-policy preset yolo
 ```
 
-That local command updates both:
+That local shortcut updates both:
 
 - Local `tools.exec.host/security/ask`.
 - Local `~/.openclaw/exec-approvals.json` defaults.

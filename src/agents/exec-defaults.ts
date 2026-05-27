@@ -10,7 +10,6 @@ import {
   maxAsk,
   minSecurity,
   normalizeExecAsk,
-  normalizeExecMode,
   normalizeExecSecurity,
   normalizeExecTarget,
   resolveExecApprovalsFromFile,
@@ -62,17 +61,10 @@ function applyExecPolicyLayer(
   return base;
 }
 
-function applySessionExecPolicyLayer(
+function applySessionLegacyExecPolicyLayer(
   base: LayeredExecPolicy,
   sessionEntry?: SessionEntry,
 ): LayeredExecPolicy {
-  const mode = normalizeExecMode(sessionEntry?.execMode);
-  if (mode) {
-    return {
-      mode,
-      ...resolveExecPolicyForMode(mode),
-    };
-  }
   const security = normalizeExecSecurity(sessionEntry?.execSecurity);
   const ask = normalizeExecAsk(sessionEntry?.execAsk);
   if (security !== null || ask !== null) {
@@ -87,6 +79,7 @@ function applySessionExecPolicyLayer(
 function resolveExecConfigState(params: {
   cfg?: OpenClawConfig;
   sessionEntry?: SessionEntry;
+  execOverrides?: ResolvedExecConfig;
   agentId?: string;
   sessionKey?: string;
 }): {
@@ -108,6 +101,7 @@ function resolveExecConfigState(params: {
     ? resolveAgentConfig(cfg, resolvedAgentId)?.tools?.exec
     : undefined;
   const host =
+    params.execOverrides?.host ??
     normalizeExecTarget(params.sessionEntry?.execHost) ??
     (agentExec?.host as ExecTarget | undefined) ??
     (globalExec?.host as ExecTarget | undefined) ??
@@ -140,6 +134,7 @@ function resolveExecSandboxAvailability(params: {
 export function canExecRequestNode(params: {
   cfg?: OpenClawConfig;
   sessionEntry?: SessionEntry;
+  execOverrides?: ResolvedExecConfig;
   agentId?: string;
   sessionKey?: string;
   sandboxAvailable?: boolean;
@@ -205,9 +200,12 @@ export function resolveExecDefaults(params: {
     security: approvalDefaults?.security ?? defaultSecurity,
     ask: approvalDefaults?.ask ?? "off",
   };
-  const layeredPolicy = applySessionExecPolicyLayer(
-    applyExecPolicyLayer(applyExecPolicyLayer(basePolicy, globalExec), agentExec),
-    params.sessionEntry,
+  const layeredPolicy = applyExecPolicyLayer(
+    applySessionLegacyExecPolicyLayer(
+      applyExecPolicyLayer(applyExecPolicyLayer(basePolicy, globalExec), agentExec),
+      params.sessionEntry,
+    ),
+    params.execOverrides,
   );
   const modePolicy = resolveExecModePolicy(layeredPolicy);
   const security =
@@ -228,7 +226,11 @@ export function resolveExecDefaults(params: {
     mode,
     security,
     ask,
-    node: params.sessionEntry?.execNode ?? agentExec?.node ?? globalExec?.node,
+    node:
+      params.execOverrides?.node ??
+      params.sessionEntry?.execNode ??
+      agentExec?.node ??
+      globalExec?.node,
     canRequestNode: isRequestedExecTargetAllowed({
       configuredTarget: host,
       requestedTarget: "node",
