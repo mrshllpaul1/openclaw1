@@ -511,7 +511,12 @@ export function createEventHandlers(context: EventHandlerContext) {
         tui.requestRender();
         return;
       }
-      maybeRefreshHistoryForRun(evt.runId);
+      const hasDisplayableFinal = hasDisplayableFinalEvent(evt);
+      if (hasDisplayableFinal) {
+        forgetLocalRunId?.(evt.runId);
+      } else {
+        maybeRefreshHistoryForRun(evt.runId);
+      }
       const stopReason =
         evt.message && typeof evt.message === "object" && !Array.isArray(evt.message)
           ? typeof (evt.message as Record<string, unknown>).stopReason === "string"
