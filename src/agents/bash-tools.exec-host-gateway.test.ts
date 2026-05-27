@@ -424,26 +424,56 @@ describe("processGatewayAllowlist", () => {
     expect(result.pendingResult?.details.status).toBe("approval-pending");
   });
 
-  it("allows durable exact-command trust to bypass the synchronous allowlist miss", async () => {
+  it("does not use fallback-full when auto-review asks for human approval", async () => {
+    requiresExecApprovalMock.mockReturnValue(true);
     evaluateShellAllowlistMock.mockReturnValue({
       allowlistMatches: [],
-      analysisOk: false,
+      analysisOk: true,
       allowlistSatisfied: false,
-      segments: [{ resolution: null, argv: ["node", "--version"] }],
+      segments: [{ resolution: null, argv: ["echo", "ok"] }],
       segmentAllowlistEntries: [],
     });
-    hasDurableExecApprovalMock.mockReturnValue(true);
-    buildEnforcedShellCommandMock.mockReturnValue({
-      ok: true,
-      command: "node --version",
+    defaultExecAutoReviewerMock.mockResolvedValue({
+      decision: "ask",
+      risk: "medium",
+      rationale: "needs a person",
     });
+    resolveExecHostApprovalContextMock.mockReturnValue({
+      approvals: { allowlist: [], file: { version: 1, agents: {} } },
+      hostSecurity: "allowlist",
+      hostAsk: "on-miss",
+      askFallback: "full",
+    });
+    createExecApprovalDecisionStateMock.mockReturnValue({
+      baseDecision: { timedOut: true },
+      approvedByAsk: true,
+      deniedReason: null,
+    });
+    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue(null);
+    enforceStrictInlineEvalApprovalBoundaryMock.mockImplementation((value) =>
+      value.requiresAutoReviewHumanApproval === true && value.baseDecision.timedOut
+        ? { approvedByAsk: false, deniedReason: "approval-timeout" }
+        : { approvedByAsk: value.approvedByAsk, deniedReason: value.deniedReason },
+    );
 
     const result = await runGatewayAllowlist({
-      command: "node --version",
+      command: "echo ok",
+      ask: "on-miss",
+      autoReview: true,
+      turnSourceChannel: "webchat",
     });
 
-    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
-    expect(result).toEqual({ execCommandOverride: undefined });
+    expect(enforceStrictInlineEvalApprovalBoundaryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requiresAutoReviewHumanApproval: true,
+      }),
+    );
+    expect(result.deniedResult?.details.status).toBe("failed");
+    expect(result.deniedResult?.content[0]).toEqual(
+      expect.objectContaining({
+        text: "Exec denied (gateway id=req-1, approval-timeout): echo ok",
+      }),
+    );
   });
 
   it("requires approval for security audit suppression edits unless yolo mode is active", async () => {
@@ -641,6 +671,28 @@ EOF`,
 
     expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
     expect(result.pendingResult?.details.status).toBe("approval-pending");
+  });
+
+  it("allows durable exact-command trust to bypass the synchronous allowlist miss", async () => {
+    evaluateShellAllowlistMock.mockReturnValue({
+      allowlistMatches: [],
+      analysisOk: false,
+      allowlistSatisfied: false,
+      segments: [{ resolution: null, argv: ["node", "--version"] }],
+      segmentAllowlistEntries: [],
+    });
+    hasDurableExecApprovalMock.mockReturnValue(true);
+    buildEnforcedShellCommandMock.mockReturnValue({
+      ok: true,
+      command: "node --version",
+    });
+
+    const result = await runGatewayAllowlist({
+      command: "node --version",
+    });
+
+    expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    expect(result).toEqual({ execCommandOverride: undefined });
   });
 
   it("keeps denying allowlist misses when durable trust does not match", async () => {

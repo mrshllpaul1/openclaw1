@@ -509,7 +509,6 @@ export async function processGatewayAllowlist(
       "Warning: security audit suppression changes require explicit approval unless exec is running in yolo mode.",
     );
   }
-
   if (requiresAsk) {
     const [autoReviewSegment] = allowlistEval.segments;
     const autoReviewArgv =
@@ -527,6 +526,7 @@ export async function processGatewayAllowlist(
       !requiresHeredocApproval &&
       !requiresInlineEvalApproval &&
       !requiresSecurityAuditSuppressionApproval;
+    let autoReviewRequiresHumanApproval = false;
     if (canAutoReviewApprovalMiss) {
       const reviewer = params.autoReviewer ?? defaultExecAutoReviewer;
       const decision = await reviewer({
@@ -565,6 +565,7 @@ export async function processGatewayAllowlist(
       params.warnings.push(
         `Exec auto-review deferred to human approval (risk=${decision.risk}): ${decision.rationale}`,
       );
+      autoReviewRequiresHumanApproval = true;
     }
 
     const requestArgs = buildDefaultExecApprovalRequestArgs({
@@ -624,6 +625,7 @@ export async function processGatewayAllowlist(
         approvedByAsk,
         deniedReason,
         requiresInlineEvalApproval,
+        requiresAutoReviewHumanApproval: autoReviewRequiresHumanApproval,
       });
 
       if (strictInlineEvalDecision.deniedReason || !strictInlineEvalDecision.approvedByAsk) {
@@ -708,6 +710,7 @@ export async function processGatewayAllowlist(
         approvedByAsk,
         deniedReason,
         requiresInlineEvalApproval,
+        requiresAutoReviewHumanApproval: autoReviewRequiresHumanApproval,
       }));
 
       if (

@@ -248,7 +248,7 @@ describe("codex conversation binding", () => {
     expect(data.agentDir).toBe(agentDir);
   });
 
-  it("applies configured auto exec mode policy when binding a new app-server thread", async () => {
+  it("allows binding when configured exec auto mode can use Codex auto-review", async () => {
     const sessionFile = path.join(tempDir, "session.jsonl");
     const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
     sharedClientMocks.getSharedCodexAppServerClient.mockResolvedValue({
@@ -272,17 +272,16 @@ describe("codex conversation binding", () => {
       sessionFile,
       workspaceDir: tempDir,
       model: "gpt-5.4-mini",
-      approvalPolicy: "never",
-      sandbox: "danger-full-access",
     });
 
+    expect(requests).toHaveLength(1);
     expect(requests[0]?.method).toBe("thread/start");
     expect(requests[0]?.params.approvalPolicy).toBe("on-request");
     expect(requests[0]?.params.approvalsReviewer).toBe("auto_review");
     expect(requests[0]?.params.sandbox).toBe("workspace-write");
   });
 
-  it("rejects binding when configured exec mode needs unrouted user approvals", async () => {
+  it("rejects binding when configured exec ask mode needs unrouted user approvals", async () => {
     const sessionFile = path.join(tempDir, "session.jsonl");
     const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
     sharedClientMocks.getSharedCodexAppServerClient.mockResolvedValue({
@@ -701,7 +700,7 @@ describe("codex conversation binding", () => {
     expect(savedBinding).not.toHaveProperty("modelProvider");
   });
 
-  it("uses current exec policy instead of stale binding policy during missing thread recovery", async () => {
+  it("does not silently decline auto-mode approvals during missing thread recovery", async () => {
     const sessionFile = path.join(tempDir, "session.jsonl");
     await fs.writeFile(
       `${sessionFile}.codex-app-server.json`,
@@ -793,12 +792,16 @@ describe("codex conversation binding", () => {
     );
 
     expect(result).toEqual({ handled: true, reply: { text: "Recovered" } });
-    expect(requests[1]?.method).toBe("thread/start");
+    expect(requests.map((request) => request.method)).toEqual([
+      "turn/start",
+      "thread/start",
+      "turn/start",
+    ]);
     expect(requests[1]?.params.approvalPolicy).toBe("on-request");
     expect(requests[1]?.params.approvalsReviewer).toBe("auto_review");
     expect(requests[1]?.params.sandbox).toBe("workspace-write");
-    expect(requests[2]?.method).toBe("turn/start");
     expect(requests[2]?.params.approvalPolicy).toBe("on-request");
+    expect(requests[2]?.params.approvalsReviewer).toBe("auto_review");
   });
 
   it("creates a fresh thread when recovery finds the binding already cleared", async () => {

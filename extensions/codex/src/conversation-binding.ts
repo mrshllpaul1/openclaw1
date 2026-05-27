@@ -600,10 +600,13 @@ function assertNativeConversationApprovalPolicySupported(params: {
   execPolicy?: OpenClawExecPolicyForCodexAppServer;
   runtime: ReturnType<typeof resolveCodexAppServerRuntimeOptions>;
 }): void {
+  const appServerCanReviewApprovals =
+    params.runtime.approvalsReviewer === "auto_review" ||
+    params.runtime.approvalsReviewer === "guardian_subagent";
   if (
     params.execPolicy?.touched === true &&
     params.runtime.approvalPolicy !== "never" &&
-    params.runtime.approvalsReviewer === "user"
+    !appServerCanReviewApprovals
   ) {
     throw new Error(NATIVE_CONVERSATION_INTERACTIVE_APPROVALS_UNAVAILABLE);
   }
