@@ -88,6 +88,10 @@ function requireContentItem(
   return requireRecord(content[index], `content item ${index}`);
 }
 
+function wrappedPluginSystemContext(text: string): string {
+  return `---\n\nOpenClaw plugin-injected system context. This block is not workspace file content.\n\n${text}\n\n---`;
+}
+
 function expectSingleTextContent(
   content: Array<{ type?: string; text?: string }> | unknown[],
   textFragment: string,
@@ -613,8 +617,12 @@ describe("resolvePromptBuildHookResult", () => {
 
     expect(result.prependContext).toBe("prompt context\n\nlegacy context");
     expect(result.appendContext).toBe("prompt append context\n\nlegacy append context");
-    expect(result.prependSystemContext).toBe("prompt prepend\n\nlegacy prepend");
-    expect(result.appendSystemContext).toBe("prompt append\n\nlegacy append");
+    expect(result.prependSystemContext).toBe(
+      `${wrappedPluginSystemContext("prompt prepend")}\n\n${wrappedPluginSystemContext("legacy prepend")}`,
+    );
+    expect(result.appendSystemContext).toBe(
+      `${wrappedPluginSystemContext("prompt append")}\n\n${wrappedPluginSystemContext("legacy append")}`,
+    );
   });
 
   it("applies heartbeat prompt contributions only during heartbeat turns", async () => {
@@ -664,29 +672,33 @@ describe("composeSystemPromptWithHookContext", () => {
     expect(
       composeSystemPromptWithHookContext({
         baseSystemPrompt: "  base system  ",
-        prependSystemContext: "  prepend  ",
-        appendSystemContext: "  append  ",
+        prependSystemContext: wrappedPluginSystemContext("  prepend  "),
+        appendSystemContext: wrappedPluginSystemContext("  append  "),
       }),
-    ).toBe("prepend\n\nbase system\n\nappend");
+    ).toBe(
+      `${wrappedPluginSystemContext("prepend")}\n\nbase system\n\n${wrappedPluginSystemContext("append")}`,
+    );
   });
 
   it("normalizes hook system context line endings and trailing whitespace", () => {
     expect(
       composeSystemPromptWithHookContext({
         baseSystemPrompt: "  base system  ",
-        prependSystemContext: "  prepend line  \r\nsecond line\t\r\n",
-        appendSystemContext: "  append  \t\r\n",
+        prependSystemContext: wrappedPluginSystemContext("  prepend line  \r\nsecond line\t\r\n"),
+        appendSystemContext: wrappedPluginSystemContext("  append  \t\r\n"),
       }),
-    ).toBe("prepend line\nsecond line\n\nbase system\n\nappend");
+    ).toBe(
+      `${wrappedPluginSystemContext("prepend line\nsecond line")}\n\nbase system\n\n${wrappedPluginSystemContext("append")}`,
+    );
   });
 
   it("avoids blank separators when base system prompt is empty", () => {
     expect(
       composeSystemPromptWithHookContext({
         baseSystemPrompt: "   ",
-        appendSystemContext: "  append only  ",
+        appendSystemContext: wrappedPluginSystemContext("  append only  "),
       }),
-    ).toBe("append only");
+    ).toBe(wrappedPluginSystemContext("append only"));
   });
 
   it("keeps bootstrap truncation notices in the system prompt instead of the user prompt", () => {
