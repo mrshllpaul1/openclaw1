@@ -12,7 +12,15 @@ import { createSubsystemLogger } from "../logging/subsystem.js";
 import { DEFAULT_CONTEXT_TOKENS } from "./defaults.js";
 import { isTimeoutError } from "./failover-error.js";
 
+const COMPACTION_CIRCUIT_BREAKER_THRESHOLD = 2;
+
 type PartialSummaryError = Error & { partialSummary?: string };
+
+export type FallbackSummaryResult = {
+  text: string;
+  isGenericFallback: boolean;
+};
+
 import { stripRuntimeContextCustomMessages } from "./internal-runtime-context.js";
 import { repairToolUseResultPairing, stripToolResultDetails } from "./session-transcript-repair.js";
 import { extractToolCallsFromAssistant, extractToolResultId } from "./tool-call-id.js";
@@ -441,17 +449,21 @@ export async function summarizeWithFallback(params: {
   customInstructions?: string;
   summarizationInstructions?: CompactionSummarizationInstructions;
   previousSummary?: string;
-}): Promise<string> {
+}): Promise<FallbackSummaryResult> {
   const { messages, contextWindow } = params;
 
   if (messages.length === 0) {
-    return params.previousSummary ?? DEFAULT_SUMMARY_FALLBACK;
+    return {
+      text: params.previousSummary ?? DEFAULT_SUMMARY_FALLBACK,
+      isGenericFallback: false,
+    };
   }
 
   // Try full summarization first
   let partialSummaryFallback: string | undefined;
   try {
-    return await summarizeChunks(params);
+    const summary = await summarizeChunks(params);
+    return { text: summary, isGenericFallback: false };
   } catch (fullError) {
     log.warn(`Full summarization failed: ${formatErrorMessage(fullError)}`);
     partialSummaryFallback = (fullError as PartialSummaryError).partialSummary;
@@ -482,7 +494,7 @@ export async function summarizeWithFallback(params: {
         messages: smallMessages,
       });
       const notes = oversizedNotes.length > 0 ? `\n\n${oversizedNotes.join("\n")}` : "";
-      return partialSummary + notes;
+      return { text: partialSummary + notes, isGenericFallback: false };
     } catch (partialError) {
       log.warn(`Partial summarization also failed: ${formatErrorMessage(partialError)}`);
       // Prefer the oversized retry's partial summary over the full attempt's,
@@ -498,12 +510,14 @@ export async function summarizeWithFallback(params: {
 
   // Final fallback: use best available partial summary, otherwise generic note
   if (partialSummaryFallback) {
-    return partialSummaryFallback;
+    return { text: partialSummaryFallback, isGenericFallback: false };
   }
-  return (
-    `Context contained ${messages.length} messages (${oversizedNotes.length} oversized). ` +
-    `Summary unavailable due to size limits.`
-  );
+  return {
+    text:
+      `Context contained ${messages.length} messages (${oversizedNotes.length} oversized). ` +
+      `Summary unavailable due to size limits.`,
+    isGenericFallback: true,
+  };
 }
 
 export async function summarizeInStages(params: {
@@ -531,23 +545,48 @@ export async function summarizeInStages(params: {
   const totalTokens = estimateMessagesTokens(messages);
 
   if (parts <= 1 || messages.length < minMessagesForSplit || totalTokens <= params.maxChunkTokens) {
-    return summarizeWithFallback(params);
+    const result = await summarizeWithFallback(params);
+    return result.text;
   }
 
   const splits = splitMessagesByTokenShare(messages, parts).filter((chunk) => chunk.length > 0);
   if (splits.length <= 1) {
-    return summarizeWithFallback(params);
+    const result = await summarizeWithFallback(params);
+    return result.text;
   }
 
   const partialSummaries: string[] = [];
+  let consecutiveFallbackSplits = 0;
+  let circuitBreakerOpened = false;
+
   for (const chunk of splits) {
-    partialSummaries.push(
-      await summarizeWithFallback({
-        ...params,
-        messages: chunk,
-        previousSummary: undefined,
-      }),
-    );
+    const result = await summarizeWithFallback({
+      ...params,
+      messages: chunk,
+      previousSummary: undefined,
+    });
+
+    if (result.isGenericFallback) {
+      consecutiveFallbackSplits += 1;
+    } else {
+      consecutiveFallbackSplits = 0;
+    }
+
+    partialSummaries.push(result.text);
+
+    if (consecutiveFallbackSplits >= COMPACTION_CIRCUIT_BREAKER_THRESHOLD) {
+      log.warn("compaction circuit breaker triggered in summarizeInStages", {
+        consecutiveFallbackSplits,
+        completedSplits: partialSummaries.length,
+        totalSplits: splits.length,
+      });
+      circuitBreakerOpened = true;
+      break;
+    }
+  }
+
+  if (circuitBreakerOpened) {
+    return partialSummaries.join("\n\n");
   }
 
   if (partialSummaries.length === 1) {
@@ -565,11 +604,12 @@ export async function summarizeInStages(params: {
     ? `${MERGE_SUMMARIES_INSTRUCTIONS}\n\n${custom}`
     : MERGE_SUMMARIES_INSTRUCTIONS;
 
-  return summarizeWithFallback({
+  const mergeResult = await summarizeWithFallback({
     ...params,
     messages: summaryMessages,
     customInstructions: mergeInstructions,
   });
+  return mergeResult.text;
 }
 
 export function pruneHistoryForContextShare(params: {
@@ -661,12 +701,13 @@ export async function summarizeForHandoff(params: {
   // Use a hard cap of 4000 tokens for the handoff summary as per plan
   const handoffMaxTokens = 4000;
 
-  return summarizeWithFallback({
+  const result = await summarizeWithFallback({
     ...params,
     reserveTokens: SUMMARIZATION_OVERHEAD_TOKENS,
     maxChunkTokens: Math.min(params.maxChunkTokens, handoffMaxTokens),
     customInstructions: handoffInstructions,
   });
+  return result.text;
 }
 
 export function resolveContextWindowTokens(model?: ExtensionContext["model"]): number {

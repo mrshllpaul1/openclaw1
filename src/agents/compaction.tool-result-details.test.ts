@@ -71,7 +71,7 @@ describe("compaction toolResult details stripping", () => {
       contextWindow: 10000,
     });
 
-    expect(summary).toBe("summary");
+    expect(summary.text).toBe("summary");
     expect(piCodingAgentMocks.generateSummary).toHaveBeenCalledTimes(1);
 
     const chunk = (
