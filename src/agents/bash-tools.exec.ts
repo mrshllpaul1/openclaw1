@@ -1425,14 +1425,6 @@ export function createExecTool(
         security: configuredSecurity,
         ask: defaults?.ask ?? "off",
       });
-      if (
-        host === "sandbox" &&
-        (defaults?.mode === "allowlist" || defaults?.mode === "ask" || defaults?.mode === "auto")
-      ) {
-        throw new Error(
-          `exec denied: host=sandbox does not support tools.exec.mode=${defaults.mode}`,
-        );
-      }
       const approvalPolicy =
         host === "sandbox"
           ? undefined

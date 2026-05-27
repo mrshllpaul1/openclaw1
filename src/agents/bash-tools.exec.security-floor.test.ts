@@ -176,9 +176,9 @@ describe("exec security floor", () => {
     expect(buildExecSpec).not.toHaveBeenCalled();
   });
 
-  it("rejects approval-backed normalized modes for sandbox execution", async () => {
+  it("lets normalized auto mode run implicit sandbox execution", async () => {
     const buildExecSpec = vi.fn(async () => ({
-      argv: ["/bin/sh", "-lc", "printf leaked"],
+      argv: ["/bin/sh", "-lc", "printf sandbox-auto-ok"],
       env: process.env,
       stdinMode: "pipe-closed" as const,
     }));
@@ -193,12 +193,14 @@ describe("exec security floor", () => {
       },
     });
 
-    await expect(
-      tool.execute("call-mode-auto-sandbox", {
-        command: "echo blocked",
-      }),
-    ).rejects.toThrow("host=sandbox does not support tools.exec.mode=auto");
-    expect(buildExecSpec).not.toHaveBeenCalled();
+    const result = await tool.execute("call-mode-auto-sandbox", {
+      command: "echo sandbox-auto-ok",
+    });
+
+    expect(buildExecSpec).toHaveBeenCalledTimes(1);
+    expect(result.content[0]?.type).toBe("text");
+    const text = (result.content[0] as { text?: string }).text ?? "";
+    expect(text).toContain("sandbox-auto-ok");
   });
 
   it("intersects normalized gateway auto mode with host approval deny defaults", async () => {
