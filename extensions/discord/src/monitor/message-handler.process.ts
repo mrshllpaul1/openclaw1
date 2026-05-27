@@ -102,6 +102,23 @@ function formatDiscordReplyDeliveryFailure(params: {
   return `discord ${params.kind} reply failed (${context}): ${String(params.err)}`;
 }
 
+type DiscordReplySkipReason = "aborted before delivery" | "reasoning payload";
+
+export function formatDiscordReplySkip(params: {
+  kind: "tool" | "block" | "final";
+  reason: DiscordReplySkipReason;
+  target: string;
+  sessionKey?: string;
+}) {
+  const context = [
+    `target=${params.target}`,
+    params.sessionKey ? `session=${params.sessionKey}` : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return `discord ${params.kind} reply skipped (${params.reason}): ${context}`;
+}
+
 type DiscordMessageProcessObserver = {
   onFinalReplyStart?: () => void;
   onFinalReplyDelivered?: () => void;
@@ -527,6 +544,7 @@ async function processDiscordMessageInner(
       return;
     }
     finalReplyStartNotified = true;
+    draftPreview.markFinalReplyStarted();
     observer?.onFinalReplyStart?.();
   };
 
@@ -536,12 +554,33 @@ async function processDiscordMessageInner(
       humanDelay: resolveHumanDelayConfig(cfg, route.agentId),
       deliver: async (payload: ReplyPayload, info) => {
         if (isProcessAborted(abortSignal)) {
+          // Surface so operators don't chase missing replies when an abort
+          // drops a model-produced text payload (see PR for the incident).
+          logVerbose(
+            formatDiscordReplySkip({
+              kind: info.kind,
+              reason: "aborted before delivery",
+              target: deliverTarget,
+              sessionKey: ctxPayload.SessionKey,
+            }),
+          );
           return;
         }
         const isFinal = info.kind === "final";
         if (payload.isReasoning) {
           // Reasoning/thinking payloads should not be delivered to Discord.
+          logVerbose(
+            formatDiscordReplySkip({
+              kind: info.kind,
+              reason: "reasoning payload",
+              target: deliverTarget,
+              sessionKey: ctxPayload.SessionKey,
+            }),
+          );
           return;
+        }
+        if (isFinal) {
+          draftPreview.markFinalReplyStarted();
         }
         const finalText =
           isFinal && typeof payload.text === "string"
@@ -559,11 +598,12 @@ async function processDiscordMessageInner(
             return;
           }
         }
-        if (
+        const shouldFinalizeDraftPreview =
           draftStream &&
           isFinal &&
-          (!draftPreview.isProgressMode || draftPreview.hasProgressDraftStarted)
-        ) {
+          (!draftPreview.isProgressMode || draftPreview.hasProgressDraftStarted) &&
+          !payload.isError;
+        if (shouldFinalizeDraftPreview) {
           const reply = resolveSendableOutboundReplyParts(effectivePayload);
           const hasMedia = reply.hasMedia;
           const ttsSupplement = getReplyPayloadTtsSupplement(effectivePayload);
@@ -703,6 +743,16 @@ async function processDiscordMessageInner(
           }
         }
         if (isProcessAborted(abortSignal)) {
+          // Mirror the entry-point abort log so a mid-deliver abort (after
+          // the preview path bowed out) does not silently drop the reply.
+          logVerbose(
+            formatDiscordReplySkip({
+              kind: info.kind,
+              reason: "aborted before delivery",
+              target: deliverTarget,
+              sessionKey: ctxPayload.SessionKey,
+            }),
+          );
           return;
         }
 
@@ -730,12 +780,13 @@ async function processDiscordMessageInner(
           kind: info.kind,
         });
         replyReference.markSent();
-        if (isFinal) {
+        if (isFinal && payload.isError !== true) {
+          draftPreview.markFinalReplyDelivered();
           observer?.onFinalReplyDelivered?.();
         }
       },
       onError: (err, info) => {
-        runtime.error?.(
+        runtime.error(
           danger(
             formatDiscordReplyDeliveryFailure({
               kind: info.kind,
