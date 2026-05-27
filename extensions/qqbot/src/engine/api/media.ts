@@ -12,6 +12,7 @@
  */
 
 import * as fs from "node:fs";
+import { resolvePinnedHostnameWithPolicy } from "openclaw/plugin-sdk/ssrf-runtime";
 import {
   MediaFileType,
   type ChatScope,
@@ -48,6 +49,24 @@ interface MediaApiConfig {
   uploadCache?: UploadCacheAdapter;
   /** File name sanitizer. */
   sanitizeFileName?: SanitizeFileNameFn;
+}
+
+async function assertDirectUploadUrlAllowed(url: string): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("Direct-upload media URL must be a valid URL");
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Direct-upload media URL must use HTTP or HTTPS");
+  }
+
+  // urlDirectUpload is documented as public-URL support. Use the generic
+  // SSRF guard here; the QQ/Tencent host allowlist belongs to fallback downloads.
+  await resolvePinnedHostnameWithPolicy(parsed.hostname);
+  return parsed.toString();
 }
 
 /**
@@ -144,9 +163,9 @@ export class MediaApi {
       file_type: fileType,
       srv_send_msg: opts.srvSendMsg ?? false,
     };
-    if (opts.url) {
-      body.url = opts.url;
-    } else if (fileData) {
+    if (opts.url !== undefined) {
+      body.url = await assertDirectUploadUrlAllowed(opts.url);
+    } else if (fileData !== undefined) {
       body.file_data = fileData;
     }
     if (fileType === MediaFileType.FILE && opts.fileName) {
