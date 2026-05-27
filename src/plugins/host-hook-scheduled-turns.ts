@@ -9,6 +9,9 @@ import {
   registerPluginSessionSchedulerJob,
 } from "./host-hook-runtime.js";
 import type {
+  PluginSessionContinuationLeaseClearParams,
+  PluginSessionContinuationLeaseParams,
+  PluginSessionContinuationLeaseResult,
   PluginSessionSchedulerJobHandle,
   PluginSessionTurnScheduleParams,
   PluginSessionTurnUnscheduleByTagParams,
@@ -16,10 +19,13 @@ import type {
 } from "./host-hooks.js";
 import type { PluginOrigin } from "./plugin-origin.types.js";
 import type { PluginRegistry } from "./registry-types.js";
+import { normalizePluginToolContractNames } from "./tool-contracts.js";
 
 const log = createSubsystemLogger("plugins/host-scheduled-turns");
 const PLUGIN_CRON_NAME_PREFIX = "plugin:";
 const PLUGIN_CRON_TAG_MARKER = ":tag:";
+const CONTINUATION_LEASE_TAG_PREFIX = "continuation-lease-";
+const CONTINUATION_LEASE_KEY_RE = /^[A-Za-z0-9._-]{1,80}$/u;
 
 type ResolvedSessionTurnSchedule =
   | {
@@ -74,6 +80,83 @@ function resolveSessionEventDeliveryMode(deliveryMode: unknown): "none" | "annou
     return deliveryMode;
   }
   return undefined;
+}
+
+function resolveSessionDeliveryTarget(
+  sessionKey: string,
+): { channel: string; to: string; accountId?: string; threadId?: string } | undefined {
+  const suffixMatch = /:(?:thread|topic):([^:]+)$/u.exec(sessionKey);
+  const baseSessionKey =
+    suffixMatch?.index === undefined ? sessionKey : sessionKey.slice(0, suffixMatch.index);
+  const threadId = normalizeOptionalString(suffixMatch?.[1]);
+  const match = /^agent:[^:]+:(.+)$/u.exec(baseSessionKey);
+  if (!match?.[1]) {
+    return undefined;
+  }
+  const parts = match[1].split(":");
+  const channel = normalizeOptionalString(parts[0]);
+  if (!channel) {
+    return undefined;
+  }
+
+  const directKinds = new Set(["direct", "dm", "user"]);
+  const channelKinds = new Set(["channel", "group"]);
+  const findTarget = () => {
+    for (let index = 1; index < parts.length; index += 1) {
+      const part = parts[index];
+      if (directKinds.has(part) || channelKinds.has(part)) {
+        return { index, kind: part, id: normalizeOptionalString(parts.slice(index + 1).join(":")) };
+      }
+      const legacyDiscordChannel = /^channel-(.+)$/u.exec(part);
+      if (legacyDiscordChannel?.[1]) {
+        return { index, kind: "channel", id: normalizeOptionalString(legacyDiscordChannel[1]) };
+      }
+      const legacyDiscordDirect = /^(?:direct|dm|user)-(.+)$/u.exec(part);
+      if (legacyDiscordDirect?.[1]) {
+        return { index, kind: "direct", id: normalizeOptionalString(legacyDiscordDirect[1]) };
+      }
+    }
+    if (channel !== "discord" && parts.length > 1) {
+      return { index: 1, kind: "direct", id: normalizeOptionalString(parts.slice(1).join(":")) };
+    }
+    return undefined;
+  };
+
+  const target = findTarget();
+  if (!target?.id) {
+    return undefined;
+  }
+  const hasGuildQualifier =
+    target.index >= 2 &&
+    (parts[target.index - 2] === "guild" || parts[target.index - 1].startsWith("guild-"));
+  const accountId =
+    target.index === 2 && !hasGuildQualifier
+      ? normalizeOptionalString(parts[1])
+      : target.index === 4 && parts[2] === "guild"
+        ? normalizeOptionalString(parts[1])
+        : undefined;
+  const outboundKind = directKinds.has(target.kind) ? "user" : "channel";
+  const to =
+    channel === "discord"
+      ? `${outboundKind}:${target.id}`
+      : channelKinds.has(target.kind)
+        ? `${target.kind}:${target.id}`
+        : target.id;
+  return {
+    channel,
+    to,
+    ...(accountId ? { accountId } : {}),
+    ...(threadId ? { threadId } : {}),
+  };
+}
+
+function resolvePluginSessionTurnToolsAllow(params: {
+  pluginId: string;
+  ownerRegistry?: PluginRegistry;
+}): string[] | undefined {
+  const plugin = params.ownerRegistry?.plugins.find((record) => record.id === params.pluginId);
+  const pluginTools = normalizePluginToolContractNames(plugin?.contracts);
+  return pluginTools.length > 0 ? ["*", ...pluginTools] : undefined;
 }
 
 function formatScheduleLogContext(params: {
@@ -135,6 +218,14 @@ function resolvePluginSessionTurnTag(value: unknown): {
     return { invalid: true };
   }
   return { tag, invalid: false };
+}
+
+function resolveContinuationLeaseTag(value: unknown): string | undefined {
+  const leaseKey = normalizeOptionalString(value);
+  if (!leaseKey || !CONTINUATION_LEASE_KEY_RE.test(leaseKey)) {
+    return undefined;
+  }
+  return `${CONTINUATION_LEASE_TAG_PREFIX}${leaseKey}`;
 }
 
 export function buildPluginSchedulerCronName(params: {
@@ -272,9 +363,26 @@ export async function schedulePluginSessionTurn(params: {
     ...(tag !== undefined ? { tag } : {}),
     ...(scheduleName ? { uniqueId: scheduleName } : {}),
   });
+  const deliveryTarget =
+    cronDeliveryMode === "announce" ? resolveSessionDeliveryTarget(sessionKey) : undefined;
+  if (rawDeliveryMode === "announce" && !deliveryTarget) {
+    log.warn(
+      `plugin session turn scheduling failed (${formatScheduleLogContext({
+        pluginId: params.pluginId,
+        sessionKey,
+        ...(scheduleName ? { name: scheduleName } : {}),
+      })}): announce delivery target unavailable`,
+    );
+    return undefined;
+  }
+  const toolsAllow = resolvePluginSessionTurnToolsAllow({
+    pluginId: params.pluginId,
+    ownerRegistry: params.ownerRegistry,
+  });
   const cronPayload: CronJobCreate["payload"] = {
     kind: "agentTurn",
     message,
+    ...(toolsAllow ? { toolsAllow } : {}),
   };
   let result: Awaited<ReturnType<CronServiceContract["add"]>>;
   try {
@@ -289,7 +397,7 @@ export async function schedulePluginSessionTurn(params: {
       wakeMode: "now",
       delivery: {
         mode: cronDeliveryMode,
-        ...(cronDeliveryMode === "announce" ? { channel: "last" } : {}),
+        ...(cronDeliveryMode === "announce" ? (deliveryTarget ?? { channel: "last" }) : {}),
       },
     });
   } catch (error) {
@@ -412,4 +520,85 @@ export async function unschedulePluginSessionTurnsByTag(params: {
     }
   }
   return { removed, failed };
+}
+
+export async function requestPluginSessionContinuationLease(params: {
+  pluginId: string;
+  pluginName?: string;
+  origin?: PluginOrigin;
+  request: PluginSessionContinuationLeaseParams;
+  shouldCommit?: () => boolean;
+  cron?: CronServiceContract;
+  ownerRegistry?: PluginRegistry;
+}): Promise<PluginSessionContinuationLeaseResult> {
+  if (params.origin !== "bundled") {
+    return { scheduled: false, reason: "plugin_not_loaded" };
+  }
+  const sessionKey = normalizeOptionalString(params.request.session.sessionKey);
+  const message = normalizeOptionalString(params.request.message);
+  const tag = resolveContinuationLeaseTag(params.request.leaseKey);
+  if (
+    !sessionKey ||
+    !message ||
+    !tag ||
+    !Number.isFinite(params.request.delayMs) ||
+    params.request.delayMs < 0
+  ) {
+    return { scheduled: false, reason: "invalid_request" };
+  }
+  if (!params.cron) {
+    log.warn("plugin session continuation lease failed: cron service unavailable");
+    return { scheduled: false, reason: "scheduler_unavailable" };
+  }
+  if (params.shouldCommit && !params.shouldCommit()) {
+    return { scheduled: false, reason: "plugin_not_loaded" };
+  }
+  const replaced = await unschedulePluginSessionTurnsByTag({
+    pluginId: params.pluginId,
+    origin: params.origin,
+    cron: params.cron,
+    request: { sessionKey, tag },
+  });
+  if (replaced.failed > 0) {
+    return { scheduled: false, reason: "scheduler_unavailable", replaced };
+  }
+  const handle = await schedulePluginSessionTurn({
+    pluginId: params.pluginId,
+    pluginName: params.pluginName,
+    origin: params.origin,
+    cron: params.cron,
+    ownerRegistry: params.ownerRegistry,
+    shouldCommit: params.shouldCommit,
+    schedule: {
+      sessionKey,
+      message,
+      delayMs: params.request.delayMs,
+      deleteAfterRun: true,
+      tag,
+      deliveryMode: params.request.deliveryMode ?? "none",
+    },
+  });
+  if (!handle) {
+    return { scheduled: false, reason: "scheduler_unavailable", replaced };
+  }
+  return { scheduled: true, handle, replaced };
+}
+
+export async function clearPluginSessionContinuationLease(params: {
+  pluginId: string;
+  origin?: PluginOrigin;
+  cron?: CronServiceContract;
+  request: PluginSessionContinuationLeaseClearParams;
+}): Promise<PluginSessionTurnUnscheduleByTagResult> {
+  const sessionKey = normalizeOptionalString(params.request.session.sessionKey);
+  const tag = resolveContinuationLeaseTag(params.request.leaseKey);
+  if (!sessionKey || !tag) {
+    return { removed: 0, failed: 0 };
+  }
+  return await unschedulePluginSessionTurnsByTag({
+    pluginId: params.pluginId,
+    origin: params.origin,
+    cron: params.cron,
+    request: { sessionKey, tag },
+  });
 }

@@ -512,6 +512,10 @@
     "target": "推断式跟进承诺"
   },
   {
+    "source": "Goals",
+    "target": "目标"
+  },
+  {
     "source": "Heartbeat",
     "target": "Heartbeat"
   },
@@ -910,6 +914,18 @@
   {
     "source": "Automation",
     "target": "自动化"
+  },
+  {
+    "source": "Automation and tasks",
+    "target": "自动化与任务"
+  },
+  {
+    "source": "Command queue",
+    "target": "命令队列"
+  },
+  {
+    "source": "Slash commands",
+    "target": "斜杠命令"
   },
   {
     "source": "Tools, skills, and plugins",

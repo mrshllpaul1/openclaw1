@@ -18,6 +18,8 @@ import {
 } from "../host-hook-runtime.js";
 import {
   buildPluginSchedulerCronName,
+  clearPluginSessionContinuationLease,
+  requestPluginSessionContinuationLease,
   schedulePluginSessionTurn,
   unschedulePluginSessionTurnsByTag,
 } from "../host-hook-scheduled-turns.js";
@@ -182,6 +184,39 @@ async function unscheduleWorkflowTurnsByTag(
   });
 }
 
+async function requestWorkflowContinuationLease(
+  request: Partial<Parameters<typeof requestPluginSessionContinuationLease>[0]["request"]> = {},
+) {
+  return await requestPluginSessionContinuationLease({
+    pluginId: WORKFLOW_PLUGIN_ID,
+    pluginName: "Workflow Plugin",
+    origin: "bundled",
+    cron,
+    request: {
+      session: { sessionKey: MAIN_SESSION_KEY },
+      leaseKey: "goal-active",
+      message: "continue the active goal",
+      delayMs: 1_000,
+      ...request,
+    },
+  });
+}
+
+async function clearWorkflowContinuationLease(
+  request: Partial<Parameters<typeof clearPluginSessionContinuationLease>[0]["request"]> = {},
+) {
+  return await clearPluginSessionContinuationLease({
+    pluginId: WORKFLOW_PLUGIN_ID,
+    origin: "bundled",
+    cron,
+    request: {
+      session: { sessionKey: MAIN_SESSION_KEY },
+      leaseKey: "goal-active",
+      ...request,
+    },
+  });
+}
+
 describe("plugin scheduled turns", () => {
   beforeEach(() => {
     workflowMocks.cronAdd.mockReset();
@@ -231,7 +266,7 @@ describe("plugin scheduled turns", () => {
       schedule: {
         tag: "nudge",
         name: "custom-nudge-name",
-        deliveryMode: "announce",
+        deliveryMode: "none",
       },
     });
 
@@ -245,7 +280,7 @@ describe("plugin scheduled turns", () => {
     expect(job.name).toBe("plugin:workflow-plugin:tag:nudge:agent:main:main:custom-nudge-name");
     expect(job.sessionTarget).toBe("session:agent:main:main");
     expect(job.deleteAfterRun).toBe(true);
-    expect(job.delivery).toEqual({ mode: "announce", channel: "last" });
+    expect(job.delivery).toEqual({ mode: "none" });
     expect(job.payload).toEqual({ kind: "agentTurn", message: "wake" });
     expect(listPluginSessionSchedulerJobs(WORKFLOW_PLUGIN_ID)).toHaveLength(1);
   });
@@ -280,6 +315,183 @@ describe("plugin scheduled turns", () => {
       },
     });
     expectSessionTurnHandle(handle, "cron-compatible-job");
+  });
+
+  it("pins announce delivery to the originating channel when the session key encodes one", async () => {
+    workflowMocks.cronAdd.mockResolvedValueOnce(makeCronJob({ id: "discord-channel-job" }));
+
+    await expect(
+      scheduleWorkflowTurn({
+        schedule: {
+          sessionKey: "agent:main:discord:channel:1508508152348414034",
+          deliveryMode: "announce",
+        },
+      }),
+    ).resolves.toMatchObject({
+      id: "discord-channel-job",
+      sessionKey: "agent:main:discord:channel:1508508152348414034",
+    });
+
+    expect(getCronAddBody().delivery).toEqual({
+      mode: "announce",
+      channel: "discord",
+      to: "channel:1508508152348414034",
+    });
+  });
+
+  it("pins announce delivery to Discord direct and threaded session targets", async () => {
+    workflowMocks.cronAdd
+      .mockResolvedValueOnce(makeCronJob({ id: "discord-direct-job" }))
+      .mockResolvedValueOnce(makeCronJob({ id: "discord-thread-job" }));
+
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:discord:direct:353960930519810058",
+        deliveryMode: "announce",
+      },
+    });
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:discord:channel:1508508152348414034:thread:1508570817242468523",
+        deliveryMode: "announce",
+      },
+    });
+
+    expect(
+      workflowMocks.cronAdd.mock.calls.map(([body]) => (body as CronJobCreate).delivery),
+    ).toEqual([
+      {
+        mode: "announce",
+        channel: "discord",
+        to: "user:353960930519810058",
+      },
+      {
+        mode: "announce",
+        channel: "discord",
+        to: "channel:1508508152348414034",
+        threadId: "1508570817242468523",
+      },
+    ]);
+  });
+
+  it("pins announce delivery to Discord group session targets", async () => {
+    workflowMocks.cronAdd.mockResolvedValueOnce(makeCronJob({ id: "discord-group-job" }));
+
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:discord:group:1508508152348414034",
+        deliveryMode: "announce",
+      },
+    });
+
+    expect(getCronAddBody().delivery).toEqual({
+      mode: "announce",
+      channel: "discord",
+      to: "channel:1508508152348414034",
+    });
+  });
+
+  it("pins announce delivery for Discord guild-shaped session targets", async () => {
+    workflowMocks.cronAdd
+      .mockResolvedValueOnce(makeCronJob({ id: "discord-guild-channel-job" }))
+      .mockResolvedValueOnce(makeCronJob({ id: "discord-account-guild-channel-job" }))
+      .mockResolvedValueOnce(makeCronJob({ id: "discord-legacy-guild-channel-job" }));
+
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:discord:guild:390228468790460426:channel:1508508152348414034",
+        deliveryMode: "announce",
+      },
+    });
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:discord:work:guild:390228468790460426:channel:1508508152348414034",
+        deliveryMode: "announce",
+      },
+    });
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:discord:guild-123:channel-456",
+        deliveryMode: "announce",
+      },
+    });
+
+    expect(
+      workflowMocks.cronAdd.mock.calls.map(([body]) => (body as CronJobCreate).delivery),
+    ).toEqual([
+      {
+        mode: "announce",
+        channel: "discord",
+        to: "channel:1508508152348414034",
+      },
+      {
+        mode: "announce",
+        channel: "discord",
+        to: "channel:1508508152348414034",
+        accountId: "work",
+      },
+      {
+        mode: "announce",
+        channel: "discord",
+        to: "channel:456",
+      },
+    ]);
+  });
+
+  it("pins non-Discord announced turns to their originating session key target", async () => {
+    workflowMocks.cronAdd
+      .mockResolvedValueOnce(makeCronJob({ id: "whatsapp-group-job" }))
+      .mockResolvedValueOnce(makeCronJob({ id: "telegram-account-job" }));
+
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:whatsapp:group:120363400867505404@g.us",
+        deliveryMode: "announce",
+      },
+    });
+    await scheduleWorkflowTurn({
+      schedule: {
+        sessionKey: "agent:main:telegram:work:dm:owner",
+        deliveryMode: "announce",
+      },
+    });
+
+    expect(
+      workflowMocks.cronAdd.mock.calls.map(([body]) => (body as CronJobCreate).delivery),
+    ).toEqual([
+      {
+        mode: "announce",
+        channel: "whatsapp",
+        to: "group:120363400867505404@g.us",
+      },
+      {
+        mode: "announce",
+        channel: "telegram",
+        accountId: "work",
+        to: "owner",
+      },
+    ]);
+  });
+
+  it("allows plugin-owned tools in scheduled plugin session turns", async () => {
+    const ownerRegistry = createEmptyPluginRegistry();
+    ownerRegistry.plugins.push(
+      createPluginRecord({
+        id: WORKFLOW_PLUGIN_ID,
+        origin: "bundled",
+        contracts: { tools: ["workflow_status"] },
+      }),
+    );
+    workflowMocks.cronAdd.mockResolvedValueOnce(makeCronJob({ id: "plugin-tools-job" }));
+
+    await expect(scheduleWorkflowTurn({ ownerRegistry })).resolves.toMatchObject({
+      id: "plugin-tools-job",
+    });
+
+    expect(getCronAddBody().payload).toMatchObject({
+      kind: "agentTurn",
+      toolsAllow: ["*", "workflow_status"],
+    });
   });
 
   it("pages through cron.list when unscheduling tagged turns", async () => {
@@ -343,6 +555,96 @@ describe("plugin scheduled turns", () => {
       },
     ]);
     expect(removed.toSorted()).toEqual(["job-page-1", "job-page-2"]);
+  });
+
+  it("replaces one same-session continuation lease before scheduling the next turn", async () => {
+    workflowMocks.cronListPage.mockResolvedValueOnce({
+      jobs: [
+        makeCronJob({
+          id: "old-lease",
+          name: "plugin:workflow-plugin:tag:continuation-lease-goal-active:agent:main:main:old",
+          sessionTarget: "session:agent:main:main",
+        }),
+        makeCronJob({
+          id: "other-session-lease",
+          name: "plugin:workflow-plugin:tag:continuation-lease-goal-active:agent:other:main:old",
+          sessionTarget: "session:agent:other:main",
+        }),
+      ],
+      total: 2,
+      offset: 0,
+      limit: 200,
+      hasMore: false,
+      nextOffset: null,
+    });
+    mockCronAdd(makeCronJob({ id: "new-lease" }));
+
+    await expect(requestWorkflowContinuationLease()).resolves.toEqual({
+      scheduled: true,
+      handle: {
+        id: "new-lease",
+        pluginId: WORKFLOW_PLUGIN_ID,
+        sessionKey: MAIN_SESSION_KEY,
+        kind: "session-turn",
+      },
+      replaced: { removed: 1, failed: 0 },
+    });
+    expect(workflowMocks.cronRemove).toHaveBeenCalledWith("old-lease");
+    expect(workflowMocks.cronRemove).not.toHaveBeenCalledWith("other-session-lease");
+    expect(getCronAddBody()).toMatchObject({
+      name: expect.stringMatching(
+        /^plugin:workflow-plugin:tag:continuation-lease-goal-active:agent:main:main:/u,
+      ),
+      sessionTarget: "session:agent:main:main",
+      payload: { kind: "agentTurn", message: "continue the active goal" },
+      delivery: { mode: "none" },
+      deleteAfterRun: true,
+    });
+  });
+
+  it("ignores caller-supplied agent routing on continuation leases", async () => {
+    mockCronAdd(makeCronJob({ id: "same-session-lease" }));
+
+    await expect(
+      requestWorkflowContinuationLease({ agentId: "other-agent" } as never),
+    ).resolves.toMatchObject({
+      scheduled: true,
+    });
+
+    expect(getCronAddBody()).toMatchObject({
+      sessionTarget: "session:agent:main:main",
+      payload: { kind: "agentTurn", message: "continue the active goal" },
+    });
+    expect(getCronAddBody()).not.toHaveProperty("agentId");
+  });
+
+  it("rejects continuation lease keys that cannot be represented as owned scheduler tags", async () => {
+    await expect(requestWorkflowContinuationLease({ leaseKey: "bad:route" })).resolves.toEqual({
+      scheduled: false,
+      reason: "invalid_request",
+    });
+    expect(workflowMocks.cronListPage).not.toHaveBeenCalled();
+    expect(workflowMocks.cronAdd).not.toHaveBeenCalled();
+  });
+
+  it("clears a same-session continuation lease by lease key", async () => {
+    workflowMocks.cronListPage.mockResolvedValueOnce({
+      jobs: [
+        makeCronJob({
+          id: "lease-to-clear",
+          name: "plugin:workflow-plugin:tag:continuation-lease-goal-active:agent:main:main:old",
+          sessionTarget: "session:agent:main:main",
+        }),
+      ],
+      total: 1,
+      offset: 0,
+      limit: 200,
+      hasMore: false,
+      nextOffset: null,
+    });
+
+    await expect(clearWorkflowContinuationLease()).resolves.toEqual({ removed: 1, failed: 0 });
+    expect(workflowMocks.cronRemove).toHaveBeenCalledWith("lease-to-clear");
   });
 
   it("tracks scheduled session turns using cron.add's top-level job id", async () => {
@@ -1059,6 +1361,7 @@ describe("plugin scheduled turns", () => {
       sessionKey: "agent:main:main",
       message: "wake",
       delayMs: 10,
+      deliveryMode: "none",
     });
     expectSessionTurnHandle(liveHandle, "job-live", "scheduler-plugin");
     await expect(
@@ -1074,6 +1377,7 @@ describe("plugin scheduled turns", () => {
         sessionKey: "agent:main:main",
         message: "wake",
         delayMs: 10,
+        deliveryMode: "none",
       }),
     ).resolves.toBeUndefined();
     await expect(
@@ -1082,6 +1386,191 @@ describe("plugin scheduled turns", () => {
         tag: "nudge",
       }),
     ).resolves.toEqual({ removed: 0, failed: 0 });
+  });
+
+  it("carries plugin tool contracts and explicit Discord delivery through captured plugin APIs", async () => {
+    workflowMocks.cronAdd.mockResolvedValue(makeCronJob({ id: "job-live" }));
+    const { config, registry } = createPluginRegistryFixture({}, { hostServices: { cron } });
+    let capturedApi: OpenClawPluginApi | undefined;
+    registerTestPlugin({
+      registry,
+      config,
+      record: createPluginRecord({
+        id: "scheduler-plugin",
+        name: "Scheduler Plugin",
+        origin: "bundled",
+        contracts: { tools: ["scheduler_status"] },
+      }),
+      register(api) {
+        capturedApi = api;
+      },
+    });
+    setActivePluginRegistry(registry.registry);
+
+    await expect(
+      capturedApi?.session.workflow.requestSessionContinuationLease({
+        session: { sessionKey: "agent:main:discord:channel:1508508152348414034" },
+        leaseKey: "active-goal",
+        message: "continue the active goal",
+        delayMs: 10,
+        deliveryMode: "announce",
+      }),
+    ).resolves.toMatchObject({
+      scheduled: true,
+      handle: {
+        id: "job-live",
+        pluginId: "scheduler-plugin",
+        sessionKey: "agent:main:discord:channel:1508508152348414034",
+        kind: "session-turn",
+      },
+    });
+
+    expect(getCronAddBody()).toMatchObject({
+      sessionTarget: "session:agent:main:discord:channel:1508508152348414034",
+      payload: {
+        kind: "agentTurn",
+        message: "continue the active goal",
+        toolsAllow: ["*", "scheduler_status"],
+      },
+      delivery: {
+        mode: "announce",
+        channel: "discord",
+        to: "channel:1508508152348414034",
+      },
+      deleteAfterRun: true,
+    });
+  });
+
+  it("pins non-Discord announced continuation delivery to the originating chat", async () => {
+    workflowMocks.cronAdd.mockResolvedValue(makeCronJob({ id: "telegram-job" }));
+    const { config, registry } = createPluginRegistryFixture({}, { hostServices: { cron } });
+    let capturedApi: OpenClawPluginApi | undefined;
+    registerTestPlugin({
+      registry,
+      config,
+      record: createPluginRecord({
+        id: "scheduler-plugin",
+        name: "Scheduler Plugin",
+        origin: "bundled",
+      }),
+      register(api) {
+        capturedApi = api;
+      },
+    });
+    setActivePluginRegistry(registry.registry);
+
+    await expect(
+      capturedApi?.session.workflow.requestSessionContinuationLease({
+        session: { sessionKey: "agent:main:telegram:default:direct:6101296751" },
+        leaseKey: "active-goal",
+        message: "continue the active goal",
+        delayMs: 10,
+        deliveryMode: "announce",
+      }),
+    ).resolves.toMatchObject({ scheduled: true });
+
+    expect(getCronAddBody()).toMatchObject({
+      sessionTarget: "session:agent:main:telegram:default:direct:6101296751",
+      delivery: {
+        mode: "announce",
+        channel: "telegram",
+        accountId: "default",
+        to: "6101296751",
+      },
+    });
+  });
+
+  it("fails closed instead of using last-channel delivery for unpinnable announce turns", async () => {
+    workflowMocks.cronAdd.mockResolvedValue(makeCronJob({ id: "job-live" }));
+    const { config, registry } = createPluginRegistryFixture({}, { hostServices: { cron } });
+    let capturedApi: OpenClawPluginApi | undefined;
+    registerTestPlugin({
+      registry,
+      config,
+      record: createPluginRecord({
+        id: "scheduler-plugin",
+        name: "Scheduler Plugin",
+        origin: "bundled",
+      }),
+      register(api) {
+        capturedApi = api;
+      },
+    });
+    setActivePluginRegistry(registry.registry);
+
+    await expect(
+      capturedApi?.session.workflow.requestSessionContinuationLease({
+        session: { sessionKey: "agent:main:main" },
+        leaseKey: "active-goal",
+        message: "continue the active goal",
+        delayMs: 10,
+        deliveryMode: "announce",
+      }),
+    ).resolves.toMatchObject({
+      scheduled: false,
+      reason: "scheduler_unavailable",
+    });
+
+    expect(workflowMocks.cronAdd).not.toHaveBeenCalled();
+  });
+
+  it("uses the active replacement registry cron for stale captured workflow APIs", async () => {
+    workflowMocks.cronAdd.mockResolvedValue(makeCronJob({ id: "replacement-cron-job" }));
+    const staleFixture = createPluginRegistryFixture();
+    let capturedApi: OpenClawPluginApi | undefined;
+    registerTestPlugin({
+      registry: staleFixture.registry,
+      config: staleFixture.config,
+      record: createPluginRecord({
+        id: "scheduler-plugin",
+        name: "Scheduler Plugin",
+        origin: "bundled",
+      }),
+      register(api) {
+        capturedApi = api;
+      },
+    });
+
+    const activeFixture = createPluginRegistryFixture({}, { hostServices: { cron } });
+    registerTestPlugin({
+      registry: activeFixture.registry,
+      config: activeFixture.config,
+      record: createPluginRecord({
+        id: "scheduler-plugin",
+        name: "Scheduler Plugin",
+        origin: "bundled",
+      }),
+      register() {},
+    });
+    setActivePluginRegistry(activeFixture.registry.registry);
+
+    await expect(
+      capturedApi?.session.workflow.requestSessionContinuationLease({
+        session: { sessionKey: "agent:main:discord:channel:1508508152348414034" },
+        leaseKey: "active-goal",
+        message: "continue the active goal",
+        delayMs: 10,
+        deliveryMode: "announce",
+      }),
+    ).resolves.toMatchObject({
+      scheduled: true,
+      handle: {
+        id: "replacement-cron-job",
+        pluginId: "scheduler-plugin",
+        sessionKey: "agent:main:discord:channel:1508508152348414034",
+        kind: "session-turn",
+      },
+    });
+
+    expect(workflowMocks.cronListPage).toHaveBeenCalledTimes(1);
+    expect(getCronAddBody()).toMatchObject({
+      sessionTarget: "session:agent:main:discord:channel:1508508152348414034",
+      delivery: {
+        mode: "announce",
+        channel: "discord",
+        to: "channel:1508508152348414034",
+      },
+    });
   });
 
   it("resolves live cron service for captured plugin scheduled-turn APIs", async () => {
