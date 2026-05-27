@@ -1000,17 +1000,16 @@ export function scrubOverCapPlainTextToolCallMessage(params: {
       return undefined;
     }
     const visibleText = stripSerializedToolCallPrefixes(candidateText, params.matcher);
-    if (!visibleText?.trim()) {
-      return undefined;
-    }
-    const replaced = replaceTextContentWithVisibleSuffix(
-      record,
-      visibleText,
-      undefined,
-      params.matcher,
-    );
-    if (replaced !== record) {
-      return replaced;
+    if (visibleText?.trim()) {
+      const replaced = replaceTextContentWithVisibleSuffix(
+        record,
+        visibleText,
+        undefined,
+        params.matcher,
+      );
+      if (replaced !== record) {
+        return replaced;
+      }
     }
     if (Array.isArray(record.content)) {
       let changed = false;
@@ -1019,15 +1018,26 @@ export function scrubOverCapPlainTextToolCallMessage(params: {
         if (blockRecord?.type !== "text" || typeof blockRecord.text !== "string") {
           return [block];
         }
-        if (
-          blockRecord.text.length <= TEXT_TOOL_CALL_BUFFER_MAX_CHARS ||
-          getPlainTextToolCallBufferState(blockRecord.text, params.matcher) !== "over-cap"
-        ) {
+        if (blockRecord.text.length <= TEXT_TOOL_CALL_BUFFER_MAX_CHARS) {
+          return [block];
+        }
+        const blockState = getPlainTextToolCallBufferState(blockRecord.text, params.matcher);
+        if (blockState === "impossible") {
+          const blockVisibleText = stripSerializedToolCallPrefixes(
+            blockRecord.text,
+            params.matcher,
+          );
+          if (blockVisibleText === null) {
+            return [block];
+          }
+          changed = true;
+          return blockVisibleText.trim() ? [{ ...blockRecord, text: blockVisibleText }] : [];
+        }
+        if (blockState !== "over-cap") {
           return [block];
         }
         changed = true;
-        const blockVisibleText = stripSerializedToolCallPrefixes(blockRecord.text, params.matcher);
-        return blockVisibleText?.trim() ? [{ ...blockRecord, text: blockVisibleText }] : [];
+        return [];
       });
       return changed ? { ...record, content } : undefined;
     }

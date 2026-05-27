@@ -845,6 +845,45 @@ describe("createPlainTextToolCallCompatWrapper", () => {
     expect(JSON.stringify(events)).not.toContain("src/index.ts");
   });
 
+  it("scrubs done-message over-cap blocks after visible text", async () => {
+    const intro = "Visible intro.";
+    const incompleteOverCapTool = ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join(
+      "\n",
+    );
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: intro },
+              { type: "text", text: incompleteOverCapTool },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: intro }],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+  });
+
   it("does not leak over-cap buffers when stripped later tool blocks are followed by text", async () => {
     const incompleteOverCapTool = ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join(
       "\n",
