@@ -694,6 +694,7 @@ export function createOpenClawCodingTools(options?: {
           workspaceOnly
             ? wrapToolWorkspaceRootGuardWithOptions(wrapped, workspaceRoot, {
                 additionalRoots: skillReadRoots,
+                allowManagedInboundMediaReferences: true,
               })
             : wrapped,
         );
