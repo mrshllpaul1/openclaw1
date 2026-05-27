@@ -57,8 +57,8 @@ describe("summarizeWithFallback", () => {
       contextWindow: 200_000,
     });
 
-    expect(result).toContain("Context contained 1 messages");
-    expect(result).toContain("0 oversized");
+    expect(result.text).toContain("Context contained 1 messages");
+    expect(result.text).toContain("0 oversized");
     // "fetch failed" is timeout-classed now, so summarizeChunks does not retry it.
     expect(piCodingAgentMocks.generateSummary).toHaveBeenCalledTimes(1);
   });
@@ -95,7 +95,7 @@ describe("summarizeWithFallback", () => {
       contextWindow: 200_000,
     });
 
-    expect(result).toContain("2 messages (1 oversized)");
+    expect(result.text).toContain("2 messages (1 oversized)");
     // Full attempt plus distinct partial transcript; timeout-classed failures do not retry.
     expect(piCodingAgentMocks.generateSummary.mock.calls.length).toBe(2);
   });
