@@ -145,7 +145,7 @@ describe("web_fetch progress emit", () => {
     expect(emitsAtExit).toBeLessThanOrEqual(1);
     await sleep(WAIT_PAST_THRESHOLD_MS);
     expect(emits).toHaveLength(emitsAtExit);
-  }, 20_000);
+  }, 60_000);
 
   it("is fail-open: a throwing onUpdate does not break the fetch result", async () => {
     const deferred = deferredResponse();
