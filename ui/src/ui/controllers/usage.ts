@@ -2,6 +2,7 @@ import { getSafeLocalStorage } from "../../local-storage.ts";
 import type { GatewayBrowserClient } from "../gateway.ts";
 import { normalizeLowercaseStringOrEmpty } from "../string-coerce.ts";
 import type { SessionsUsageResult, CostUsageSummary, SessionUsageTimeSeries } from "../types.ts";
+import { extractQueryTerms } from "../usage-helpers.ts";
 import type { SessionLogEntry } from "../views/usage.ts";
 import {
   formatMissingOperatorReadScopeMessage,
@@ -18,6 +19,7 @@ export type UsageState = {
   usageStartDate: string;
   usageEndDate: string;
   usageScope: "instance" | "family";
+  usageQuery: string;
   usageSelectedSessions: string[];
   usageSelectedDays: string[];
   usageTimeSeries: SessionUsageTimeSeries | null;
@@ -32,15 +34,18 @@ export type UsageState = {
 
 const LEGACY_USAGE_DATE_PARAMS_STORAGE_KEY = "openclaw.control.usage.date-params.v1";
 const LEGACY_USAGE_SCOPE_PARAMS_STORAGE_KEY = "openclaw.control.usage.scope-params.v1";
+const LEGACY_USAGE_AGENT_PARAMS_STORAGE_KEY = "openclaw.control.usage.agent-params.v1";
 const LEGACY_USAGE_DATE_PARAMS_MODE_RE = /unexpected property ['"]mode['"]/i;
 const LEGACY_USAGE_DATE_PARAMS_OFFSET_RE = /unexpected property ['"]utcoffset['"]/i;
 const LEGACY_USAGE_SCOPE_PARAMS_GROUP_BY_RE = /unexpected property ['"]groupby['"]/i;
 const LEGACY_USAGE_SCOPE_PARAMS_INCLUDE_HISTORICAL_RE =
   /unexpected property ['"]includehistorical['"]/i;
+const LEGACY_USAGE_AGENT_PARAMS_AGENT_ID_RE = /unexpected property ['"]agentid['"]/i;
 const LEGACY_USAGE_DATE_PARAMS_INVALID_RE = /invalid sessions\.usage params/i;
 
 let legacyUsageDateParamsCache: Set<string> | null = null;
 let legacyUsageScopeParamsCache: Set<string> | null = null;
+let legacyUsageAgentParamsCache: Set<string> | null = null;
 
 function loadLegacyGatewayParamCache(storageKey: string): Set<string> {
   const raw = getSafeLocalStorage()?.getItem(storageKey);
@@ -91,6 +96,15 @@ function getLegacyUsageScopeParamsCache(): Set<string> {
   return legacyUsageScopeParamsCache;
 }
 
+function getLegacyUsageAgentParamsCache(): Set<string> {
+  if (!legacyUsageAgentParamsCache) {
+    legacyUsageAgentParamsCache = loadLegacyGatewayParamCache(
+      LEGACY_USAGE_AGENT_PARAMS_STORAGE_KEY,
+    );
+  }
+  return legacyUsageAgentParamsCache;
+}
+
 function normalizeGatewayCompatibilityKey(gatewayUrl?: string): string {
   const trimmed = gatewayUrl?.trim();
   if (!trimmed) {
@@ -129,6 +143,18 @@ function rememberLegacyUsageScopeParams(state: UsageState) {
   persistLegacyGatewayParamCache(LEGACY_USAGE_SCOPE_PARAMS_STORAGE_KEY, cache);
 }
 
+function shouldSendLegacyUsageAgentParams(state: UsageState): boolean {
+  return !getLegacyUsageAgentParamsCache().has(
+    normalizeGatewayCompatibilityKey(state.settings?.gatewayUrl),
+  );
+}
+
+function rememberLegacyUsageAgentParams(state: UsageState) {
+  const cache = getLegacyUsageAgentParamsCache();
+  cache.add(normalizeGatewayCompatibilityKey(state.settings?.gatewayUrl));
+  persistLegacyGatewayParamCache(LEGACY_USAGE_AGENT_PARAMS_STORAGE_KEY, cache);
+}
+
 function isLegacyDateInterpretationUnsupportedError(err: unknown): boolean {
   const message = toErrorMessage(err);
   return (
@@ -144,6 +170,14 @@ function isLegacyUsageScopeUnsupportedError(err: unknown): boolean {
     LEGACY_USAGE_DATE_PARAMS_INVALID_RE.test(message) &&
     (LEGACY_USAGE_SCOPE_PARAMS_GROUP_BY_RE.test(message) ||
       LEGACY_USAGE_SCOPE_PARAMS_INCLUDE_HISTORICAL_RE.test(message))
+  );
+}
+
+function isLegacyUsageAgentUnsupportedError(err: unknown): boolean {
+  const message = toErrorMessage(err);
+  return (
+    LEGACY_USAGE_DATE_PARAMS_INVALID_RE.test(message) &&
+    LEGACY_USAGE_AGENT_PARAMS_AGENT_ID_RE.test(message)
   );
 }
 
@@ -169,6 +203,14 @@ const buildDateInterpretationParams = (timeZone: "local" | "utc") => {
     utcOffset: formatUtcOffset(new Date().getTimezoneOffset()),
   };
 };
+
+export function resolveUsageAgentIdFromQuery(query: string): string | undefined {
+  const agentValues = extractQueryTerms(query)
+    .filter((term) => normalizeLowercaseStringOrEmpty(term.key) === "agent")
+    .map((term) => term.value.trim())
+    .filter((value) => value.length > 0 && !value.includes("*") && !value.includes("?"));
+  return new Set(agentValues).size === 1 ? agentValues[0] : undefined;
+}
 
 function toErrorMessage(err: unknown): string {
   if (typeof err === "string") {
@@ -213,7 +255,12 @@ export async function loadUsage(
   try {
     const startDate = overrides?.startDate ?? state.usageStartDate;
     const endDate = overrides?.endDate ?? state.usageEndDate;
-    const runUsageRequests = (includeDateInterpretation: boolean, includeUsageScope: boolean) => {
+    const agentId = resolveUsageAgentIdFromQuery(state.usageQuery);
+    const runUsageRequests = (
+      includeDateInterpretation: boolean,
+      includeUsageScope: boolean,
+      includeAgentScope: boolean,
+    ) => {
       const dateInterpretation = includeDateInterpretation
         ? buildDateInterpretationParams(state.usageTimeZone)
         : undefined;
@@ -227,6 +274,7 @@ export async function loadUsage(
         client.request("sessions.usage", {
           startDate,
           endDate,
+          ...(includeAgentScope && agentId ? { agentId } : undefined),
           ...dateInterpretation,
           ...usageScopeParams,
           limit: 1000, // Cap at 1000 sessions
@@ -235,6 +283,7 @@ export async function loadUsage(
         client.request("usage.cost", {
           startDate,
           endDate,
+          ...(includeAgentScope && agentId ? { agentId } : undefined),
           ...dateInterpretation,
         }),
       ]);
@@ -242,15 +291,24 @@ export async function loadUsage(
 
     let includeDateInterpretation = shouldSendLegacyDateInterpretation(state);
     let includeUsageScope = shouldSendLegacyUsageScopeParams(state);
+    let includeAgentScope = Boolean(agentId) && shouldSendLegacyUsageAgentParams(state);
     while (true) {
       try {
         const [sessionsRes, costRes] = await runUsageRequests(
           includeDateInterpretation,
           includeUsageScope,
+          includeAgentScope,
         );
         applyUsageResults(state, sessionsRes, costRes);
         break;
       } catch (err) {
+        if (includeAgentScope && isLegacyUsageAgentUnsupportedError(err)) {
+          // Older gateways reject `agentId` in `sessions.usage`.
+          // Remember this per gateway and retry with client-side filtering only.
+          rememberLegacyUsageAgentParams(state);
+          includeAgentScope = false;
+          continue;
+        }
         if (includeUsageScope && isLegacyUsageScopeUnsupportedError(err)) {
           // Older gateways reject `groupBy`/`includeHistorical` in `sessions.usage`.
           // Remember this per gateway and retry with instance-compatible params.
@@ -287,14 +345,19 @@ export const testApi = {
   toErrorMessage,
   isLegacyDateInterpretationUnsupportedError,
   isLegacyUsageScopeUnsupportedError,
+  isLegacyUsageAgentUnsupportedError,
+  resolveUsageAgentIdFromQuery,
   normalizeGatewayCompatibilityKey,
   shouldSendLegacyDateInterpretation,
   rememberLegacyDateInterpretation,
   shouldSendLegacyUsageScopeParams,
   rememberLegacyUsageScopeParams,
+  shouldSendLegacyUsageAgentParams,
+  rememberLegacyUsageAgentParams,
   resetLegacyUsageDateParamsCache: () => {
     legacyUsageDateParamsCache = null;
     legacyUsageScopeParamsCache = null;
+    legacyUsageAgentParamsCache = null;
   },
 };
 export { testApi as __test };
