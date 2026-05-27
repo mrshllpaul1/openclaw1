@@ -275,10 +275,10 @@ export async function recordChannelMessageReplyDispatch(
     recordInboundSession: params.recordInboundSession,
     dispatchReplyWithBufferedBlockDispatcher: params.dispatchReplyWithBufferedBlockDispatcher,
     delivery: {
-      preparePayload: (payload) =>
+      preparePayload: (payload): OutboundReplyPayload =>
         (payload && typeof payload === "object"
           ? normalizeOutboundReplyPayload(payload as Record<string, unknown>)
-          : {}) as OutboundReplyPayload,
+          : {}),
       deliver: async (payload, info) => {
         if (params.durable) {
           const durable = await deliverInboundReplyWithMessageSendContext({
