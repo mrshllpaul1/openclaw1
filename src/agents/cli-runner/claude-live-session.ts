@@ -1,13 +1,15 @@
 import crypto from "node:crypto";
 import type { ReplyBackendHandle } from "../../auto-reply/reply/reply-run-registry.js";
 import type { CliBackendConfig } from "../../config/types.js";
-import { isRecord } from "../../shared/record-coerce.js";
 import {
   loadExecApprovals,
   maxAsk,
   minSecurity,
   resolveExecApprovalsFromFile,
+  type ExecAsk,
+  type ExecSecurity,
 } from "../../infra/exec-approvals.js";
+import { isRecord } from "../../shared/record-coerce.js";
 import { resolveSessionAgentIds } from "../agent-scope.js";
 import {
   createCliJsonlStreamingParser,
@@ -59,8 +61,8 @@ type ClaudeLiveSession = {
 };
 type ClaudeLiveControlRequestPolicy = {
   allowNativeBash: boolean;
-  security: "deny" | "allowlist" | "full";
-  ask: "off" | "on-miss" | "always";
+  security: ExecSecurity;
+  ask: ExecAsk;
   effectivePermissionMode?: string;
 };
 

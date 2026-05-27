@@ -5,6 +5,7 @@ import {
   addDurableCommandApproval,
   analyzeShellCommand,
   type ExecAsk,
+  type ExecHost,
   resolveExecApprovalAllowedDecisions,
   type ExecSecurity,
   buildEnforcedShellCommand,
@@ -15,7 +16,9 @@ import {
   resolveApprovalAuditTrustPath,
   requiresExecApproval,
 } from "../infra/exec-approvals.js";
+import { evaluateExecDenylist, type ExecDenylistDecision } from "../infra/exec-denylist.js";
 import type { SafeBinProfile } from "../infra/exec-safe-bin-policy.js";
+import { logWarn } from "../logger.js";
 import { isRecord } from "../shared/record-coerce.js";
 import { normalizeStringEntries } from "../shared/string-normalization.js";
 import { INTERNAL_MESSAGE_CHANNEL, normalizeMessageChannel } from "../utils/message-channel.js";
@@ -50,6 +53,7 @@ import type {
   ExecApprovalFollowupOutcome,
   ExecToolDetails,
 } from "./bash-tools.exec-types.js";
+import { textResult } from "./tools/common.js";
 
 export type ProcessGatewayAllowlistParams = {
   command: string;
@@ -84,6 +88,8 @@ export type ProcessGatewayAllowlistParams = {
   maxOutput: number;
   pendingMaxOutput: number;
   trustedSafeBinDirs?: ReadonlySet<string>;
+  denylistFallbackPrechecked?: boolean;
+  logDenylistDenials?: boolean;
 };
 
 export type ProcessGatewayAllowlistResult = {
@@ -104,6 +110,41 @@ function hasGatewayAllowlistMiss(params: {
     (!params.analysisOk || !params.allowlistSatisfied) &&
     !params.durableApprovalSatisfied
   );
+}
+
+function buildExecDenylistDeniedResult(params: {
+  host: ExecHost;
+  cwd?: string;
+}): AgentToolResult<ExecToolDetails> {
+  return textResult("exec command is denied due to command in deny list", {
+    status: "denied",
+    reason: "denylist",
+    host: params.host,
+    cwd: params.cwd,
+  });
+}
+
+function logGatewayExecDenylistDecision(params: {
+  decision: ExecDenylistDecision;
+  agentId?: string;
+  trigger?: string;
+}): void {
+  if (!params.decision.denied) {
+    return;
+  }
+  const parts = [
+    "exec denylist: denied command",
+    `hash=${params.decision.commandHash}`,
+    `length=${params.decision.commandLength}`,
+    "host=gateway",
+    params.agentId ? `agent=${params.agentId}` : undefined,
+    params.trigger ? `trigger=${params.trigger}` : undefined,
+    params.decision.invalid ? `invalid=${params.decision.reason}` : undefined,
+    typeof params.decision.ruleIndex === "number"
+      ? `ruleIndex=${params.decision.ruleIndex}`
+      : undefined,
+  ].filter(Boolean);
+  logWarn(parts.join(" "));
 }
 
 function normalizeCommandName(value: string | undefined): string {
@@ -507,6 +548,32 @@ export async function processGatewayAllowlist(
     );
   }
 
+  let denylistFallbackPrechecked = params.denylistFallbackPrechecked === true;
+  if (requiresAsk && askFallback === "denylist" && !denylistFallbackPrechecked) {
+    const denyDecision = evaluateExecDenylist({
+      command: params.command,
+      denylist: approvals.denylist,
+      cwd: params.workdir,
+      env: params.env,
+    });
+    denylistFallbackPrechecked = true;
+    if (denyDecision.denied) {
+      if (params.logDenylistDenials !== false) {
+        logGatewayExecDenylistDecision({
+          decision: denyDecision,
+          agentId: params.agentId,
+          trigger: params.trigger,
+        });
+      }
+      return {
+        pendingResult: buildExecDenylistDeniedResult({
+          host: "gateway",
+          cwd: params.workdir,
+        }),
+      };
+    }
+  }
+
   if (requiresAsk) {
     const requestArgs = buildDefaultExecApprovalRequestArgs({
       warnings: params.warnings,
@@ -559,6 +626,7 @@ export async function processGatewayAllowlist(
       const { baseDecision, approvedByAsk, deniedReason } = createExecApprovalDecisionState({
         decision: preResolvedDecision,
         askFallback,
+        denylistFallbackPrechecked,
       });
       const strictInlineEvalDecision = enforceStrictInlineEvalApprovalBoundary({
         baseDecision,
@@ -611,6 +679,7 @@ export async function processGatewayAllowlist(
       } = createExecApprovalDecisionState({
         decision,
         askFallback,
+        denylistFallbackPrechecked,
       });
       let approvedByAsk = initialApprovedByAsk;
       let deniedReason = initialDeniedReason;
