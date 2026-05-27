@@ -805,6 +805,166 @@ describe("createPlainTextToolCallCompatWrapper", () => {
     expect(JSON.stringify(events)).not.toContain("</parameter>");
   });
 
+  it("scrubs split over-cap bracketed XML tails before later visible text", async () => {
+    const rawToolTextParts = [
+      "[tool:read]\n<parameter=path>",
+      "x".repeat(256_001),
+      ["</parameter>", "</function>"].join("\n"),
+    ];
+    const visibleText = "Visible text after the tool-looking blocks.";
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              ...rawToolTextParts.map((text) => ({ type: "text", text })),
+              { type: "text", text: visibleText },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: visibleText }],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+    expect(JSON.stringify(events)).not.toContain("</parameter>");
+  });
+
+  it("scrubs split over-cap bracketed XML around non-text blocks", async () => {
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "[tool:read]\n<parameter=path>" },
+              { type: "thinking", thinking: "Checking path." },
+              {
+                type: "text",
+                text: ["x".repeat(256_001), "</parameter>", "</function>"].join("\n"),
+              },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "Checking path." }],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+    expect(JSON.stringify(events)).not.toContain("</parameter>");
+  });
+
+  it("scrubs closing tails after a single over-cap bracketed XML block", async () => {
+    const rawToolTextParts = [
+      ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join("\n"),
+      ["</parameter>", "</function>"].join("\n"),
+    ];
+    const visibleText = "Visible text after the tool-looking blocks.";
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              ...rawToolTextParts.map((text) => ({ type: "text", text })),
+              { type: "text", text: visibleText },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: visibleText }],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+    expect(JSON.stringify(events)).not.toContain("</parameter>");
+  });
+
+  it("scrubs closing tails after a single over-cap bracketed XML block without visible text", async () => {
+    const rawToolTextParts = [
+      ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join("\n"),
+      ["</parameter>", "</function>"].join("\n"),
+    ];
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: rawToolTextParts.map((text) => ({ type: "text", text })),
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+    expect(JSON.stringify(events)).not.toContain("</parameter>");
+  });
+
   it("scrubs over-cap buffers even when later text blocks contain complete tool calls", async () => {
     const incompleteOverCapTool = ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join(
       "\n",
@@ -843,6 +1003,47 @@ describe("createPlainTextToolCallCompatWrapper", () => {
     });
     expect(JSON.stringify(events)).not.toContain("[tool:read]");
     expect(JSON.stringify(events)).not.toContain("src/index.ts");
+  });
+
+  it("scrubs multiple incomplete over-cap tool blocks from done messages", async () => {
+    const firstOverCapTool = ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join("\n");
+    const secondOverCapTool = ["[tool:read]", "<parameter=path>", "y".repeat(256_001)].join("\n");
+    const visibleText = "Visible text after the tool-looking blocks.";
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        {
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: firstOverCapTool },
+              { type: "text", text: secondOverCapTool },
+              { type: "text", text: visibleText },
+            ],
+            stopReason: "stop",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: visibleText }],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+    expect(JSON.stringify(events)).not.toContain("x".repeat(256_001));
+    expect(JSON.stringify(events)).not.toContain("y".repeat(256_001));
   });
 
   it("scrubs done-message over-cap blocks after visible text", async () => {
@@ -918,6 +1119,11 @@ describe("createPlainTextToolCallCompatWrapper", () => {
 
     expect(JSON.stringify(events)).not.toContain("[tool:read]");
     expect(JSON.stringify(events)).not.toContain("src/index.ts");
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "Visible text after the tool-looking blocks." }],
+      stopReason: "stop",
+    });
   });
 
   it("preserves unallowed tool-looking text while scrubbing an over-cap allowed tool block", async () => {

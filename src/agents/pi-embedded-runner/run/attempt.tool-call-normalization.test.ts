@@ -869,6 +869,91 @@ describe("wrapStreamFnPromoteStandaloneTextToolCalls", () => {
     expect(JSON.stringify(result)).not.toContain("</parameter>");
   });
 
+  it("scrubs split over-cap serialized XMLish tails before later visible text", async () => {
+    const rawToolTextParts = [
+      "[tool:exec]\n<parameter=command>",
+      "x".repeat(256_001),
+      ["</parameter>", "</function>"].join("\n"),
+    ];
+    const visibleText = "Visible text after the tool-looking blocks.";
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        ...rawToolTextParts.map((text) => ({ type: "text", text })),
+        { type: "text", text: visibleText },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [{ type: "done", reason: "stop", message: resultMessage }],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: visibleText }],
+      stopReason: "stop",
+    });
+    expect(result).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: visibleText }],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("</parameter>");
+  });
+
+  it("scrubs closing tails after a single over-cap serialized XMLish block", async () => {
+    const rawToolTextParts = [
+      ["[tool:exec]", "<parameter=command>", "x".repeat(256_001)].join("\n"),
+      ["</parameter>", "</function>"].join("\n"),
+    ];
+    const visibleText = "Visible text after the tool-looking blocks.";
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        ...rawToolTextParts.map((text) => ({ type: "text", text })),
+        { type: "text", text: visibleText },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [{ type: "done", reason: "stop", message: resultMessage }],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: visibleText }],
+      stopReason: "stop",
+    });
+    expect(result).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: visibleText }],
+      stopReason: "stop",
+    });
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("</parameter>");
+  });
+
   it("scrubs over-cap buffers even when later text blocks contain complete tool calls", async () => {
     const incompleteOverCapTool = ["[tool:exec]", "<parameter=command>", "x".repeat(256_001)].join(
       "\n",
@@ -938,6 +1023,11 @@ describe("wrapStreamFnPromoteStandaloneTextToolCalls", () => {
     expect(JSON.stringify(events)).not.toContain("pwd");
     expect(JSON.stringify(result)).not.toContain("[tool:exec]");
     expect(JSON.stringify(result)).not.toContain("pwd");
+    expect(result).toMatchObject({
+      role: "assistant",
+      content: [{ type: "text", text: "Visible text after the tool-looking blocks." }],
+      stopReason: "stop",
+    });
   });
 
   it("preserves unallowed tool-looking text while scrubbing an over-cap allowed tool block", async () => {

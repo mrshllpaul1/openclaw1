@@ -629,6 +629,7 @@ function shouldSuppressBufferedTextBlock(blockText: string, bufferedText: string
 function scrubBufferedTextFromContent(
   content: unknown,
   bufferedText: string,
+  matcher: PlainTextToolCallNameMatcher,
   options?: { onlyTextIndex?: unknown; preserveEmptyTextBlocks?: boolean },
 ): { changed: boolean; content: unknown } {
   if (Array.isArray(content)) {
@@ -651,42 +652,9 @@ function scrubBufferedTextFromContent(
       return { changed: true, content: nextContent };
     }
 
-    const joinedText = content
-      .map((block) => {
-        const record = asRecord(block);
-        return record?.type === "text" && typeof record.text === "string" ? record.text : undefined;
-      })
-      .filter((text): text is string => Boolean(text?.trim()))
-      .join("\n");
-    if (joinedText && shouldSuppressBufferedTextBlock(joinedText, bufferedText)) {
-      const normalizedBuffer = bufferedText.trim();
-      let accumulated = "";
-      let suppressingBufferedPrefix = true;
-      let changed = false;
-      const nextContent = content.flatMap((block) => {
-        const record = asRecord(block);
-        if (
-          suppressingBufferedPrefix &&
-          record?.type === "text" &&
-          typeof record.text === "string" &&
-          record.text.trim()
-        ) {
-          const nextAccumulated = accumulated ? `${accumulated}\n${record.text}` : record.text;
-          const normalizedAccumulated = nextAccumulated.trim();
-          const isBufferedPrefix = normalizedBuffer.startsWith(normalizedAccumulated);
-          const coversBufferedText = normalizedAccumulated.startsWith(normalizedBuffer);
-          if (!isBufferedPrefix && !coversBufferedText) {
-            suppressingBufferedPrefix = false;
-            return [block];
-          }
-          accumulated = nextAccumulated;
-          suppressingBufferedPrefix = !coversBufferedText;
-          changed = true;
-          return options?.preserveEmptyTextBlocks ? [{ ...record, text: "" }] : [];
-        }
-        return [block];
-      });
-      return changed ? { changed, content: nextContent } : { changed: false, content };
+    const overCapPrefix = scrubOverCapTextPrefixFromContent(content, matcher, options);
+    if (overCapPrefix.changed) {
+      return overCapPrefix;
     }
 
     let changed = false;
@@ -708,6 +676,104 @@ function scrubBufferedTextFromContent(
     return { changed: true, content: "" };
   }
   return { changed: false, content };
+}
+
+function scrubOverCapTextPrefixFromContent(
+  content: readonly unknown[],
+  matcher: PlainTextToolCallNameMatcher,
+  options?: { preserveEmptyTextBlocks?: boolean },
+): { changed: boolean; content: unknown } {
+  let currentContent: readonly unknown[] = content;
+  let changed = false;
+  for (let count = 0; count < 32; count += 1) {
+    const scrubbed = scrubFirstOverCapTextPrefixFromContent(currentContent, matcher, options);
+    if (!scrubbed.changed || !Array.isArray(scrubbed.content)) {
+      return changed ? { changed: true, content: currentContent } : scrubbed;
+    }
+    currentContent = scrubbed.content;
+    changed = true;
+  }
+  return { changed, content: currentContent };
+}
+
+function scrubFirstOverCapTextPrefixFromContent(
+  content: readonly unknown[],
+  matcher: PlainTextToolCallNameMatcher,
+  options?: { preserveEmptyTextBlocks?: boolean },
+): { changed: boolean; content: unknown } {
+  const suppressedTextIndexes = new Set<number>();
+  let accumulated = "";
+  let reachedOverCap = false;
+  for (let index = 0; index < content.length; index += 1) {
+    const record = asRecord(content[index]);
+    if (record?.type !== "text" || typeof record.text !== "string") {
+      continue;
+    }
+    if (!record.text.trim()) {
+      continue;
+    }
+    if (reachedOverCap && hasExactSerializedToolCallPrefix(record.text.trimStart(), matcher)) {
+      break;
+    }
+    if (
+      reachedOverCap &&
+      suppressedTextIndexes.size === 1 &&
+      !hasSuppressedToolCallClosingMarker(record.text)
+    ) {
+      break;
+    }
+
+    accumulated = accumulated ? `${accumulated}\n${record.text}` : record.text;
+    suppressedTextIndexes.add(index);
+
+    const state = getPlainTextToolCallBufferState(accumulated, matcher);
+    if (state === "over-cap") {
+      reachedOverCap = true;
+      const strippedSuffix = stripSerializedToolCallPrefixes(accumulated, matcher);
+      if (strippedSuffix !== null) {
+        return scrubSuppressedTextIndexesFromContent(
+          content,
+          suppressedTextIndexes,
+          options,
+          strippedSuffix,
+          index,
+        );
+      }
+      continue;
+    }
+    if (state === "impossible") {
+      break;
+    }
+  }
+  if (reachedOverCap) {
+    return scrubSuppressedTextIndexesFromContent(content, suppressedTextIndexes, options);
+  }
+  return { changed: false, content };
+}
+
+function scrubSuppressedTextIndexesFromContent(
+  content: readonly unknown[],
+  suppressedTextIndexes: ReadonlySet<number>,
+  options?: { preserveEmptyTextBlocks?: boolean },
+  visibleSuffix?: string,
+  visibleSuffixIndex?: number,
+): { changed: boolean; content: unknown } {
+  const nextContent = content.flatMap((block, blockIndex) => {
+    if (!suppressedTextIndexes.has(blockIndex)) {
+      return [block];
+    }
+    const blockRecord = asRecord(block);
+    if (
+      visibleSuffixIndex === blockIndex &&
+      visibleSuffix !== undefined &&
+      visibleSuffix.trim() &&
+      blockRecord
+    ) {
+      return [{ ...blockRecord, text: visibleSuffix }];
+    }
+    return options?.preserveEmptyTextBlocks && blockRecord ? [{ ...blockRecord, text: "" }] : [];
+  });
+  return { changed: true, content: nextContent };
 }
 
 function stripPlainTextToolCallsFromContent(
@@ -785,7 +851,7 @@ function scrubPlainTextToolCallContent(
   matcher: PlainTextToolCallNameMatcher,
   options?: { onlyTextIndex?: unknown; preserveEmptyTextBlocks?: boolean },
 ): { changed: boolean; content: unknown } {
-  const scrubbed = scrubBufferedTextFromContent(content, bufferedText, options);
+  const scrubbed = scrubBufferedTextFromContent(content, bufferedText, matcher, options);
   const stripped =
     options?.onlyTextIndex === undefined
       ? stripPlainTextToolCallsFromContent(scrubbed.content, matcher, options)
