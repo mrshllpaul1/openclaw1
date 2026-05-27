@@ -202,9 +202,6 @@ function buildProjectContextSection(params: {
     const hasMemoryFile = params.files.some(
       (file) => getContextFileBasename(file.path) === "memory.md",
     );
-    const hasIdentityFile = params.files.some(
-      (file) => getContextFileBasename(file.path) === "identity.md",
-    );
     lines.push("The following project context files have been loaded:");
     if (hasSoulFile) {
       lines.push("SOUL.md: persona/tone. Follow it unless higher-priority instructions override.");
