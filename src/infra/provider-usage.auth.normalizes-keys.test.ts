@@ -195,7 +195,7 @@ const providerRuntimeMocks = vi.hoisted(() => ({
           providerIds: ["anthropic"],
           envDirect: [params.context.env?.ANTHROPIC_API_KEY],
         });
-        return token?.startsWith("sk-ant-oat01-") ? { token } : null;
+        return token?.startsWith("sk-ant-oat01-") ? { token } : { token: "" };
       }
 
       if (params.provider === "minimax") {
