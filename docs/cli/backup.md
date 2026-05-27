@@ -78,6 +78,31 @@ skipping workspace discovery entirely.
 
 If you only need a copy of the config file itself, `--only-config` also works when the config is malformed because it does not rely on parsing the config for workspace discovery.
 
+## Restore from an archive
+
+OpenClaw does not currently provide an `openclaw backup restore` command. To restore, start from an archive you created or otherwise trust, verify its structure, extract it, inspect its manifest, stop OpenClaw, and copy the needed payload paths back into place.
+
+```bash
+openclaw backup verify ./2026-03-09T08-00-00.000+08-00-openclaw-backup.tar.gz
+restore_dir="$(mktemp -d -t openclaw-restore.XXXXXX)"
+tar -xzf ./2026-03-09T08-00-00.000+08-00-openclaw-backup.tar.gz -C "$restore_dir"
+cat "$restore_dir"/*-openclaw-backup/manifest.json
+```
+
+The archive stores files under `payload/posix/...`, `payload/windows/...`, or `payload/relative/...` according to their original path. Use `manifest.json` as the source of truth for the original absolute paths before copying anything back.
+
+The `backup verify` command checks archive structure and payload layout. It does not authenticate the archive or make untrusted content safe to extract or restore.
+
+Before overwriting a live install:
+
+- Run `openclaw backup verify <archive>` before extracting the archive.
+- Stop the Gateway and any node hosts that use the files you are restoring.
+- Make a fresh backup of the current state, or move the current directories aside.
+- Restore the smallest set of paths needed, such as only the config file for a config rollback.
+- Restart OpenClaw and run `openclaw doctor` after the restore.
+
+For a full local restore, the usual targets are the state directory, active config file, credentials directory, and any workspace directories listed in the manifest. Do not restore onto a running service.
+
 ## Size and performance
 
 OpenClaw does not enforce a built-in maximum backup size or per-file size limit.
