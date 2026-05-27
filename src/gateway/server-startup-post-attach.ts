@@ -614,14 +614,21 @@ export async function startGatewaySidecars(params: {
               sessionsDir,
               cleanedLocks: result.cleaned,
             });
-          } else if (result.locks.length > 0) {
+          }
+          if (result.locks.length > 0) {
             const { markCrashedMainSessionsFromRemainingLocks } =
               await import("../agents/main-session-restart-recovery.js");
-            await markCrashedMainSessionsFromRemainingLocks({
-              sessionsDir,
-              remainingLocks: result.locks,
-              gatewayStartedAt,
-            });
+            const cleanedPaths = new Set(result.cleaned.map((l) => l.lockPath));
+            const remainingLocks = result.locks.filter(
+              (l) => !cleanedPaths.has(l.lockPath),
+            );
+            if (remainingLocks.length > 0) {
+              await markCrashedMainSessionsFromRemainingLocks({
+                sessionsDir,
+                remainingLocks,
+                gatewayStartedAt,
+              });
+            }
           }
         }
       } catch (err) {
