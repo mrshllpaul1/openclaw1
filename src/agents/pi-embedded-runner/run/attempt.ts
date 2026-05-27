@@ -70,6 +70,7 @@ import {
 import { resolveUserPath } from "../../../utils.js";
 import { normalizeMessageChannel } from "../../../utils/message-channel.js";
 import { isReasoningTagProvider } from "../../../utils/provider-utils.js";
+import { resolveAgentConfig } from "../../agent-scope-config.js";
 import { resolveAgentDir, resolveSessionAgentIds } from "../../agent-scope.js";
 import { createAnthropicPayloadLogger } from "../../anthropic-payload-log.js";
 import { listActiveProcessSessionReferences } from "../../bash-process-references.js";
@@ -2422,7 +2423,7 @@ export async function runEmbeddedAttempt(
     let systemPromptText = systemPromptOverride();
     prepStages.mark("system-prompt");
 
-    const compactionTimeoutMs = resolveCompactionTimeoutMs(params.config);
+    const compactionTimeoutMs = resolveCompactionTimeoutMs(params.config, sessionAgentId);
     const sessionWriteLockOptions = resolveEmbeddedAttemptSessionWriteLockOptions({
       config: params.config,
       compactionTimeoutMs,
@@ -2553,13 +2554,14 @@ export async function runEmbeddedAttempt(
         cwd: effectiveWorkspace,
         agentDir,
         cfg: params.config,
+        agentId: sessionAgentId,
         pluginMetadataSnapshot,
         contextTokenBudget: params.contextTokenBudget,
       });
       const piAutoCompactionGuardArgs = {
         settingsManager,
         contextEngineInfo: activeContextEngine?.info,
-        compactionMode: resolveEffectiveCompactionMode(params.config),
+        compactionMode: resolveEffectiveCompactionMode(params.config, sessionAgentId),
         silentOverflowProneProvider: isSilentOverflowProneModel({
           provider: params.provider,
           modelId: params.modelId,
@@ -2574,9 +2576,11 @@ export async function runEmbeddedAttempt(
         cfg: params.config,
         sessionManager,
         workspaceDir: effectiveWorkspace,
+        agentId: sessionAgentId,
         provider: params.provider,
         modelId: params.modelId,
         model: params.model,
+        modelRegistry: params.modelRegistry,
       });
       const resourceLoader = createEmbeddedPiResourceLoader({
         cwd: resolvedWorkspace,
@@ -2593,6 +2597,7 @@ export async function runEmbeddedAttempt(
       applyPiCompactionSettingsFromConfig({
         settingsManager,
         cfg: params.config,
+        agentId: sessionAgentId,
         contextTokenBudget: params.contextTokenBudget,
       });
       applyPiAutoCompactionGuard(piAutoCompactionGuardArgs);
@@ -2854,7 +2859,11 @@ export async function runEmbeddedAttempt(
         agentId: sessionAgentId,
       });
       const midTurnPrecheckEnabled =
-        params.config?.agents?.defaults?.compaction?.midTurnPrecheck?.enabled === true;
+        (params.config && sessionAgentId
+          ? (resolveAgentConfig(params.config, sessionAgentId)?.compaction ??
+            params.config.agents?.defaults?.compaction)
+          : params.config?.agents?.defaults?.compaction
+        )?.midTurnPrecheck?.enabled === true;
       let pendingMidTurnPrecheckRequest: MidTurnPrecheckRequest | null = null;
       const onMidTurnPrecheck = (request: MidTurnPrecheckRequest) => {
         pendingMidTurnPrecheckRequest = request;
@@ -2891,6 +2900,7 @@ export async function runEmbeddedAttempt(
               workspaceDir: effectiveWorkspace,
               agentDir,
               tokenBudget: params.contextTokenBudget,
+              activeAgentId: sessionAgentId,
               promptCache:
                 promptCache ??
                 buildLoopPromptCacheInfo({
@@ -3769,7 +3779,7 @@ export async function runEmbeddedAttempt(
 
       let abortWarnTimer: NodeJS.Timeout | undefined;
       const isProbeSession = params.sessionId?.startsWith("probe-") ?? false;
-      const compactionTimeoutMs = resolveCompactionTimeoutMs(params.config);
+      const compactionTimeoutMs = resolveCompactionTimeoutMs(params.config, sessionAgentId);
       let abortTimer: NodeJS.Timeout | undefined;
       let compactionGraceUsed = false;
       const scheduleAbortTimer = (delayMs: number, reason: "initial" | "compaction-grace") => {
@@ -4712,6 +4722,7 @@ export async function runEmbeddedAttempt(
             timedOutDuringCompaction,
             compactionOccurredThisAttempt,
             config: params.config,
+            agentId: sessionAgentId,
             provider: params.provider,
             modelId: params.modelId,
             modelApi: params.model.api,
@@ -4880,7 +4891,7 @@ export async function runEmbeddedAttempt(
             !timedOut &&
             !idleTimedOut &&
             !timedOutDuringCompaction &&
-            shouldRotateCompactionTranscript(params.config)
+            shouldRotateCompactionTranscript(params.config, sessionAgentId)
           ) {
             try {
               const rotation = await rotateTranscriptAfterCompaction({
