@@ -462,6 +462,7 @@ export async function startGatewaySidecars(params: {
   startupTrace?: GatewayStartupTrace;
 }) {
   const postReadySidecars: GatewayPostReadySidecarHandle[] = [];
+  const gatewayStartedAt = Date.now();
 
   const internalHooksConfigured = hasConfiguredInternalHooks(params.cfg);
   await measureStartup(params.startupTrace, "sidecars.internal-hooks", async () => {
@@ -614,6 +615,21 @@ export async function startGatewaySidecars(params: {
               sessionsDir,
               cleanedLocks: result.cleaned,
             });
+          }
+          if (result.locks.length > 0) {
+            const { markCrashedMainSessionsFromRemainingLocks } =
+              await import("../agents/main-session-restart-recovery.js");
+            const cleanedPaths = new Set(result.cleaned.map((l) => l.lockPath));
+            const remainingLocks = result.locks.filter(
+              (l) => !cleanedPaths.has(l.lockPath),
+            );
+            if (remainingLocks.length > 0) {
+              await markCrashedMainSessionsFromRemainingLocks({
+                sessionsDir,
+                remainingLocks,
+                gatewayStartedAt,
+              });
+            }
           }
         }
       } catch (err) {
