@@ -11,6 +11,7 @@ import {
 } from "../infra/fs-safe.js";
 import { expandHomePrefix, resolveOsHomeDir } from "../infra/home-dir.js";
 import { hasEncodedFileUrlSeparator, trySafeFileURLToPath } from "../infra/local-file-access.js";
+import { resolveInboundMediaReference } from "../media/media-reference.js";
 import { detectMime } from "../media/mime.js";
 import { sniffMimeFromBase64 } from "../media/sniff-mime-from-base64.js";
 import type { ImageSanitizationLimits } from "./image-sanitization.js";
@@ -728,6 +729,7 @@ export function wrapToolWorkspaceRootGuardWithOptions(
     containerWorkdir?: string;
     pathParamKeys?: readonly string[];
     normalizeGuardedPathParams?: boolean;
+    allowManagedInboundMediaReferences?: boolean;
   },
 ): AnyAgentTool {
   const pathParamKeys =
@@ -741,6 +743,14 @@ export function wrapToolWorkspaceRootGuardWithOptions(
         const filePath = record?.[key];
         if (typeof filePath !== "string" || !filePath.trim()) {
           continue;
+        }
+        if (options?.allowManagedInboundMediaReferences) {
+          const mediaReference = await resolveInboundMediaReference(filePath);
+          if (mediaReference) {
+            normalizedRecord ??= { ...record };
+            normalizedRecord[key] = mediaReference.physicalPath;
+            continue;
+          }
         }
         let guardedRoot = root;
         const workspaceMapping = mapContainerPathToRoot({
@@ -879,19 +889,29 @@ export function createOpenClawReadTool(
     execute: async (toolCallId, params, signal) => {
       const record = getToolParamsRecord(params);
       assertRequiredParams(record, REQUIRED_PARAM_GROUPS.read, base.name);
+      const readArgs = record ? { ...record } : {};
+      const originalFilePath = typeof record?.path === "string" ? record.path : "<unknown>";
+      if (typeof record?.path === "string") {
+        const mediaReference = await resolveInboundMediaReference(record.path);
+        if (mediaReference) {
+          readArgs.path = mediaReference.physicalPath;
+        }
+      }
       const result = await executeReadWithAdaptivePaging({
         base,
         toolCallId,
-        args: record ?? {},
+        args: readArgs,
         signal,
         maxBytes: resolveAdaptiveReadMaxBytes(options),
       });
-      const filePath = typeof record?.path === "string" ? record.path : "<unknown>";
       const strippedDetailsResult = stripReadTruncationContentDetails(result);
-      const normalizedResult = await normalizeReadImageResult(strippedDetailsResult, filePath);
+      const normalizedResult = await normalizeReadImageResult(
+        strippedDetailsResult,
+        originalFilePath,
+      );
       return sanitizeToolResultImages(
         normalizedResult,
-        `read:${filePath}`,
+        `read:${originalFilePath}`,
         options?.imageSanitization,
       );
     },
