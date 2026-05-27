@@ -27,6 +27,7 @@ import {
   validateAnthropicTurns,
   validateGeminiTurns,
 } from "../pi-embedded-helpers.js";
+import { normalizeProviderId } from "../provider-id.js";
 import {
   sanitizeToolCallInputs,
   sanitizeToolUseResultPairing,
@@ -741,7 +742,9 @@ export async function sanitizeSessionHistory(params: {
     ? dropReasoningFromHistory(validatedThinkingSignatures)
     : validatedThinkingSignatures;
   const droppedThinking = policy.dropThinkingBlocks
-    ? dropThinkingBlocks(droppedReasoning)
+    ? dropThinkingBlocks(droppedReasoning, {
+        preserveLatestAssistant: normalizeProviderId(params.provider ?? "") !== "github-copilot",
+      })
     : droppedReasoning;
   const sanitizedToolCalls = sanitizeToolCallInputs(droppedThinking, {
     allowedToolNames: params.allowedToolNames,
