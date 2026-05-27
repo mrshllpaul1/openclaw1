@@ -15,6 +15,7 @@ Docs: https://docs.openclaw.ai
 - Gateway: keep dev smoke scripts on the current protocol version and make the kitchen-sink RPC walk fail on dropped diagnostics or aggregate Gateway RSS spikes.
 - Gateway: make the CPU scenario checker fail when completed Gateway runs report hot CPU observations instead of only writing them to artifacts.
 - CLI: bound startup-memory probes so a hung startup command fails with timeout guidance instead of hanging the memory gate indefinitely.
+- Control UI/chat: keep manual chat scroll position from snapping back to the bottom while streaming until the user returns near the bottom. Thanks @enis-uys.
 
 ## 2026.5.26
 
