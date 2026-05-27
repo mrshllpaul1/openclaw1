@@ -285,10 +285,10 @@ async function resolveProviderUsageAuthViaPlugin(params: {
       },
     },
   });
-  if (resolved === undefined) {
+  if (!resolved) {
     return { handled: false, auth: null };
   }
-  if (!resolved?.token) {
+  if (!resolved.token) {
     return { handled: true, auth: null };
   }
   return {

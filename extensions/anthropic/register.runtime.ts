@@ -545,7 +545,7 @@ async function resolveAnthropicUsageAuth(ctx: ProviderResolveUsageAuthContext) {
     return { token: apiKey };
   }
 
-  return null;
+  return { token: "" };
 }
 
 export function buildAnthropicProvider(): ProviderPlugin {

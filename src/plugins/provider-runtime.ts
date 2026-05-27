@@ -669,7 +669,11 @@ export async function resolveProviderUsageAuthWithPlugin(params: {
   if (!plugin?.resolveUsageAuth) {
     return undefined;
   }
-  return (await plugin.resolveUsageAuth(params.context)) ?? null;
+  const result = await plugin.resolveUsageAuth(params.context);
+  if (!result) {
+    return undefined;
+  }
+  return result;
 }
 
 export async function resolveProviderUsageSnapshotWithPlugin(params: {
