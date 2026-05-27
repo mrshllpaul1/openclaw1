@@ -178,6 +178,7 @@ type MockNpmPackage = {
   skipLockfileEntry?: boolean;
   packArchivePath?: string;
   packTarballName?: string;
+  viewFailure?: string;
 };
 
 function writeNpmRootPackageLock(params: {
@@ -303,6 +304,16 @@ function mockNpmViewAndInstallMany(packages: MockNpmPackage[]) {
       }
       const viewPackage = viewPackagesByArgv.get(argvKey);
       if (viewPackage) {
+        if (viewPackage.viewFailure) {
+          return {
+            code: 1,
+            stdout: "",
+            stderr: viewPackage.viewFailure,
+            signal: null,
+            killed: false,
+            termination: "exit" as const,
+          };
+        }
         return successfulSpawn(
           JSON.stringify({
             name: viewPackage.packageName,
@@ -490,9 +501,8 @@ describe("installPluginFromNpmSpec", () => {
       logger: { info: () => {}, warn: () => {} },
     });
 
-    expect(result.ok).toBe(true);
     if (!result.ok) {
-      return;
+      throw new Error(result.error);
     }
     expect(result.pluginId).toBe("pack-demo");
     expect(result.targetDir).toBe(path.join(npmRoot, "node_modules", "@openclaw/pack-demo"));
@@ -575,9 +585,8 @@ describe("installPluginFromNpmSpec", () => {
       logger: { info: () => {}, warn: () => {} },
     });
 
-    expect(result.ok).toBe(true);
     if (!result.ok) {
-      return;
+      throw new Error(result.error);
     }
     expect(result.pluginId).toBe("voice-call");
     expect(result.targetDir).toBe(path.join(npmRoot, "node_modules", "@openclaw/voice-call"));
@@ -614,6 +623,292 @@ describe("installPluginFromNpmSpec", () => {
       await fs.promises.readFile(path.join(npmRoot, "package.json"), "utf8"),
     ) as { dependencies?: Record<string, string> };
     expect(manifest.dependencies?.["mutable-plugin"]).toBe("1.2.3");
+  });
+
+  it("reuses a newer installed managed dependency during update instead of downgrading", async () => {
+    const npmRoot = path.join(suiteTempRootTracker.makeTempDir(), "npm");
+    const packageName = "@martian-engineering/lossless-claw";
+    fs.mkdirSync(npmRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(npmRoot, "package.json"),
+      `${JSON.stringify(
+        {
+          private: true,
+          dependencies: {
+            [packageName]: "0.11.2",
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    writeInstalledNpmPlugin({
+      npmRoot,
+      packageName,
+      version: "0.11.2",
+      pluginId: "lossless-claw",
+    });
+    writeNpmRootPackageLock({
+      npmRoot,
+      dependencies: {
+        [packageName]: "0.11.2",
+      },
+      packages: [
+        {
+          packageName,
+          version: "0.11.2",
+          npmRoot,
+          pluginId: "lossless-claw",
+        },
+      ],
+    });
+    mockNpmViewAndInstall({
+      spec: `${packageName}@0.10.0`,
+      packageName,
+      version: "0.10.0",
+      pluginId: "lossless-claw",
+      npmRoot,
+    });
+
+    const result = await installPluginFromNpmSpec({
+      spec: `${packageName}@0.10.0`,
+      npmDir: npmRoot,
+      mode: "update",
+      logger: { info: () => {}, warn: () => {} },
+    });
+
+    if (!result.ok) {
+      throw new Error(result.error);
+    }
+    expect(result.pluginId).toBe("lossless-claw");
+    expect(result.version).toBe("0.11.2");
+    expect(result.npmResolution?.version).toBe("0.11.2");
+    const installCalls = runCommandWithTimeoutMock.mock.calls.filter((call) =>
+      isManagedNpmInstallCommand(call[0]),
+    );
+    expect(installCalls).toHaveLength(0);
+    const manifest = JSON.parse(
+      await fs.promises.readFile(path.join(npmRoot, "package.json"), "utf8"),
+    ) as { dependencies?: Record<string, string> };
+    expect(manifest.dependencies?.[packageName]).toBe("0.11.2");
+  });
+
+  it("reinstalls when package-lock preserves a newer pin but node_modules has an older package", async () => {
+    const npmRoot = path.join(suiteTempRootTracker.makeTempDir(), "npm");
+    const packageName = "@martian-engineering/lossless-claw";
+    fs.mkdirSync(npmRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(npmRoot, "package.json"),
+      `${JSON.stringify(
+        {
+          private: true,
+          dependencies: {
+            [packageName]: "0.11.2",
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    writeInstalledNpmPlugin({
+      npmRoot,
+      packageName,
+      version: "0.10.0",
+      pluginId: "lossless-claw",
+    });
+    writeNpmRootPackageLock({
+      npmRoot,
+      dependencies: {
+        [packageName]: "0.11.2",
+      },
+      packages: [
+        {
+          packageName,
+          version: "0.11.2",
+          npmRoot,
+          pluginId: "lossless-claw",
+        },
+      ],
+    });
+    mockNpmViewAndInstall({
+      spec: `${packageName}@0.10.0`,
+      packageName,
+      version: "0.11.2",
+      pluginId: "lossless-claw",
+      npmRoot,
+      expectedDependencySpec: "0.11.2",
+    });
+
+    const result = await installPluginFromNpmSpec({
+      spec: `${packageName}@0.10.0`,
+      npmDir: npmRoot,
+      mode: "update",
+      logger: { info: () => {}, warn: () => {} },
+    });
+
+    if (!result.ok) {
+      throw new Error(result.error);
+    }
+    expect(result.pluginId).toBe("lossless-claw");
+    expect(result.version).toBe("0.11.2");
+    expect(result.npmResolution?.version).toBe("0.11.2");
+    const installCalls = runCommandWithTimeoutMock.mock.calls.filter((call) =>
+      isManagedNpmInstallCommand(call[0]),
+    );
+    expect(installCalls).toHaveLength(1);
+    const installedManifest = JSON.parse(
+      await fs.promises.readFile(
+        path.join(npmRoot, "node_modules", ...packageName.split("/"), "package.json"),
+        "utf8",
+      ),
+    ) as { version?: string };
+    expect(installedManifest.version).toBe("0.11.2");
+    const manifest = JSON.parse(
+      await fs.promises.readFile(path.join(npmRoot, "package.json"), "utf8"),
+    ) as { dependencies?: Record<string, string> };
+    expect(manifest.dependencies?.[packageName]).toBe("0.11.2");
+  });
+
+  it("installs a newer managed dependency pin with matching metadata when lockfile metadata is missing", async () => {
+    const npmRoot = path.join(suiteTempRootTracker.makeTempDir(), "npm");
+    const packageName = "@martian-engineering/lossless-claw";
+    fs.mkdirSync(npmRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(npmRoot, "package.json"),
+      `${JSON.stringify(
+        {
+          private: true,
+          dependencies: {
+            [packageName]: "0.11.2",
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    writeInstalledNpmPlugin({
+      npmRoot,
+      packageName,
+      version: "0.11.2",
+      pluginId: "lossless-claw",
+    });
+    mockNpmViewAndInstallMany([
+      {
+        spec: `${packageName}@0.10.0`,
+        packageName,
+        version: "0.10.0",
+        pluginId: "lossless-claw",
+        integrity: "sha512-old",
+        shasum: "oldshasum",
+        npmRoot,
+      },
+      {
+        spec: `${packageName}@0.11.2`,
+        packageName,
+        version: "0.11.2",
+        pluginId: "lossless-claw",
+        integrity: "sha512-new",
+        shasum: "newshasum",
+        expectedDependencySpec: "0.11.2",
+        npmRoot,
+      },
+    ]);
+
+    const result = await installPluginFromNpmSpec({
+      spec: `${packageName}@0.10.0`,
+      npmDir: npmRoot,
+      mode: "update",
+      logger: { info: () => {}, warn: () => {} },
+    });
+
+    if (!result.ok) {
+      throw new Error(result.error);
+    }
+    expect(result.pluginId).toBe("lossless-claw");
+    expect(result.version).toBe("0.11.2");
+    expect(result.npmResolution?.version).toBe("0.11.2");
+    expect(result.npmResolution?.integrity).toBe("sha512-new");
+    expect(result.npmResolution?.shasum).toBe("newshasum");
+    const installCalls = runCommandWithTimeoutMock.mock.calls.filter((call) =>
+      isManagedNpmInstallCommand(call[0]),
+    );
+    expect(installCalls).toHaveLength(1);
+    const manifest = JSON.parse(
+      await fs.promises.readFile(path.join(npmRoot, "package.json"), "utf8"),
+    ) as { dependencies?: Record<string, string> };
+    expect(manifest.dependencies?.[packageName]).toBe("0.11.2");
+  });
+
+  it("fails closed when preserved newer managed dependency metadata cannot be resolved", async () => {
+    const npmRoot = path.join(suiteTempRootTracker.makeTempDir(), "npm");
+    const packageName = "@martian-engineering/lossless-claw";
+    fs.mkdirSync(npmRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(npmRoot, "package.json"),
+      `${JSON.stringify(
+        {
+          private: true,
+          dependencies: {
+            [packageName]: "0.11.2",
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    writeInstalledNpmPlugin({
+      npmRoot,
+      packageName,
+      version: "0.11.2",
+      pluginId: "lossless-claw",
+    });
+    mockNpmViewAndInstallMany([
+      {
+        spec: `${packageName}@0.10.0`,
+        packageName,
+        version: "0.10.0",
+        pluginId: "lossless-claw",
+        integrity: "sha512-old",
+        shasum: "oldshasum",
+        npmRoot,
+      },
+      {
+        spec: `${packageName}@0.11.2`,
+        packageName,
+        version: "0.11.2",
+        pluginId: "lossless-claw",
+        npmRoot,
+        viewFailure: "npm ERR! registry unavailable",
+      },
+    ]);
+
+    const result = await installPluginFromNpmSpec({
+      spec: `${packageName}@0.10.0`,
+      npmDir: npmRoot,
+      mode: "update",
+      logger: { info: () => {}, warn: () => {} },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.error).toContain(
+      `Failed to resolve npm metadata for preserved newer managed dependency ${packageName}@0.11.2`,
+    );
+    expect(result.error).toContain("npm view failed: npm ERR! registry unavailable");
+    const installCalls = runCommandWithTimeoutMock.mock.calls.filter((call) =>
+      isManagedNpmInstallCommand(call[0]),
+    );
+    expect(installCalls).toHaveLength(0);
+    const manifest = JSON.parse(
+      await fs.promises.readFile(path.join(npmRoot, "package.json"), "utf8"),
+    ) as { dependencies?: Record<string, string> };
+    expect(manifest.dependencies?.[packageName]).toBe("0.11.2");
   });
 
   it("rejects npm installs when the installed artifact drifts from verified metadata", async () => {

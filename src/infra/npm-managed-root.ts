@@ -10,6 +10,7 @@ import { readJson, readJsonIfExists, writeJson } from "./json-files.js";
 import type { ParsedRegistryNpmSpec } from "./npm-registry-spec.js";
 import { resolveOpenClawPackageRootSync } from "./openclaw-root.js";
 import { createSafeNpmInstallArgs, createSafeNpmInstallEnv } from "./safe-package-install.js";
+import { compareComparableSemver, parseComparableSemver } from "./semver-compare.js";
 
 type ManagedNpmRootManifest = {
   private?: boolean;
@@ -238,6 +239,7 @@ export async function upsertManagedNpmRootDependency(params: {
   dependencySpec: string;
   managedOverrides?: Record<string, unknown>;
   omitUnsupportedManagedOverrides?: boolean;
+  preserveNewerExistingDependency?: boolean;
 }): Promise<void> {
   await fs.mkdir(params.npmRoot, { recursive: true });
   const manifestPath = path.join(params.npmRoot, "package.json");
@@ -256,12 +258,18 @@ export async function upsertManagedNpmRootDependency(params: {
     current: manifest.openclaw,
     managedOverrideKeys,
   });
+  const existingDependencySpec = dependencies[params.packageName];
+  const nextDependencySpec =
+    params.preserveNewerExistingDependency &&
+    isExactDependencySpecNewer(existingDependencySpec, params.dependencySpec)
+      ? existingDependencySpec
+      : params.dependencySpec;
   const next: ManagedNpmRootManifest = {
     ...manifest,
     private: true,
     dependencies: {
       ...dependencies,
-      [params.packageName]: params.dependencySpec,
+      [params.packageName]: nextDependencySpec,
     },
   };
   if (Object.keys(overrides).length > 0) {
@@ -275,6 +283,25 @@ export async function upsertManagedNpmRootDependency(params: {
     delete next.openclaw;
   }
   await writeJson(manifestPath, next, { trailingNewline: true });
+}
+
+function isExactDependencySpecNewer(existing: string | undefined, requested: string): boolean {
+  const existingVersion = parseComparableSemver(existing);
+  const requestedVersion = parseComparableSemver(requested);
+  if (!existingVersion || !requestedVersion) {
+    return false;
+  }
+  const comparison = compareComparableSemver(existingVersion, requestedVersion);
+  return comparison !== null && comparison > 0;
+}
+
+export async function readManagedNpmRootDependencySpec(params: {
+  npmRoot: string;
+  packageName: string;
+}): Promise<string | undefined> {
+  const manifestPath = path.join(params.npmRoot, "package.json");
+  const manifest = await readManagedNpmRootManifest(manifestPath);
+  return readDependencyRecord(manifest.dependencies)[params.packageName];
 }
 
 function isOptionalPeerDependency(manifest: Record<string, unknown>, peerName: string): boolean {
