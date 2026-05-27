@@ -12,12 +12,6 @@ type AcquireSessionWriteLock = typeof acquireSessionWriteLock;
 type ActiveWriteLockState = {
   active: boolean;
 };
-type ActiveSessionEventProcessingState = {
-  session: unknown;
-  active: boolean;
-};
-
-const activeSessionEventProcessing = new AsyncLocalStorage<ActiveSessionEventProcessingState>();
 
 type LockOptions = {
   sessionFile: string;
@@ -75,6 +69,32 @@ type PromptReleaseStreamFn = ((...args: unknown[]) => unknown) & {
 type LockableFunction = ((...args: unknown[]) => unknown) & {
   __openclawSessionWriteLockInstalled?: boolean;
 };
+
+type SessionEventHookContext = {
+  session: unknown;
+  active: boolean;
+};
+
+const sessionEventHookContext = new AsyncLocalStorage<SessionEventHookContext>();
+
+function isProcessingAgentEventInCurrentChain(session: unknown): boolean {
+  const context = sessionEventHookContext.getStore();
+  return context?.active === true && context.session === session;
+}
+
+async function withProcessingAgentEvent<T>(
+  session: unknown,
+  run: () => Promise<T> | T,
+): Promise<T> {
+  const context: SessionEventHookContext = { session, active: true };
+  return await sessionEventHookContext.run(context, async () => {
+    try {
+      return await run();
+    } finally {
+      context.active = false;
+    }
+  });
+}
 
 function sessionHasExtensionHandlers(session: SessionEventProcessor, eventType: string): boolean {
   const extensionRunner = session["_extensionRunner"];
@@ -496,10 +516,6 @@ function readSessionFileFingerprintSync(sessionFile: string): SessionFileFingerp
 }
 
 async function waitForSessionEventQueue(session: unknown): Promise<void> {
-  const activeEventProcessing = activeSessionEventProcessing.getStore();
-  if (activeEventProcessing?.active === true && activeEventProcessing.session === session) {
-    return;
-  }
   const owner = session as SessionEventQueueOwner;
   for (let attempts = 0; attempts < 5; attempts += 1) {
     const queue = owner?.["_agentEventQueue"];
@@ -515,6 +531,15 @@ async function waitForSessionEventQueue(session: unknown): Promise<void> {
   if (queue && typeof queue.then === "function") {
     await Promise.resolve(queue).catch(() => {});
   }
+}
+
+async function waitForSessionEventQueueBeforeHook(session: unknown): Promise<void> {
+  // Hook calls made by _processAgentEvent are already inside the current queue
+  // entry. Draining there waits on itself; detached/external hook work still drains.
+  if (isProcessingAgentEventInCurrentChain(session)) {
+    return;
+  }
+  await waitForSessionEventQueue(session);
 }
 
 function installAwaitableSessionEventQueue(session: unknown): void {
@@ -577,16 +602,11 @@ export function installSessionEventWriteLock(params: {
     this: unknown,
     event: unknown,
   ) {
-    const activeEventProcessing = { session, active: true };
-    return await activeSessionEventProcessing.run(activeEventProcessing, async () => {
-      try {
-        if (!eventMayReachTranscriptWriters(session, event)) {
-          return await original.call(this, event);
-        }
-        return await params.withSessionWriteLock(async () => await original.call(this, event));
-      } finally {
-        activeEventProcessing.active = false;
+    return await withProcessingAgentEvent(session, async () => {
+      if (!eventMayReachTranscriptWriters(session, event)) {
+        return await original.call(this, event);
       }
+      return await params.withSessionWriteLock(async () => await original.call(this, event));
     });
   };
 }
@@ -602,28 +622,28 @@ export function installSessionExternalHookWriteLock(params: {
       owner: agent as Record<string, unknown>,
       key: "beforeToolCall",
       shouldLock: () => true,
-      waitBeforeLock: () => waitForSessionEventQueue(session),
+      waitBeforeLock: () => waitForSessionEventQueueBeforeHook(session),
       withSessionWriteLock: params.withSessionWriteLock,
     });
     installLockableFunction({
       owner: agent as Record<string, unknown>,
       key: "afterToolCall",
       shouldLock: () => sessionHasExtensionHandlers(session, "tool_result"),
-      waitBeforeLock: () => waitForSessionEventQueue(session),
+      waitBeforeLock: () => waitForSessionEventQueueBeforeHook(session),
       withSessionWriteLock: params.withSessionWriteLock,
     });
     installLockableFunction({
       owner: agent as Record<string, unknown>,
       key: "onPayload",
       shouldLock: () => sessionHasExtensionHandlers(session, "before_provider_request"),
-      waitBeforeLock: () => waitForSessionEventQueue(session),
+      waitBeforeLock: () => waitForSessionEventQueueBeforeHook(session),
       withSessionWriteLock: params.withSessionWriteLock,
     });
     installLockableFunction({
       owner: agent as Record<string, unknown>,
       key: "onResponse",
       shouldLock: () => sessionHasExtensionHandlers(session, "after_provider_response"),
-      waitBeforeLock: () => waitForSessionEventQueue(session),
+      waitBeforeLock: () => waitForSessionEventQueueBeforeHook(session),
       withSessionWriteLock: params.withSessionWriteLock,
     });
   }
