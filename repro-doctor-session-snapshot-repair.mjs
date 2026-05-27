@@ -81,14 +81,37 @@ function repairStalePaths(sessionsFile, cachedPath, expectedPath) {
   const jsonEscaped = JSON.stringify(cachedPath).slice(1, -1);
   const jsonEscapedExpected = JSON.stringify(expectedPath).slice(1, -1);
   
-  // Try JSON-escaped form first (handles Windows backslashes in JSON)
+  // Generate XML-escaped forms for skillsSnapshot.prompt paths
+  // The scanner decodes XML entities before setting finding.cachedPath,
+  // but the stored prompt contains XML-escaped text (e.g. &amp;)
+  const xmlEscaped = cachedPath
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+  const xmlEscapedExpected = expectedPath
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+  
+  // 1. Replace JSON-escaped paths (handles Windows backslashes, unicode, etc.)
   if (fixed.includes(jsonEscaped)) {
     const occurrences = fixed.split(jsonEscaped).length - 1;
     fixed = fixed.replaceAll(jsonEscaped, jsonEscapedExpected);
     count += occurrences;
   }
   
-  // Try raw unescaped form as fallback
+  // 2. Replace XML-escaped paths (for skillsSnapshot.prompt locations)
+  if (fixed.includes(xmlEscaped)) {
+    const occurrences = fixed.split(xmlEscaped).length - 1;
+    fixed = fixed.replaceAll(xmlEscaped, xmlEscapedExpected);
+    count += occurrences;
+  }
+  
+  // 3. Replace raw unescaped paths as a fallback for non-JSON-escaped storage
   if (fixed.includes(cachedPath)) {
     const occurrences = fixed.split(cachedPath).length - 1;
     fixed = fixed.replaceAll(cachedPath, expectedPath);
@@ -247,8 +270,52 @@ async function main() {
   }
   console.log();
 
-  // ─── Scenario 4: Idempotent — second run finds nothing ──────────────────
-  console.log("Scenario 4: Idempotent — second run finds nothing");
+  // ─── Scenario 4: XML-escaped prompt paths — entity-encoded in file ─────
+  console.log("Scenario 4: XML-escaped prompt paths — entity-encoded in file");
+  
+  // Paths with characters that get XML-escaped in skillsSnapshot.prompt
+  const xmlStaleRoot = "/home/user/.local/share/pnpm/global/5/node_modules/openclaw@2026.5.20_types+express@5.0.6";
+  const xmlLiveRoot = "/home/user/.local/share/pnpm/global/5/node_modules/openclaw@2026.5.20";
+  
+  // Manually construct JSON with XML-escaped paths (as openclaw stores them)
+  // The prompt field contains XML entities like &amp; for &
+  const xmlEscapedPrompt = `Use <location>${xmlStaleRoot.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}/skills/my-skill/SKILL.md</location>`;
+  const xmlSessionsJson = JSON.stringify({
+    "session-xml": {
+      skillsSnapshot: {
+        prompt: xmlEscapedPrompt,
+      },
+    },
+  });
+  
+  const xmlFile = join(testDir, "xml-sessions.json");
+  writeFileSync(xmlFile, xmlSessionsJson);
+  
+  const { fixed: xmlFixed, count: xmlCount } = repairStalePaths(xmlFile, xmlStaleRoot, xmlLiveRoot);
+  writeFileSync(xmlFile, xmlFixed);
+  
+  const repairedXml = readFileSync(xmlFile, "utf-8");
+  // The XML-escaped live root should appear in the repaired file
+  const xmlLiveEscaped = xmlLiveRoot.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const hasXmlLive = repairedXml.includes(xmlLiveEscaped);
+  const hasXmlStale = repairedXml.includes(xmlStaleRoot.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+  
+  console.log(`  Input: Path with & character (XML-escaped as &amp;)`);
+  console.log(`  XML-escaped stale root: ${xmlStaleRoot.replace(/&/g, "&amp;").substring(0, 50)}...`);
+  console.log(`  Repaired contains live root: ${hasXmlLive}`);
+  console.log(`  Repaired contains stale root: ${hasXmlStale}`);
+  
+  if (hasXmlLive && !hasXmlStale && xmlCount > 0) {
+    console.log("  PASS: XML-escaped prompt paths repaired correctly");
+    passed++;
+  } else {
+    console.log(`  FAIL: XML-escaped repair failed (count=${xmlCount}, hasLive=${hasXmlLive}, hasStale=${hasXmlStale})`);
+    failed++;
+  }
+  console.log();
+
+  // ─── Scenario 5: Idempotent — second run finds nothing ──────────────────
+  console.log("Scenario 5: Idempotent — second run finds nothing");
   
   const repairedData = JSON.parse(readFileSync(sessionsFile2, "utf-8"));
   const secondScanFindings = findStalePaths(repairedData, staleRoot, liveRoot);
@@ -272,14 +339,16 @@ async function main() {
   console.log("  Without repair: findings computed, stale paths persist");
   console.log("  With repair:    paths replaced, JSON valid, backup created");
   console.log("  Windows paths:  JSON-escaped backslash paths handled correctly");
+  console.log("  XML-escaped:    &amp; entity paths in prompt handled correctly");
   console.log("  Idempotent:     second scan finds nothing to repair");
   console.log();
   console.log(`  Results: ${passed} passed, ${failed} failed`);
   console.log();
-  console.log("  The repair uses JSON.stringify().slice(1,-1) to produce the");
-  console.log("  JSON-escaped form of each path, then replaces it in the raw");
-  console.log("  JSON text. This handles Windows backslashes, unicode escapes,");
-  console.log("  and special characters correctly.");
+  console.log("  The repair handles three path forms:");
+  console.log("  1. JSON-escaped (Windows backslashes, unicode)");
+  console.log("  2. XML-escaped (&amp; &lt; &gt; in skillsSnapshot.prompt)");
+  console.log("  3. Raw unescaped (fallback for non-encoded storage)");
+  console.log("  All forms are replaced with the live bundled skills root.");
   console.log("─".repeat(72));
 
   // Cleanup
