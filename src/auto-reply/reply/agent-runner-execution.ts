@@ -54,7 +54,7 @@ import {
 import { resolveSilentReplyPolicy } from "../../config/silent-reply.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { logVerbose } from "../../globals.js";
-import { emitAgentEvent, registerAgentRunContext } from "../../infra/agent-events.js";
+import { emitAgentEvent, onAgentEvent, registerAgentRunContext } from "../../infra/agent-events.js";
 import { isDiagnosticsEnabled } from "../../infra/diagnostic-events.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { logSessionTurnCreated } from "../../logging/diagnostic.js";
@@ -2019,6 +2019,37 @@ export async function runAgentTurnWithFallback(params: {
                 originatingChannel: params.followupRun.originatingChannel,
                 provider: params.sessionCtx.Provider,
               });
+              // Bridge stream:"thinking" agent events (cli-interactive MITM proxy
+              // thinking_delta) into onReasoningStream. Plain claude-cli routes its
+              // assistant text into the reasoning lane via runCliAgentWithLifecycle's
+              // reasoningBridge gate — that path is unchanged. cliThinkingArrived
+              // prevents the onReasoningText callback below from double-delivering.
+              let cliThinkingArrived = false;
+              const cliThinkingBridge = (() => {
+                let delivery = Promise.resolve<void>(undefined);
+                const rawUnsubscribe = onAgentEvent((evt) => {
+                  if (evt.runId !== runId || evt.stream !== "thinking") {
+                    return;
+                  }
+                  if (params.followupRun.run.silentExpected) {
+                    return;
+                  }
+                  const text = typeof evt.data?.text === "string" ? evt.data.text : undefined;
+                  if (!text) {
+                    return;
+                  }
+                  cliThinkingArrived = true;
+                  delivery = delivery
+                    .then(() => params.opts?.onReasoningStream?.({ text }) ?? Promise.resolve())
+                    .catch(() => undefined);
+                });
+                return {
+                  unsubscribe: rawUnsubscribe,
+                  async drain(): Promise<void> {
+                    await delivery;
+                  },
+                };
+              })();
               const result = await agentTurnTiming.measure("cli_run", () =>
                 runCliAgentWithLifecycle({
                   runId,
@@ -2033,6 +2064,12 @@ export async function runAgentTurnWithFallback(params: {
                     await params.opts.onPartialReply({ text: textForTyping });
                   },
                   onReasoningText: async (text) => {
+                    // Skip when the cli-interactive MITM proxy is already feeding
+                    // thinking_delta into the reasoning lane (cliThinkingBridge
+                    // above) — otherwise we'd double-deliver.
+                    if (cliThinkingArrived) {
+                      return;
+                    }
                     await params.opts?.onReasoningStream?.({ text });
                   },
                   onErrorBeforeLifecycle: async () => {
@@ -2112,7 +2149,10 @@ export async function runAgentTurnWithFallback(params: {
                         })()
                       : rawResult,
                 }),
-              );
+              ).finally(async () => {
+                cliThinkingBridge.unsubscribe();
+                await cliThinkingBridge.drain();
+              });
               bootstrapPromptWarningSignaturesSeen = resolveBootstrapWarningSignaturesSeen(
                 result.meta?.systemPromptReport,
               );
