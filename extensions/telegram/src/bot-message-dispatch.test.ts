@@ -2483,6 +2483,57 @@ describe("dispatchTelegramMessage draft streaming", () => {
     expect(deliverReplies).not.toHaveBeenCalled();
   });
 
+  it("does not duplicate tool summaries already represented by Telegram progress events", async () => {
+    const draftStream = createSequencedDraftStream(2001);
+    createTelegramDraftStream.mockReturnValue(draftStream);
+    dispatchReplyWithBufferedBlockDispatcher.mockImplementation(async ({ replyOptions }) => {
+      await replyOptions?.onReplyStart?.();
+      await replyOptions?.onAssistantMessageStart?.();
+      await replyOptions?.onToolStart?.({
+        name: "exec",
+        phase: "start",
+        args: { command: "python - <<'PY'\nprint('x')\nPY" },
+      });
+      await replyOptions?.onItemEvent?.({
+        kind: "status",
+        title: "Fast",
+        phase: "update",
+        summary: "💨Fast: auto-off(32s>=30s)",
+      });
+      await replyOptions?.onToolResult?.({
+        text: "🛠️ `run python inline script (heredoc)`",
+      });
+      await replyOptions?.onToolResult?.({
+        text: "💨Fast: auto-off(32s>=30s)",
+        channelData: { openclawProgressKind: "fast-mode-auto" },
+      });
+      await replyOptions?.onToolStart?.({
+        name: "exec",
+        phase: "start",
+        args: { command: "cat ~/src/browser-harness/SKILL.md | sed -n '1,80p'" },
+      });
+      await replyOptions?.onToolResult?.({
+        text: "🛠️ `show ~/src/browser-harness/SKILL.md -> print lines 1-80`",
+      });
+      return { queuedFinal: false };
+    });
+
+    await dispatchWithContext({
+      context: createContext(),
+      streamMode: "progress",
+      telegramCfg: { streaming: { mode: "progress", progress: { label: "Shelling" } } },
+    });
+
+    expect(draftStream.update).toHaveBeenLastCalledWith(
+      "Shelling\n\n`🛠️ run python inline script (heredoc)`\n`💨Fast: auto-off(32s>=30s)`\n`🛠️ show ~/src/browser-harness/SKILL.md -> print lines 1-80`",
+    );
+    const renderedDraft = draftStream.update.mock.calls.at(-1)?.[0] ?? "";
+    expect(renderedDraft.match(/run python inline script/g)).toHaveLength(1);
+    expect(renderedDraft.match(/Fast: auto-off/g)).toHaveLength(1);
+    expect(renderedDraft.match(/print lines 1-80/g)).toHaveLength(1);
+    expect(deliverReplies).not.toHaveBeenCalled();
+  });
+
   it("falls back to normal send for error payloads and clears the pending stream", async () => {
     const { answerDraftStream } = setupDraftStreams({ answerMessageId: 2001 });
     dispatchReplyWithBufferedBlockDispatcher.mockImplementation(async ({ dispatcherOptions }) => {

@@ -132,6 +132,74 @@ describe("runEmbeddedPiAgent fast auto progress", () => {
     expect(toolResults.map((payload) => payload.text)).toContain("💨Fast: auto-on");
   });
 
+  it("emits one auto-off notice at the first completed boundary past the threshold", async () => {
+    vi.useFakeTimers();
+
+    const events: Array<{
+      data?: { summary?: unknown };
+    }> = [];
+    const toolResults: Array<{
+      text?: string;
+      channelData?: Record<string, unknown>;
+    }> = [];
+    let attemptParams: FastModeAttemptParams | undefined;
+    let completeAttempt: (() => void) | undefined;
+    const attemptDone = new Promise<EmbeddedRunAttemptResult>((resolve) => {
+      completeAttempt = () => {
+        resolve(successAttempt("ollama", "glm-5.1:cloud"));
+      };
+    });
+    mockedRunEmbeddedAttempt.mockImplementationOnce(async (params) => {
+      attemptParams = params as FastModeAttemptParams;
+      resolveAttemptFastMode(params);
+      return attemptDone;
+    });
+
+    const resultPromise = runEmbeddedPiAgent({
+      ...overflowBaseRunParams,
+      provider: "ollama",
+      model: "glm-5.1:cloud",
+      runId: "run-fast-auto-single-off",
+      fastMode: "auto",
+      fastModeAutoOnSeconds: 30,
+      onAgentEvent: (event) => {
+        events.push(event);
+      },
+      onToolResult: (payload) => {
+        toolResults.push(payload);
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(1);
+    });
+    await vi.advanceTimersByTimeAsync(31_000);
+    await attemptParams?.onAgentEvent?.({
+      stream: "tool",
+      data: { phase: "result", name: "exec" },
+    });
+
+    await vi.advanceTimersByTimeAsync(14_000);
+    await attemptParams?.onAgentEvent?.({
+      stream: "tool",
+      data: { phase: "result", name: "exec" },
+    });
+    await attemptParams?.onToolResult?.({ text: "🛠️ Exec: later tool summary" });
+
+    completeAttempt?.();
+    await resultPromise;
+
+    const autoOffEvents = events
+      .map((event) => event.data?.summary)
+      .filter((summary) => typeof summary === "string" && summary.includes("Fast: auto-off"));
+    const autoOffToolResults = toolResults
+      .map((payload) => payload.text)
+      .filter((text) => typeof text === "string" && text.includes("Fast: auto-off"));
+
+    expect(autoOffEvents).toEqual(["💨Fast: auto-off(31s>=30s)"]);
+    expect(autoOffToolResults).toEqual(["💨Fast: auto-off(31s>=30s)"]);
+  });
+
   it.each(["agent-event", "tool-result"] as const)(
     "keeps successful runs when fast auto reset %s delivery fails",
     async (failureTarget) => {

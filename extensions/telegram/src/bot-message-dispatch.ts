@@ -1777,9 +1777,11 @@ export const dispatchTelegramMessage = async ({
                             // restart the progress draft.
                             continue;
                           }
-                          if (await pushStreamToolProgress(segment.update.text, {
-                            startImmediately: true,
-                          })) {
+                          if (
+                            await pushStreamToolProgress(segment.update.text, {
+                              startImmediately: true,
+                            })
+                          ) {
                             blockDelivered = true;
                             continue;
                           }
@@ -2053,6 +2055,14 @@ export const dispatchTelegramMessage = async ({
                   onToolResult: async (payload) => {
                     const text = payload.text?.trim();
                     if (!text) {
+                      return;
+                    }
+                    if (
+                      streamMode === "progress" &&
+                      answerLane.stream &&
+                      streamToolProgressLines.length > 0 &&
+                      !isFastModeAutoProgressPayload(payload)
+                    ) {
                       return;
                     }
                     await pushStreamToolProgress(text, { startImmediately: true });
