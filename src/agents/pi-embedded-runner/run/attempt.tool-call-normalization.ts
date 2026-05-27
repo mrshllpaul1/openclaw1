@@ -889,7 +889,6 @@ const STANDALONE_TEXT_TOOL_CALL_SCRUB_STOP_REASONS = new Set<unknown>(["stop", "
 
 function extractStandaloneTextToolCallCandidate(message: unknown):
   | {
-      retainedContent: Array<Record<string, unknown>>;
       text: string;
     }
   | undefined {
@@ -904,7 +903,6 @@ function extractStandaloneTextToolCallCandidateForStopReasons(
   allowedStopReasons: ReadonlySet<unknown>,
 ):
   | {
-      retainedContent: Array<Record<string, unknown>>;
       text: string;
     }
   | undefined {
@@ -916,13 +914,12 @@ function extractStandaloneTextToolCallCandidateForStopReasons(
   const content = record.content;
   if (typeof content === "string") {
     const text = content.trim();
-    return text ? { retainedContent: [], text } : undefined;
+    return text ? { text } : undefined;
   }
   if (!Array.isArray(content)) {
     return undefined;
   }
 
-  const retainedContent: Array<Record<string, unknown>> = [];
   const textParts: string[] = [];
   for (const block of content) {
     const blockRecord = asRecord(block);
@@ -939,14 +936,13 @@ function extractStandaloneTextToolCallCandidateForStopReasons(
       continue;
     }
     if (isRetainableNonVisibleBlock(blockRecord)) {
-      retainedContent.push(blockRecord);
       continue;
     }
     return undefined;
   }
 
   const text = textParts.join("\n").trim();
-  return text ? { retainedContent, text } : undefined;
+  return text ? { text } : undefined;
 }
 
 function promoteStandaloneTextToolCallMessage(
@@ -974,9 +970,25 @@ function promoteStandaloneTextToolCallMessage(
     toolCalls.push(createPromotedTextToolCallBlock(block, resolvedName));
   }
 
+  const messageRecord = message as Record<string, unknown>;
+  const originalContent = messageRecord.content;
+  const content = Array.isArray(originalContent)
+    ? originalContent.flatMap((block) => {
+        const blockRecord = asRecord(block);
+        if (blockRecord?.type !== "text") {
+          return blockRecord && isRetainableNonVisibleBlock(blockRecord) ? [blockRecord] : [];
+        }
+        if (typeof blockRecord.text !== "string" || !blockRecord.text.trim()) {
+          return [];
+        }
+        const insertedToolCalls = toolCalls.splice(0);
+        return insertedToolCalls;
+      })
+    : toolCalls;
+
   return {
-    ...(message as Record<string, unknown>),
-    content: [...candidate.retainedContent, ...toolCalls],
+    ...messageRecord,
+    content,
     stopReason: "toolUse",
   };
 }
