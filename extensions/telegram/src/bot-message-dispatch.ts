@@ -190,6 +190,10 @@ function hasExecApprovalPayload(payload: ReplyPayload): boolean {
   return Boolean(execApproval && typeof execApproval === "object" && !Array.isArray(execApproval));
 }
 
+function isFastModeAutoProgressPayload(payload: ReplyPayload): boolean {
+  return payload.channelData?.openclawProgressKind === "fast-mode-auto";
+}
+
 function canUseNativeToolProgressDraft(params: {
   payload: ReplyPayload;
   reply: ReturnType<typeof resolveSendableOutboundReplyParts>;
@@ -1762,17 +1766,21 @@ export const dispatchTelegramMessage = async ({
                           }
                         }
                         if (streamMode === "progress") {
-                          if (await pushStreamToolProgress(segment.update.text, {
-                            startImmediately: true,
-                          })) {
-                            blockDelivered = true;
-                            continue;
-                          }
-                          if (canRepresentAsTransientProgress && answerLane.stream) {
+                          if (
+                            canRepresentAsTransientProgress &&
+                            answerLane.stream &&
+                            !isFastModeAutoProgressPayload(effectivePayload)
+                          ) {
                             // Progress-mode streams render tool status in the
                             // live draft. Do not also emit text-only tool output
                             // as answer text, or simple commands duplicate and
                             // restart the progress draft.
+                            continue;
+                          }
+                          if (await pushStreamToolProgress(segment.update.text, {
+                            startImmediately: true,
+                          })) {
+                            blockDelivered = true;
                             continue;
                           }
                         }
