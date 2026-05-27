@@ -1,12 +1,7 @@
 import {
   embeddedAgentLog,
-  formatErrorMessage,
-  isActiveHarnessContextEngine,
-  resolveCompactionTimeoutMs,
-  resolveContextEngineOwnerPluginId,
   resolveSandboxContext,
   resolveSessionAgentIds,
-  runHarnessContextEngineMaintenance,
   type CompactEmbeddedPiSessionParams,
   type EmbeddedPiCompactResult,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
@@ -16,12 +11,11 @@ import {
   defaultCodexAppServerClientFactory,
   type CodexAppServerClientFactory,
 } from "./client-factory.js";
-import type { CodexAppServerClient, CodexServerNotificationHandler } from "./client.js";
 import {
   resolveCodexAppServerRuntimeOptions,
   resolveOpenClawExecPolicyForCodexAppServer,
 } from "./config.js";
-import { isJsonObject, type CodexServerNotification, type JsonObject } from "./protocol.js";
+import type { JsonObject } from "./protocol.js";
 import { resolveCodexNativeExecutionBlock } from "./sandbox-guard.js";
 import { readCodexAppServerBinding } from "./session-binding.js";
 
