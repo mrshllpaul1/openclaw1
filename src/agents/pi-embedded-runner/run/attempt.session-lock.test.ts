@@ -154,6 +154,28 @@ describe("embedded attempt session lock lifecycle", () => {
     expect(releases).toEqual(["held"]);
   });
 
+  it("releaseHeldLockForAbort + dispose() are idempotent in succession (#86816)", async () => {
+    // Pins the contract that abortRun(true) in runEmbeddedAttempt relies on:
+    // a timeout-aborted run may call releaseHeldLockForAbort eagerly, and the
+    // outer-finally's dispose() must remain safe even when the held lock has
+    // already been released. Without this, the fix would risk double-release
+    // errors when the function eventually does unwind.
+    const release = vi.fn(async () => {});
+    const acquireSessionWriteLock = vi.fn(async () => ({ release }));
+    const controller = await createEmbeddedAttemptSessionLockController({
+      acquireSessionWriteLock,
+      lockOptions,
+    });
+
+    await controller.releaseHeldLockForAbort();
+    await controller.releaseHeldLockForAbort();
+    await controller.dispose();
+    await controller.dispose();
+
+    expect(acquireSessionWriteLock).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
   it("defensively releases the coarse attempt lock on sessions_yield abort cleanup", async () => {
     const events: string[] = [];
     const acquireSessionWriteLock = vi
