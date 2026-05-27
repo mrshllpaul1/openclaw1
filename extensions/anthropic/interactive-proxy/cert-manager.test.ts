@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { resolveInteractiveProxyStateDir } from "./cert-manager.js";
 
@@ -43,11 +43,44 @@ describe("resolveInteractiveProxyStateDir", () => {
     );
   });
 
-  it("falls back to homedir()/.openclaw when override is relative (non-absolute, no `~`)", () => {
-    // Relative paths are ambiguous wrt to cwd at child-spawn time; fall back to
-    // the safe default rather than guessing.
+  it("resolves a relative OPENCLAW_STATE_DIR against cwd, mirroring resolveConfigDir", () => {
+    expect(resolveInteractiveProxyStateDir({ OPENCLAW_STATE_DIR: "relative/state-dir" })).toBe(
+      resolve("relative/state-dir"),
+    );
+  });
+
+  // P1 fix: mirror resolveConfigDir's OPENCLAW_CONFIG_PATH fallback so users who
+  // isolate OpenClaw with a custom config path get the proxy CA/keys under that
+  // profile's dir, not ~/.openclaw.
+  it("falls back to dirname(OPENCLAW_CONFIG_PATH) when OPENCLAW_STATE_DIR is unset", () => {
+    const cfg =
+      process.platform === "win32" ? "D:\\iso\\profile\\config.json5" : "/iso/profile/config.json5";
+    expect(resolveInteractiveProxyStateDir({ OPENCLAW_CONFIG_PATH: cfg })).toBe(dirname(cfg));
+  });
+
+  it("expands `~` in OPENCLAW_CONFIG_PATH before taking its dirname", () => {
     expect(
-      resolveInteractiveProxyStateDir({ OPENCLAW_STATE_DIR: "relative/state-dir" }),
-    ).toBe(join(homedir(), ".openclaw"));
+      resolveInteractiveProxyStateDir({ OPENCLAW_CONFIG_PATH: "~/iso/profile/config.json5" }),
+    ).toBe(join(homedir(), "iso/profile"));
+  });
+
+  it("prefers OPENCLAW_STATE_DIR over OPENCLAW_CONFIG_PATH", () => {
+    const abs = process.platform === "win32" ? "D:\\state" : "/state";
+    expect(
+      resolveInteractiveProxyStateDir({
+        OPENCLAW_STATE_DIR: abs,
+        OPENCLAW_CONFIG_PATH: "/iso/profile/config.json5",
+      }),
+    ).toBe(abs);
+  });
+
+  it("honours OPENCLAW_HOME for the default and `~` expansion", () => {
+    const altHome = process.platform === "win32" ? "D:\\alt-home" : "/alt-home";
+    expect(resolveInteractiveProxyStateDir({ OPENCLAW_HOME: altHome })).toBe(
+      join(altHome, ".openclaw"),
+    );
+    expect(
+      resolveInteractiveProxyStateDir({ OPENCLAW_HOME: altHome, OPENCLAW_STATE_DIR: "~/s" }),
+    ).toBe(join(altHome, "s"));
   });
 });

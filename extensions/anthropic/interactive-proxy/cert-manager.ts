@@ -1,28 +1,51 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
-// Resolve the OpenClaw state-dir root. Mirrors src/utils.ts:resolveConfigDir
-// inline because this module runs in the bun-spawned wrapper child, not the
-// gateway process, and can't import from src/. The parent gateway's
-// OPENCLAW_STATE_DIR (if set) is inherited into the child env.
-// Falls back to homedir()/.openclaw to match the resolver's default. Stored
-// under the state dir rather than tmpdir() for stability — tmpdir contents
-// can be wiped on macOS between reboots, causing unnecessary cert regen.
+// Expand a "~"-prefixed or relative path the way src/infra/home-dir.ts's
+// resolveHomeRelativePath does: tilde expands against the effective home,
+// everything else is path.resolve()'d. `home` is the OPENCLAW_HOME-aware root.
+function expandProxyHomeRelative(input: string, home: string): string {
+  const trimmed = input.trim();
+  if (trimmed === "~") {
+    return home;
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return resolve(join(home, trimmed.slice(2)));
+  }
+  return resolve(trimmed);
+}
+
+// Effective home dir, honouring OPENCLAW_HOME like resolveRequiredHomeDir.
+function resolveProxyHomeDir(env: NodeJS.ProcessEnv): string {
+  const explicit = env.OPENCLAW_HOME?.trim();
+  return explicit ? expandProxyHomeRelative(explicit, homedir()) : homedir();
+}
+
+// Resolve the OpenClaw state-dir root. Mirrors src/utils.ts:resolveConfigDir's
+// full contract inline because this module runs in the bun-spawned wrapper
+// child, not the gateway process, and can't import from src/. The parent
+// gateway's OPENCLAW_STATE_DIR / OPENCLAW_CONFIG_PATH / OPENCLAW_HOME are
+// inherited into the child env. Resolution order matches resolveConfigDir:
+//   1. OPENCLAW_STATE_DIR (tilde/relative resolved)
+//   2. dirname(OPENCLAW_CONFIG_PATH) — so a custom config path keeps the
+//      reusable MITM CA/keys under the same isolated profile
+//   3. <home>/.openclaw
+// Stored under the state dir rather than tmpdir() for stability — tmpdir
+// contents can be wiped on macOS between reboots, causing unnecessary regen.
 // The directory is user-private by OS default (700 on Unix, user-ACL on Windows).
 export function resolveInteractiveProxyStateDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.OPENCLAW_STATE_DIR?.trim();
-  if (override) {
-    if (override === "~" || override.startsWith("~/") || override.startsWith("~\\")) {
-      const tail = override === "~" ? "" : override.slice(2);
-      return tail ? join(homedir(), tail) : homedir();
-    }
-    if (isAbsolute(override)) {
-      return override;
-    }
+  const home = resolveProxyHomeDir(env);
+  const stateDir = env.OPENCLAW_STATE_DIR?.trim();
+  if (stateDir) {
+    return expandProxyHomeRelative(stateDir, home);
   }
-  return join(homedir(), ".openclaw");
+  const configPath = env.OPENCLAW_CONFIG_PATH?.trim();
+  if (configPath) {
+    return dirname(expandProxyHomeRelative(configPath, home));
+  }
+  return join(home, ".openclaw");
 }
 
 const CERT_DIR = join(resolveInteractiveProxyStateDir(), "proxy-certs");
