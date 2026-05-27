@@ -874,4 +874,137 @@ describe("Tool Search", () => {
     expect(observedSignal.aborted).toBe(true);
     expect(abortCount).toBe(1);
   });
+
+  it("skips catalog rebuild when the tool set is unchanged within a run", () => {
+    const codeTool = fakeTool(TOOL_SEARCH_CODE_MODE_TOOL_NAME, "code mode");
+    const alpha = pluginTool("fake_reuse_alpha", "Alpha tool for reuse test");
+    const beta = pluginTool("fake_reuse_beta", "Beta tool for reuse test");
+    const config = { tools: { toolSearch: true } } as never;
+    const sessionId = "session-catalog-reuse";
+
+    const first = applyToolSearchCatalog({
+      tools: [codeTool, alpha, beta],
+      config,
+      sessionId,
+    });
+    expect(first.catalogRegistered).toBe(true);
+    expect(first.catalogReused).toBe(false);
+    expect(first.catalogToolCount).toBe(2);
+
+    const catalogAfterFirst = testing.sessionCatalogs.get(`session:${sessionId}`);
+    expect(catalogAfterFirst).toBeDefined();
+
+    // Second call with the same tools should reuse the existing catalog.
+    const second = applyToolSearchCatalog({
+      tools: [codeTool, alpha, beta],
+      config,
+      sessionId,
+    });
+    expect(second.catalogRegistered).toBe(true);
+    expect(second.catalogReused).toBe(true);
+    expect(second.catalogToolCount).toBe(2);
+
+    const catalogAfterSecond = testing.sessionCatalogs.get(`session:${sessionId}`);
+    // The catalog object should be the same reference (not rebuilt).
+    expect(catalogAfterSecond).toBe(catalogAfterFirst);
+  });
+
+  it("detects cross-run reuse after clearToolSearchCatalog", () => {
+    const codeTool = fakeTool(TOOL_SEARCH_CODE_MODE_TOOL_NAME, "code mode");
+    const alpha = pluginTool("fake_xrun_alpha", "Alpha tool");
+    const beta = pluginTool("fake_xrun_beta", "Beta tool");
+    const config = { tools: { toolSearch: true } } as never;
+    const sessionId = "session-cross-run-reuse";
+    const ref = createToolSearchCatalogRef();
+
+    // Run 1: register catalog
+    const first = applyToolSearchCatalog({
+      tools: [codeTool, alpha, beta],
+      config,
+      sessionId,
+      runId: "run-1",
+      catalogRef: ref,
+    });
+    expect(first.catalogReused).toBe(false);
+
+    // Simulate end-of-run cleanup (clears run key and catalogRef)
+    clearToolSearchCatalog({
+      sessionId,
+      runId: "run-1",
+      catalogRef: ref,
+    });
+    expect(ref.current).toBeUndefined();
+    expect(testing.sessionCatalogs.has("run:run-1")).toBe(false);
+
+    // Run 2: same tools, new runId and fresh catalogRef
+    const ref2 = createToolSearchCatalogRef();
+    const second = applyToolSearchCatalog({
+      tools: [codeTool, alpha, beta],
+      config,
+      sessionId,
+      runId: "run-2",
+      catalogRef: ref2,
+    });
+    // Session-level fingerprint detects the tool set is unchanged.
+    expect(second.catalogReused).toBe(true);
+    expect(second.catalogRegistered).toBe(true);
+    // Catalog is still registered for the new run key.
+    expect(ref2.current).toBeDefined();
+    expect(testing.sessionCatalogs.has("run:run-2")).toBe(true);
+  });
+
+  it("rebuilds catalog when the tool set changes between turns", () => {
+    const codeTool = fakeTool(TOOL_SEARCH_CODE_MODE_TOOL_NAME, "code mode");
+    const alpha = pluginTool("fake_change_alpha", "Alpha tool");
+    const beta = pluginTool("fake_change_beta", "Beta tool");
+    const gamma = pluginTool("fake_change_gamma", "Gamma tool");
+    const config = { tools: { toolSearch: true } } as never;
+    const sessionId = "session-catalog-change";
+
+    const first = applyToolSearchCatalog({
+      tools: [codeTool, alpha, beta],
+      config,
+      sessionId,
+    });
+    expect(first.catalogReused).toBe(false);
+
+    const catalogBefore = testing.sessionCatalogs.get(`session:${sessionId}`);
+    expect(catalogBefore?.entries).toHaveLength(2);
+
+    // Second call with a different tool set should rebuild.
+    const second = applyToolSearchCatalog({
+      tools: [codeTool, alpha, gamma],
+      config,
+      sessionId,
+    });
+    expect(second.catalogReused).toBe(false);
+
+    const catalogAfter = testing.sessionCatalogs.get(`session:${sessionId}`);
+    expect(catalogAfter).not.toBe(catalogBefore);
+    expect(catalogAfter?.entries).toHaveLength(2);
+    expect(catalogAfter?.entries.map((e) => e.name)).toContain("fake_change_gamma");
+  });
+
+  it("detects description change even when tool ids are unchanged", () => {
+    const codeTool = fakeTool(TOOL_SEARCH_CODE_MODE_TOOL_NAME, "code mode");
+    const tool = pluginTool("fake_desc_tool", "Original description");
+    const config = { tools: { toolSearch: true } } as never;
+    const sessionId = "session-desc-change";
+
+    applyToolSearchCatalog({
+      tools: [codeTool, tool],
+      config,
+      sessionId,
+    });
+
+    // Same tool name but updated description.
+    const updatedTool = pluginTool("fake_desc_tool", "Updated description");
+    const result = applyToolSearchCatalog({
+      tools: [codeTool, updatedTool],
+      config,
+      sessionId,
+    });
+    // Should NOT be reused because description changed.
+    expect(result.catalogReused).toBe(false);
+  });
 });

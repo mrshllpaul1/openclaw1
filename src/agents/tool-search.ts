@@ -464,6 +464,50 @@ function sessionCatalogKey(input: {
   return sessionCatalogKeys(input)[0];
 }
 
+/**
+ * Session-level fingerprint cache that survives {@link clearToolSearchCatalog}.
+ * Keyed by session/sessionKey so repeated embedded runs can detect that the
+ * tool set is unchanged across turns even after the per-run catalog is cleared.
+ */
+const sessionCatalogFingerprints = new Map<string, string>();
+
+function sessionReuseKey(params: { sessionId?: string; sessionKey?: string }): string | undefined {
+  const sid = params.sessionId?.trim();
+  if (sid) {
+    return `reuse:session:${sid}`;
+  }
+  const skey = params.sessionKey?.trim();
+  if (skey) {
+    return `reuse:key:${skey}`;
+  }
+  return undefined;
+}
+
+function catalogFingerprint(entries: readonly ToolSearchCatalogEntry[]): string {
+  const parts: string[] = [];
+  for (const e of entries) {
+    parts.push(e.id);
+    parts.push(e.description);
+  }
+  parts.sort();
+  return parts.join("\0");
+}
+
+function catalogMatchesEntries(
+  existing: ToolSearchCatalogSession | undefined,
+  incoming: readonly ToolSearchCatalogEntry[],
+): boolean {
+  if (!existing) {
+    return false;
+  }
+  const entries = existing.entries;
+  if (entries.length !== incoming.length) {
+    return false;
+  }
+  const existingById = new Map(entries.map((e) => [e.id, e.description]));
+  return incoming.every((e) => existingById.get(e.id) === e.description);
+}
+
 function classifyTool(tool: CatalogTool): { source: CatalogSource; sourceName?: string } {
   const meta = getPluginToolMeta(tool as AnyAgentTool);
   const pluginId = meta?.pluginId?.trim();
@@ -696,10 +740,17 @@ export function applyToolSearchCatalog(params: {
   compacted: boolean;
   catalogToolCount: number;
   catalogRegistered: boolean;
+  catalogReused: boolean;
 } {
   const config = resolveToolSearchConfig(params.config);
   if (!config.enabled) {
-    return { tools: params.tools, compacted: false, catalogToolCount: 0, catalogRegistered: false };
+    return {
+      tools: params.tools,
+      compacted: false,
+      catalogToolCount: 0,
+      catalogRegistered: false,
+      catalogReused: false,
+    };
   }
   const hasControlTool = params.tools.some(
     (tool) =>
@@ -713,6 +764,7 @@ export function applyToolSearchCatalog(params: {
       compacted: false,
       catalogToolCount: 0,
       catalogRegistered: false,
+      catalogReused: false,
     };
   }
 
@@ -731,6 +783,26 @@ export function applyToolSearchCatalog(params: {
     }
     visible.push(tool);
   }
+
+  // Same-run reuse: catalog already registered for this key, skip entirely.
+  const existingCatalog =
+    params.catalogRef?.current ?? (key ? sessionCatalogs.get(key) : undefined);
+  if (catalogMatchesEntries(existingCatalog, catalog)) {
+    return {
+      tools: visible,
+      compacted: catalog.length > 0,
+      catalogToolCount: catalog.length,
+      catalogRegistered: true,
+      catalogReused: true,
+    };
+  }
+
+  // Cross-run reuse: compare against session-level fingerprint that survives
+  // clearToolSearchCatalog between embedded turns.
+  const reuseKey = sessionReuseKey(params);
+  const fp = catalogFingerprint(catalog);
+  const catalogReused = reuseKey ? sessionCatalogFingerprints.get(reuseKey) === fp : false;
+
   registerToolSearchCatalog({
     sessionId: params.sessionId,
     sessionKey: params.sessionKey,
@@ -740,11 +812,17 @@ export function applyToolSearchCatalog(params: {
     entries: catalog,
     append: false,
   });
+
+  if (reuseKey) {
+    sessionCatalogFingerprints.set(reuseKey, fp);
+  }
+
   return {
     tools: visible,
     compacted: catalog.length > 0,
     catalogToolCount: catalog.length,
     catalogRegistered: true,
+    catalogReused,
   };
 }
 
@@ -1081,9 +1159,16 @@ export function applyToolCatalogCompaction(params: {
   compacted: boolean;
   catalogToolCount: number;
   catalogRegistered: boolean;
+  catalogReused: boolean;
 } {
   if (!params.enabled) {
-    return { tools: params.tools, compacted: false, catalogToolCount: 0, catalogRegistered: false };
+    return {
+      tools: params.tools,
+      compacted: false,
+      catalogToolCount: 0,
+      catalogRegistered: false,
+      catalogReused: false,
+    };
   }
   const hasControlTool = params.tools.some((tool) => params.isVisibleControlTool(tool));
   const key = sessionCatalogKey(params);
@@ -1093,6 +1178,7 @@ export function applyToolCatalogCompaction(params: {
       compacted: false,
       catalogToolCount: 0,
       catalogRegistered: false,
+      catalogReused: false,
     };
   }
 
@@ -1110,6 +1196,23 @@ export function applyToolCatalogCompaction(params: {
     }
     visible.push(tool);
   }
+
+  const existingCatalog =
+    params.catalogRef?.current ?? (key ? sessionCatalogs.get(key) : undefined);
+  if (catalogMatchesEntries(existingCatalog, catalog)) {
+    return {
+      tools: visible,
+      compacted: catalog.length > 0,
+      catalogToolCount: catalog.length,
+      catalogRegistered: true,
+      catalogReused: true,
+    };
+  }
+
+  const reuseKey = sessionReuseKey(params);
+  const fp = catalogFingerprint(catalog);
+  const catalogReused = reuseKey ? sessionCatalogFingerprints.get(reuseKey) === fp : false;
+
   registerToolSearchCatalog({
     sessionId: params.sessionId,
     sessionKey: params.sessionKey,
@@ -1119,11 +1222,17 @@ export function applyToolCatalogCompaction(params: {
     entries: catalog,
     append: false,
   });
+
+  if (reuseKey) {
+    sessionCatalogFingerprints.set(reuseKey, fp);
+  }
+
   return {
     tools: visible,
     compacted: catalog.length > 0,
     catalogToolCount: catalog.length,
     catalogRegistered: true,
+    catalogReused,
   };
 }
 
@@ -1504,6 +1613,7 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
 
 export const testing = {
   sessionCatalogs,
+  sessionCatalogFingerprints,
   resolveToolSearchConfig,
   isToolSearchCodeModeSupported,
   setToolSearchCodeModeSupportedForTest: (value: boolean | undefined) => {
