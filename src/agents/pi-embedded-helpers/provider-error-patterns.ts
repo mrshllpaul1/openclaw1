@@ -6,7 +6,10 @@
  * yet ship a dedicated provider plugin hook surface.
  */
 
-import { resolveNodeRequireFromMeta } from "../../logging/node-require.js";
+import {
+  classifyProviderFailoverReasonWithPlugin,
+  matchesProviderContextOverflowWithPlugin,
+} from "../../plugins/provider-error-runtime.js";
 import type { FailoverReason } from "./types.js";
 
 type ProviderErrorPattern = {
@@ -75,51 +78,31 @@ export const PROVIDER_SPECIFIC_PATTERNS: readonly ProviderErrorPattern[] = [
   },
 ];
 
-type ProviderRuntimeHooks = {
-  classifyProviderFailoverReasonWithPlugin: (params: {
-    context: { errorMessage: string };
-  }) => FailoverReason | null;
-  matchesProviderContextOverflowWithPlugin: (params: {
-    context: { errorMessage: string };
-  }) => boolean;
-};
-
-const requireProviderRuntime = resolveNodeRequireFromMeta(import.meta.url);
-let cachedProviderRuntimeHooks: ProviderRuntimeHooks | null | undefined;
-
 const PROVIDER_CONTEXT_OVERFLOW_SIGNAL_RE =
   /\b(?:context|window|prompt|token|tokens|input|request|model)\b/i;
 const PROVIDER_CONTEXT_OVERFLOW_ACTION_RE =
   /\b(?:too\s+(?:large|long|many)|exceed(?:s|ed|ing)?|overflow|limit|maximum|max)\b/i;
-
-function resolveProviderRuntimeHooks(): ProviderRuntimeHooks | null {
-  if (cachedProviderRuntimeHooks !== undefined) {
-    return cachedProviderRuntimeHooks;
-  }
-  if (!requireProviderRuntime) {
-    cachedProviderRuntimeHooks = null;
-    return cachedProviderRuntimeHooks;
-  }
-  try {
-    const loaded = requireProviderRuntime(
-      "../../plugins/provider-runtime.js",
-    ) as unknown as ProviderRuntimeHooks;
-    cachedProviderRuntimeHooks = {
-      classifyProviderFailoverReasonWithPlugin: ({ context }) =>
-        loaded.classifyProviderFailoverReasonWithPlugin({ context }) ?? null,
-      matchesProviderContextOverflowWithPlugin: loaded.matchesProviderContextOverflowWithPlugin,
-    };
-  } catch {
-    cachedProviderRuntimeHooks = null;
-  }
-  return cachedProviderRuntimeHooks ?? null;
-}
 
 function looksLikeProviderContextOverflowCandidate(errorMessage: string): boolean {
   return (
     PROVIDER_CONTEXT_OVERFLOW_SIGNAL_RE.test(errorMessage) &&
     PROVIDER_CONTEXT_OVERFLOW_ACTION_RE.test(errorMessage)
   );
+}
+
+export type ProviderSpecificErrorContext = {
+  provider?: string;
+  modelId?: string;
+  errorMessage: string;
+  status?: number;
+  code?: string;
+  errorType?: string;
+};
+
+function normalizeProviderSpecificErrorContext(
+  input: string | ProviderSpecificErrorContext,
+): ProviderSpecificErrorContext {
+  return typeof input === "string" ? { errorMessage: input } : input;
 }
 
 /**
@@ -130,29 +113,46 @@ export function matchesProviderContextOverflow(errorMessage: string): boolean {
   if (!looksLikeProviderContextOverflowCandidate(errorMessage)) {
     return false;
   }
-  const runtimeHooks = resolveProviderRuntimeHooks();
   return (
-    runtimeHooks?.matchesProviderContextOverflowWithPlugin({
+    matchesProviderContextOverflowWithPlugin({
       context: { errorMessage },
-    }) === true || PROVIDER_CONTEXT_OVERFLOW_PATTERNS.some((pattern) => pattern.test(errorMessage))
+    }) || PROVIDER_CONTEXT_OVERFLOW_PATTERNS.some((pattern) => pattern.test(errorMessage))
   );
 }
 
 /**
- * Try to classify an error using provider-specific patterns.
+ * Try to classify an error using provider-owned plugin hooks.
+ * Returns null if no plugin hook matches (fall through to generic classification).
+ */
+export function classifyProviderPluginError(
+  input: string | ProviderSpecificErrorContext,
+): FailoverReason | null {
+  const context = normalizeProviderSpecificErrorContext(input);
+  return (
+    classifyProviderFailoverReasonWithPlugin({
+      provider: context.provider,
+      context,
+    }) ?? null
+  );
+}
+
+/**
+ * Try to classify an error using provider-specific hooks and patterns.
  * Returns null if no provider-specific pattern matches (fall through to generic classification).
  */
-export function classifyProviderSpecificError(errorMessage: string): FailoverReason | null {
-  const runtimeHooks = resolveProviderRuntimeHooks();
-  const pluginReason =
-    runtimeHooks?.classifyProviderFailoverReasonWithPlugin({
-      context: { errorMessage },
-    }) ?? null;
-  if (pluginReason) {
-    return pluginReason;
+export function classifyProviderSpecificError(
+  input: string | ProviderSpecificErrorContext,
+  opts?: { includePluginHooks?: boolean },
+): FailoverReason | null {
+  const context = normalizeProviderSpecificErrorContext(input);
+  if (opts?.includePluginHooks !== false) {
+    const pluginReason = classifyProviderPluginError(context);
+    if (pluginReason) {
+      return pluginReason;
+    }
   }
   for (const pattern of PROVIDER_SPECIFIC_PATTERNS) {
-    if (pattern.test.test(errorMessage)) {
+    if (pattern.test.test(context.errorMessage)) {
       return pattern.reason;
     }
   }
