@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {
   hasOutboundReplyContent,
+  isFastModeAutoProgressPayload,
   resolveSendableOutboundReplyParts,
 } from "openclaw/plugin-sdk/reply-payload";
 import { isParentOwnedBackgroundAcpSession } from "../../acp/session-interaction-mode.js";
@@ -2091,8 +2092,6 @@ export async function dispatchReplyFromConfig(
       ? createTtsDirectiveTextStreamCleaner()
       : undefined;
 
-    const isFastModeAutoProgressPayload = (payload: ReplyPayload): boolean =>
-      payload.channelData?.openclawProgressKind === "fast-mode-auto";
     const resolveToolDeliveryPayload = (payload: ReplyPayload): ReplyPayload | null => {
       if (
         shouldSuppressLocalExecApprovalPrompt({

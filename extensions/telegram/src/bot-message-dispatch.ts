@@ -47,7 +47,10 @@ import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { normalizeMessagePresentation } from "openclaw/plugin-sdk/interactive-runtime";
 import { chunkMarkdownTextWithMode } from "openclaw/plugin-sdk/reply-chunking";
 import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
-import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
+import {
+  isFastModeAutoProgressPayload,
+  resolveSendableOutboundReplyParts,
+} from "openclaw/plugin-sdk/reply-payload";
 import type { ReplyPayload } from "openclaw/plugin-sdk/reply-payload";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 import {
@@ -188,10 +191,6 @@ function hasExecApprovalPayload(payload: ReplyPayload): boolean {
   }
   const execApproval = channelData.execApproval;
   return Boolean(execApproval && typeof execApproval === "object" && !Array.isArray(execApproval));
-}
-
-function isFastModeAutoProgressPayload(payload: ReplyPayload): boolean {
-  return payload.channelData?.openclawProgressKind === "fast-mode-auto";
 }
 
 function canUseNativeToolProgressDraft(params: {

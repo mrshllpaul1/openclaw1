@@ -1,6 +1,10 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
-import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
+import {
+  FAST_MODE_AUTO_PROGRESS_KIND,
+  isFastModeAutoProgressPayload,
+  type ReplyPayload,
+} from "../../auto-reply/reply-payload.js";
 import type { ThinkLevel } from "../../auto-reply/thinking.js";
 import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import { ensureContextEnginesInitialized } from "../../context-engine/init.js";
@@ -531,7 +535,7 @@ export async function runEmbeddedPiAgent(
         });
         await params.onToolResult?.({
           text: summary,
-          channelData: { openclawProgressKind: "fast-mode-auto" },
+          channelData: { openclawProgressKind: FAST_MODE_AUTO_PROGRESS_KIND },
         });
       };
       const maybeAnnounceFastModeAutoOff = async () => {
@@ -556,7 +560,7 @@ export async function runEmbeddedPiAgent(
         ["completed", "end", "error", "result"].includes(String(event.data?.phase));
       const notifyToolResult = async (payload: ReplyPayload) => {
         await params.onToolResult?.(payload);
-        if (payload.channelData?.openclawProgressKind !== "fast-mode-auto") {
+        if (!isFastModeAutoProgressPayload(payload)) {
           await maybeAnnounceFastModeAutoOff();
         }
       };
