@@ -17,7 +17,7 @@ export type PlainTextToolCallStreamNormalizerOptions = {
   stopAfterDone?: boolean;
 };
 
-export const TEXT_TOOL_CALL_BUFFER_MAX_CHARS = 256_000;
+const TEXT_TOOL_CALL_BUFFER_MAX_CHARS = 256_000;
 
 const TEXT_TOOL_CALL_SUPPRESSED_SCAN_MAX_CHARS = TEXT_TOOL_CALL_BUFFER_MAX_CHARS + 64_000;
 const TEXT_TOOL_CALL_SUPPRESSED_TAIL_CHARS =
@@ -494,7 +494,7 @@ function stripCompleteSerializedToolCallPrefix(
   return text.slice(consumeJsonToolClosingMarker(text, jsonEnd));
 }
 
-export function stripSerializedToolCallPrefixes(
+function stripSerializedToolCallPrefixes(
   text: string,
   matcher: PlainTextToolCallNameMatcher,
 ): string | null {

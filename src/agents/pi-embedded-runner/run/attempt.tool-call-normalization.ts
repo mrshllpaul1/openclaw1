@@ -2,15 +2,15 @@ import { randomUUID } from "node:crypto";
 import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import { streamSimple } from "@earendil-works/pi-ai";
 import {
-  normalizePlainTextToolCallStreamEvents,
-  scrubOverCapPlainTextToolCallMessage,
-  type PlainTextToolCallNameMatcher,
-} from "../../../plugin-sdk/plain-text-tool-call-stream-normalizer.js";
-import {
   parseStandalonePlainTextToolCallBlocks,
   type PlainTextToolCallBlock,
 } from "../../../plugin-sdk/tool-payload.js";
 import { visitObjectContentBlocks } from "../../../shared/message-content-blocks.js";
+import {
+  normalizePlainTextToolCallStreamEvents,
+  scrubOverCapPlainTextToolCallMessage,
+  type PlainTextToolCallNameMatcher,
+} from "../../../shared/plain-text-tool-call-stream-normalizer.js";
 import { normalizeLowercaseStringOrEmpty } from "../../../shared/string-coerce.js";
 import { normalizeStringEntries } from "../../../shared/string-normalization.js";
 import { validateAnthropicTurns, validateGeminiTurns } from "../../pi-embedded-helpers.js";
@@ -972,6 +972,7 @@ function promoteStandaloneTextToolCallMessage(
 
   const messageRecord = message as Record<string, unknown>;
   const originalContent = messageRecord.content;
+  let insertedToolCalls = false;
   const content = Array.isArray(originalContent)
     ? originalContent.flatMap((block) => {
         const blockRecord = asRecord(block);
@@ -981,8 +982,11 @@ function promoteStandaloneTextToolCallMessage(
         if (typeof blockRecord.text !== "string" || !blockRecord.text.trim()) {
           return [];
         }
-        const insertedToolCalls = toolCalls.splice(0);
-        return insertedToolCalls;
+        if (insertedToolCalls) {
+          return [];
+        }
+        insertedToolCalls = true;
+        return toolCalls;
       })
     : toolCalls;
 
