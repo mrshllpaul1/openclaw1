@@ -3,6 +3,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { GatewayClient } from "../gateway/client.js";
 import {
   describeInterpreterInlineEval,
+  detectInterpreterInlineEvalArgv,
   type InterpreterInlineEvalHit,
 } from "../infra/command-analysis/inline-eval.js";
 import { detectPolicyInlineEval } from "../infra/command-analysis/policy.js";
@@ -45,6 +46,7 @@ import {
 } from "./invoke-system-run-allowlist.js";
 import {
   hardenApprovedExecutionPaths,
+  isMaterializedInlineEvalApprovalPlan,
   revalidateApprovedCwdSnapshot,
   revalidateApprovedMutableFileOperand,
   resolveMutableFileOperandSnapshotSync,
@@ -101,6 +103,7 @@ type SystemRunParsePhase = {
   needsScreenRecording: boolean;
   approved: boolean;
   suppressNotifyOnExit: boolean;
+  materializedInlineEvalHit: InterpreterInlineEvalHit | null;
 };
 
 type SystemRunPolicyPhase = SystemRunParsePhase & {
@@ -133,6 +136,65 @@ const APPROVAL_SCRIPT_OPERAND_BINDING_DENIED_MESSAGE =
 const APPROVAL_SCRIPT_OPERAND_DRIFT_DENIED_MESSAGE =
   "SYSTEM_RUN_DENIED: approval script operand changed before execution";
 type ExecToolConfig = NonNullable<NonNullable<OpenClawConfig["tools"]>["exec"]>;
+
+function parseFormattedExecCommandPreview(commandPreview?: string | null): string[] | null {
+  const text = commandPreview?.trim();
+  if (!text) {
+    return null;
+  }
+  const argv: string[] = [];
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /\s/.test(text[index] ?? "")) {
+      index += 1;
+    }
+    if (index >= text.length) {
+      break;
+    }
+
+    let token = "";
+    if (text[index] === '"') {
+      index += 1;
+      let closed = false;
+      while (index < text.length) {
+        const char = text[index] ?? "";
+        if (char === '"') {
+          index += 1;
+          closed = true;
+          break;
+        }
+        if (char === "\\" && text[index + 1] === '"') {
+          token += '"';
+          index += 2;
+          continue;
+        }
+        token += char;
+        index += 1;
+      }
+      if (!closed || (index < text.length && !/\s/.test(text[index] ?? ""))) {
+        return null;
+      }
+    } else {
+      while (index < text.length && !/\s/.test(text[index] ?? "")) {
+        token += text[index] ?? "";
+        index += 1;
+      }
+    }
+    argv.push(token);
+  }
+  return argv.length > 0 ? argv : null;
+}
+
+function detectMaterializedInlineEvalApprovalHit(
+  approvalPlan: import("../infra/exec-approvals.js").SystemRunApprovalPlan | null,
+): InterpreterInlineEvalHit | null {
+  if (!approvalPlan || !isMaterializedInlineEvalApprovalPlan(approvalPlan)) {
+    return null;
+  }
+  return detectInterpreterInlineEvalArgv(
+    parseFormattedExecCommandPreview(approvalPlan.commandPreview),
+  );
+}
 
 function warnWritableTrustedDirOnce(message: string): void {
   if (safeBinTrustedDirWarningCache.has(message)) {
@@ -352,17 +414,31 @@ async function parseSystemRunPhase(
     overrides: opts.params.env ?? undefined,
     shellWrapper: shellWrapperInvocation,
   });
+  const materializedInlineEvalHit = detectMaterializedInlineEvalApprovalHit(approvalPlan);
+  const planMatchesInlineEval =
+    opts.params.approved === true &&
+    approvalPlan !== null &&
+    isMaterializedInlineEvalApprovalPlan(approvalPlan) &&
+    materializedInlineEvalHit !== null &&
+    (approvalPlan.commandPreview === command.commandText ||
+      approvalPlan.commandText === command.commandText) &&
+    approvalPlan.argv.length > 0;
+  const argv = planMatchesInlineEval ? approvalPlan.argv : command.argv;
+  const effectiveCommandText = planMatchesInlineEval ? approvalPlan.commandText : commandText;
+  const effectiveCommandPreview = planMatchesInlineEval
+    ? (approvalPlan.commandPreview ?? null)
+    : command.previewText;
   return {
-    argv: command.argv,
+    argv,
     shellPayload,
     shellWrapperInvocation,
-    commandText,
-    commandPreview: command.previewText,
+    commandText: effectiveCommandText,
+    commandPreview: effectiveCommandPreview,
     approvalPlan,
     agentId,
     sessionKey,
     runId,
-    execution: { sessionKey, runId, commandText, suppressNotifyOnExit },
+    execution: { sessionKey, runId, commandText: effectiveCommandText, suppressNotifyOnExit },
     approvalDecision: resolveExecApprovalDecision(opts.params.approvalDecision),
     envOverrides,
     env: opts.sanitizeEnv(envOverrides),
@@ -371,6 +447,7 @@ async function parseSystemRunPhase(
     needsScreenRecording: opts.params.needsScreenRecording === true,
     approved: opts.params.approved === true,
     suppressNotifyOnExit,
+    materializedInlineEvalHit: planMatchesInlineEval ? materializedInlineEvalHit : null,
   };
 }
 
@@ -420,7 +497,9 @@ async function evaluateSystemRunPolicyPhase(
   });
   const strictInlineEval =
     agentExec?.strictInlineEval === true || cfg.tools?.exec?.strictInlineEval === true;
-  const inlineEvalHit = strictInlineEval ? detectPolicyInlineEval(segments) : null;
+  const inlineEvalHit = strictInlineEval
+    ? (parsed.materializedInlineEvalHit ?? detectPolicyInlineEval(segments))
+    : null;
   const isWindows = process.platform === "win32";
   // Detect Windows wrapper transport from the same shell-wrapper view used to
   // derive the inner payload. That keeps `cmd.exe /c` approval-gated even when
