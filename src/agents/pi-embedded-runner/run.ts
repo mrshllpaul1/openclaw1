@@ -523,20 +523,28 @@ export async function runEmbeddedPiAgent(
         fastAutoOnSeconds?: number;
       }) => {
         const summary = formatFastModeAutoProgressText(payload);
-        await params.onAgentEvent?.({
-          stream: "item",
-          data: {
-            kind: "status",
-            title: "Fast",
-            phase: "update",
-            summary,
-          },
-          ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-        });
-        await params.onToolResult?.({
-          text: summary,
-          channelData: { openclawProgressKind: FAST_MODE_AUTO_PROGRESS_KIND },
-        });
+        try {
+          await params.onAgentEvent?.({
+            stream: "item",
+            data: {
+              kind: "status",
+              title: "Fast",
+              phase: "update",
+              summary,
+            },
+            ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
+          });
+        } catch (error) {
+          log.debug(`embedded run fast mode auto event failed: ${formatErrorMessage(error)}`);
+        }
+        try {
+          await params.onToolResult?.({
+            text: summary,
+            channelData: { openclawProgressKind: FAST_MODE_AUTO_PROGRESS_KIND },
+          });
+        } catch (error) {
+          log.debug(`embedded run fast mode auto progress failed: ${formatErrorMessage(error)}`);
+        }
       };
       const maybeAnnounceFastModeAutoOff = async () => {
         if (params.fastMode !== "auto" || fastModeAutoOffAnnounced) {

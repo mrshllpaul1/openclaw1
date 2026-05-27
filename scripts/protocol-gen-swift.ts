@@ -401,7 +401,9 @@ function emitStructCompatibilityInitializer(
   if (name !== "ChatSendParams" || !props.fastMode) {
     return "";
   }
-  const legacyKeys = Object.keys(props).filter((key) => key !== "fast_seconds");
+  const legacyKeys = Object.keys(props).filter(
+    (key) => key !== "fastAutoOnSeconds" && key !== "fast_seconds",
+  );
   const initializerParams = legacyKeys.map((key) => {
     const prop = props[key];
     if (!prop) {
@@ -424,7 +426,7 @@ function emitStructCompatibilityInitializer(
     if (key === "fastMode") {
       return "            fastmodevalue: fastmode.map { AnyCodable($0) }";
     }
-    if (key === "fast_seconds") {
+    if (key === "fastAutoOnSeconds" || key === "fast_seconds") {
       return `            ${propName}: nil`;
     }
     return `            ${propName}: ${propName}`;
