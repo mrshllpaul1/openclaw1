@@ -2,6 +2,7 @@ import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/p
 import { Type, type Static, type TSchema } from "typebox";
 import { jsonResult, textResult } from "../agents/tools/common.js";
 import type { PluginManifestActivation } from "../plugins/manifest.js";
+import { describeNonJsonCompatibleValue } from "../shared/json-compatible.js";
 import type { JsonSchemaObject } from "../shared/json-schema.types.js";
 import {
   buildJsonPluginConfigSchema,
@@ -116,6 +117,19 @@ function wrapToolPluginResult(result: unknown): AgentToolResult<unknown> {
   return jsonResult(result);
 }
 
+function assertJsonCompatibleSchemaObject(
+  value: unknown,
+  owner: string,
+): asserts value is JsonSchemaObject {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${owner} must be a JSON-compatible schema object`);
+  }
+  const issue = describeNonJsonCompatibleValue(value, "schema");
+  if (issue) {
+    throw new Error(`${owner} must be a JSON-compatible schema object: ${issue}`);
+  }
+}
+
 function createToolPluginToolFactory<TConfig>(): ToolPluginToolFactory<TConfig> {
   return ((definition: ToolPluginToolDefinition<TConfig, TSchema>) => ({
     name: definition.name,
@@ -131,13 +145,17 @@ function createToolPluginToolFactory<TConfig>(): ToolPluginToolFactory<TConfig> 
 export function defineToolPlugin<TConfigSchema extends TSchema | undefined = undefined>(
   definition: DefineToolPluginOptions<TConfigSchema>,
 ): DefinedToolPluginEntry {
-  const configSchema = (definition.configSchema ??
-    EMPTY_TOOL_PLUGIN_CONFIG_SCHEMA) as JsonSchemaObject;
+  const configSchema = definition.configSchema ?? EMPTY_TOOL_PLUGIN_CONFIG_SCHEMA;
+  assertJsonCompatibleSchemaObject(configSchema, "tool plugin configSchema");
   const pluginConfigSchema = buildJsonPluginConfigSchema(configSchema);
   const normalizedConfigSchema = pluginConfigSchema.jsonSchema ?? configSchema;
   const tools = [
     ...definition.tools(createToolPluginToolFactory<ToolPluginConfig<TConfigSchema>>()),
   ];
+  for (const tool of tools) {
+    const toolName = typeof tool.name === "string" && tool.name.trim() ? tool.name : "<unnamed>";
+    assertJsonCompatibleSchemaObject(tool.parameters, `tool plugin tool ${toolName} parameters`);
+  }
   const activation = definition.activation ?? { onStartup: true };
   const metadata: ToolPluginMetadata = {
     id: definition.id,

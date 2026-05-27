@@ -2,6 +2,7 @@ import { compileGlobPatterns, matchesAnyGlobPattern } from "../agents/glob-patte
 import { DEFAULT_PLUGIN_TOOLS_ALLOWLIST_ENTRY, normalizeToolName } from "../agents/tool-policy.js";
 import type { AnyAgentTool } from "../agents/tools/common.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { describeNonJsonCompatibleValue } from "../shared/json-compatible.js";
 import { isRecord } from "../shared/record-coerce.js";
 import { normalizeUniqueStringEntries, uniqueStrings } from "../shared/string-normalization.js";
 import { getLoadedRuntimePluginRegistry } from "./active-runtime-registry.js";
@@ -30,18 +31,20 @@ import {
   type PluginToolDescriptorConfigCacheKeyMemo,
   writeCachedPluginToolDescriptors,
 } from "./tool-descriptor-cache.js";
+import { setPluginToolMeta } from "./tool-metadata.js";
 import type { OpenClawPluginToolContext } from "./types.js";
 
 export {
   resetPluginToolDescriptorCache,
   resetPluginToolDescriptorCache as resetPluginToolFactoryCache,
 } from "./tool-descriptor-cache.js";
-
-export type PluginToolMeta = {
-  pluginId: string;
-  optional: boolean;
-  trustedLocalMedia?: boolean;
-};
+export {
+  buildPluginToolMetadataKey,
+  copyPluginToolMeta,
+  getPluginToolMeta,
+  setPluginToolMeta,
+  type PluginToolMeta,
+} from "./tool-metadata.js";
 
 type PluginToolFactoryTimingResult = "array" | "error" | "null" | "single";
 
@@ -61,30 +64,6 @@ const log = createSubsystemLogger("plugins/tools");
 const PLUGIN_TOOL_FACTORY_WARN_TOTAL_MS = 5_000;
 const PLUGIN_TOOL_FACTORY_WARN_FACTORY_MS = 1_000;
 const PLUGIN_TOOL_FACTORY_SUMMARY_LIMIT = 20;
-
-const pluginToolMeta = new WeakMap<AnyAgentTool, PluginToolMeta>();
-
-export function setPluginToolMeta(tool: AnyAgentTool, meta: PluginToolMeta): void {
-  pluginToolMeta.set(tool, meta);
-}
-
-export function getPluginToolMeta(tool: AnyAgentTool): PluginToolMeta | undefined {
-  return pluginToolMeta.get(tool);
-}
-
-export function copyPluginToolMeta(source: AnyAgentTool, target: AnyAgentTool): void {
-  const meta = pluginToolMeta.get(source);
-  if (meta) {
-    pluginToolMeta.set(target, meta);
-  }
-}
-
-/**
- * Builds a collision-proof key for plugin-owned tool metadata lookups.
- */
-export function buildPluginToolMetadataKey(pluginId: string, toolName: string): string {
-  return JSON.stringify([pluginId, toolName]);
-}
 
 function normalizeAllowlist(list?: string[]) {
   return new Set(normalizeUniqueStringEntries((list ?? []).map(normalizeToolName)));
@@ -341,6 +320,10 @@ function describeMalformedPluginTool(tool: unknown): string | undefined {
   }
   if (!isRecord(tool.parameters)) {
     return `${name} missing parameters object`;
+  }
+  const parametersIssue = describeNonJsonCompatibleValue(tool.parameters, "parameters");
+  if (parametersIssue) {
+    return `${name} parameters must be JSON-compatible: ${parametersIssue}`;
   }
   return undefined;
 }
@@ -1207,7 +1190,7 @@ export function resolvePluginTools(params: {
         manifestPlugin,
         toolName: tool.name,
       });
-      pluginToolMeta.set(tool, {
+      setPluginToolMeta(tool, {
         pluginId: entry.pluginId,
         optional,
         trustedLocalMedia: isTrustedManifestLocalMediaTool({
