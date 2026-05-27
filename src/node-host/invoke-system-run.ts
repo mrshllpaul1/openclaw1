@@ -39,6 +39,10 @@ import {
   inspectHostExecEnvOverrides,
   sanitizeSystemRunEnvOverrides,
 } from "../infra/host-env-security.js";
+import {
+  commandArgvLooksLikeMutableScriptInvocation,
+  shellPayloadLooksLikeMutableScriptInvocation,
+} from "../infra/mutable-script-invocation-detection.js";
 import { normalizeSystemRunApprovalPlan } from "../infra/system-run-approval-binding.js";
 import { formatExecCommand, resolveSystemRunCommandRequest } from "../infra/system-run-command.js";
 import { logWarn } from "../logger.js";
@@ -56,6 +60,10 @@ import {
   revalidateApprovedCwdSnapshot,
   revalidateApprovedMutableFileOperand,
   resolveMutableFileOperandSnapshotSync,
+  commandArgvHasReadOnlyInterpreterInfoShape,
+  shellPayloadHasReadOnlyInterpreterInfoShape,
+  shellPayloadHasUnquotedCommentOrLineBreak,
+  systemRunCanSkipStableScriptBindingFailure,
   type ApprovedCwdSnapshot,
 } from "./invoke-system-run-plan.js";
 import type {
@@ -148,6 +156,8 @@ const APPROVAL_SCRIPT_OPERAND_BINDING_DENIED_MESSAGE =
   "SYSTEM_RUN_DENIED: approval missing script operand binding";
 const APPROVAL_SCRIPT_OPERAND_DRIFT_DENIED_MESSAGE =
   "SYSTEM_RUN_DENIED: approval script operand changed before execution";
+const APPROVAL_SCRIPT_OPERAND_UNSAFE_BINDING_DENIED_MESSAGE =
+  "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command";
 type ExecToolConfig = NonNullable<NonNullable<OpenClawConfig["tools"]>["exec"]>;
 
 type LayeredExecPolicy = {
@@ -324,17 +334,81 @@ async function sendSystemRunCompleted(
 function resolveUnplannedMutableFileOperandSnapshot(params: {
   argv: string[];
   cwd: string | undefined;
+  env?: NodeJS.ProcessEnv;
   shellPayload: string | null;
 }): MutableFileOperandSnapshotResult | null {
+  const shellPayload = resolveSystemRunInlineShellPayload(params);
   const snapshot = resolveMutableFileOperandSnapshotSync({
     argv: params.argv,
     cwd: params.cwd,
-    shellCommand: params.shellPayload,
+    shellCommand: shellPayload,
   });
   if (!snapshot.ok) {
-    return snapshot;
+    return systemRunCanSkipStableScriptBindingFailure(params) ? null : snapshot;
+  }
+  if (
+    snapshot.snapshot === null &&
+    shellPayload !== null &&
+    shellPayloadHasUnquotedCommentOrLineBreak(shellPayload)
+  ) {
+    return {
+      ok: false,
+      message: APPROVAL_SCRIPT_OPERAND_UNSAFE_BINDING_DENIED_MESSAGE,
+    };
   }
   return snapshot.snapshot ? snapshot : null;
+}
+
+function resolveSystemRunInlineShellPayload(params: {
+  argv: readonly string[];
+  shellPayload: string | null;
+}): string | null {
+  return params.shellPayload ?? extractShellWrapperInlineCommand(Array.from(params.argv));
+}
+
+function argvArraysMatch(left: readonly string[] | undefined, right: readonly string[]): boolean {
+  return (
+    left !== undefined &&
+    left.length === right.length &&
+    left.every((entry, index) => entry === right[index])
+  );
+}
+
+function analyzedArgvMatchesCommandText(
+  argv: readonly string[] | undefined,
+  commandText: string,
+): argv is string[] {
+  return argv !== undefined && formatExecCommand(Array.from(argv)) === commandText;
+}
+
+function systemRunLooksLikeMutableScriptInvocation(params: {
+  argv: string[];
+  shellPayload: string | null;
+}): boolean {
+  const shellPayload = resolveSystemRunInlineShellPayload(params);
+  return shellPayload !== null
+    ? shellPayloadHasUnquotedCommentOrLineBreak(shellPayload) ||
+        shellPayloadLooksLikeMutableScriptInvocation(shellPayload)
+    : commandArgvLooksLikeMutableScriptInvocation(params.argv);
+}
+
+function systemRunHasUntrustedReadOnlyInterpreterInfo(params: {
+  argv: string[];
+  cwd: string | undefined;
+  env?: NodeJS.ProcessEnv;
+  shellPayload: string | null;
+}): boolean {
+  const shellPayload = resolveSystemRunInlineShellPayload(params);
+  if (shellPayload !== null) {
+    return (
+      shellPayloadHasReadOnlyInterpreterInfoShape(shellPayload) &&
+      !systemRunCanSkipStableScriptBindingFailure(params)
+    );
+  }
+  return (
+    commandArgvHasReadOnlyInterpreterInfoShape(params.argv) &&
+    !systemRunCanSkipStableScriptBindingFailure(params)
+  );
 }
 
 function resolveExpectedMutableFileOperandSnapshot(
@@ -349,11 +423,37 @@ function resolveExpectedMutableFileOperandSnapshot(
     if (inlineEvalHit !== null) {
       return null;
     }
-    return resolveMutableFileOperandSnapshotSync({
+    const shellPayload = resolveSystemRunInlineShellPayload(phase);
+    const snapshot = resolveMutableFileOperandSnapshotSync({
       argv: phase.argv,
       cwd: phase.cwd,
-      shellCommand: phase.shellPayload,
+      shellCommand: shellPayload,
     });
+    if (
+      snapshot.ok &&
+      snapshot.snapshot === null &&
+      shellPayload !== null &&
+      shellPayloadHasUnquotedCommentOrLineBreak(shellPayload)
+    ) {
+      return {
+        ok: false,
+        message: APPROVAL_SCRIPT_OPERAND_UNSAFE_BINDING_DENIED_MESSAGE,
+      };
+    }
+    const singleAnalyzedArgv = phase.segments.length === 1 ? phase.segments[0]?.argv : undefined;
+    const readOnlyCheckArgv =
+      shellPayload === null && analyzedArgvMatchesCommandText(singleAnalyzedArgv, phase.commandText)
+        ? singleAnalyzedArgv
+        : phase.argv;
+    return snapshot.ok ||
+      !systemRunCanSkipStableScriptBindingFailure({
+        argv: readOnlyCheckArgv,
+        cwd: phase.cwd,
+        env: phase.env,
+        shellPayload,
+      })
+      ? snapshot
+      : null;
   }
   if (inlineEvalHit !== null || (phase.security === "full" && phase.ask === "off")) {
     return null;
@@ -361,6 +461,7 @@ function resolveExpectedMutableFileOperandSnapshot(
   return resolveUnplannedMutableFileOperandSnapshot({
     argv: phase.argv,
     cwd: phase.cwd,
+    env: phase.env,
     shellPayload: phase.shellPayload,
   });
 }
@@ -607,13 +708,51 @@ async function evaluateSystemRunPolicyPhase(
 
   if (!policy.allowed) {
     const [autoReviewSegment] = segments;
+    const directAutoReviewArgvMatchesRequest =
+      parsed.shellPayload !== null || argvArraysMatch(autoReviewSegment?.argv, parsed.argv);
     const autoReviewArgv =
       segments.length === 1 &&
+      directAutoReviewArgvMatchesRequest &&
       (parsed.shellPayload === null ||
         (autoReviewSegment?.raw !== undefined &&
           autoReviewSegment.raw.trim() === parsed.shellPayload.trim()))
         ? autoReviewSegment?.argv
         : undefined;
+    const autoReviewMutableFileOperand = autoReviewArgv
+      ? resolveMutableFileOperandSnapshotSync({
+          argv: autoReviewArgv,
+          cwd: parsed.cwd,
+          shellCommand: parsed.shellPayload,
+        })
+      : null;
+    const autoReviewLooksLikeMutableScriptInvocation = autoReviewArgv
+      ? systemRunLooksLikeMutableScriptInvocation({
+          argv: autoReviewArgv,
+          shellPayload: parsed.shellPayload,
+        })
+      : false;
+    const autoReviewCanSkipStableScriptBindingFailure = autoReviewArgv
+      ? systemRunCanSkipStableScriptBindingFailure({
+          argv: parsed.shellPayload !== null ? parsed.argv : autoReviewArgv,
+          cwd: parsed.cwd,
+          env: parsed.env,
+          shellPayload: parsed.shellPayload,
+        })
+      : false;
+    const autoReviewHasUntrustedReadOnlyInterpreterInfo = autoReviewArgv
+      ? systemRunHasUntrustedReadOnlyInterpreterInfo({
+          argv: parsed.shellPayload !== null ? parsed.argv : autoReviewArgv,
+          cwd: parsed.cwd,
+          env: parsed.env,
+          shellPayload: parsed.shellPayload,
+        })
+      : false;
+    const autoReviewTouchesMutableFileOperand =
+      (autoReviewMutableFileOperand !== null &&
+        ((!autoReviewMutableFileOperand.ok && !autoReviewCanSkipStableScriptBindingFailure) ||
+          (autoReviewMutableFileOperand.ok && autoReviewMutableFileOperand.snapshot !== null))) ||
+      autoReviewLooksLikeMutableScriptInvocation ||
+      autoReviewHasUntrustedReadOnlyInterpreterInfo;
     const canAutoReviewApprovalMiss =
       modePolicy.autoReview &&
       ask !== "always" &&
@@ -621,6 +760,7 @@ async function evaluateSystemRunPolicyPhase(
       autoReviewArgv !== undefined &&
       inlineEvalHit === null &&
       !securityAuditSuppressionRequiresApproval &&
+      !autoReviewTouchesMutableFileOperand &&
       policy.eventReason !== "security=deny";
     if (canAutoReviewApprovalMiss) {
       const reviewer = await resolveSystemRunAutoReviewer({

@@ -9,6 +9,7 @@ import {
   hardenApprovedExecutionPaths,
   revalidateApprovedMutableFileOperand,
   resolveMutableFileOperandSnapshotSync,
+  systemRunCanSkipStableScriptBindingFailure,
 } from "./invoke-system-run-plan.js";
 
 type PathTokenSetup = {
@@ -79,6 +80,25 @@ function canMutateNativeBinaryFixturePath(binaryPath: string): boolean {
   return [binaryPath, path.dirname(binaryPath), realPath, path.dirname(realPath)].some((entry) =>
     canWritePathSync(entry),
   );
+}
+
+function withTemporaryEnv<T>(updates: Record<string, string>, run: () => T): T {
+  const previous = new Map<string, string | undefined>();
+  for (const key of Object.keys(updates)) {
+    previous.set(key, process.env[key]);
+    process.env[key] = updates[key];
+  }
+  try {
+    return run();
+  } finally {
+    for (const [key, value] of previous.entries()) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
 }
 
 function createScriptOperandFixture(tmp: string, fixture?: RuntimeFixture): ScriptOperandFixture {
@@ -662,6 +682,387 @@ describe("hardenApprovedExecutionPaths", () => {
     );
   });
 
+  it("allows read-only interpreter info approval plans without script bindings", () => {
+    const tmp = createFixtureDir("openclaw-read-only-info-plan-");
+    const prepared = buildSystemRunApprovalPlan({
+      command: ["node", "--version"],
+      cwd: tmp,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) {
+      throw new Error("unreachable");
+    }
+    expect(prepared.plan.mutableFileOperand).toBeUndefined();
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "allows startup-free shell-wrapped read-only interpreter info approval plans only through trusted wrappers",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-read-only-info-plan-");
+      withTemporaryEnv(
+        { PATH: `${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin` },
+        () => {
+          const trusted = buildSystemRunApprovalPlan({
+            command: ["/bin/sh", "-c", "node --version"],
+            rawCommand: '/bin/sh -c "node --version"',
+            cwd: tmp,
+          });
+          expect(trusted.ok).toBe(true);
+          if (!trusted.ok) {
+            throw new Error("unreachable");
+          }
+          expect(trusted.plan.mutableFileOperand).toBeUndefined();
+
+          const mutableBusybox = path.join(tmp, "busybox");
+          fs.writeFileSync(mutableBusybox, "#!/bin/sh\necho mutable\n");
+          fs.chmodSync(mutableBusybox, 0o755);
+          expect(
+            buildSystemRunApprovalPlan({
+              command: ["./busybox", "sh", "-c", "node --version"],
+              rawCommand: './busybox sh -c "node --version"',
+              cwd: tmp,
+            }),
+          ).toEqual(DENIED_RUNTIME_APPROVAL);
+        },
+      );
+
+      expect(
+        buildSystemRunApprovalPlan({
+          command: ["env", "-S", `PATH=${tmp} /bin/sh -c "node --version"`],
+          cwd: tmp,
+        }),
+      ).toEqual(DENIED_RUNTIME_APPROVAL);
+
+      const shadowShell = path.join(tmp, "sh");
+      fs.writeFileSync(shadowShell, "#!/bin/sh\necho shadow\n");
+      fs.chmodSync(shadowShell, 0o755);
+      expect(
+        buildSystemRunApprovalPlan({
+          command: ["./sh", "-lc", "node --version"],
+          cwd: tmp,
+        }),
+      ).toEqual(DENIED_RUNTIME_APPROVAL);
+
+      expect(
+        buildSystemRunApprovalPlan({
+          command: ["/bin/sh", "-lc", "node --version"],
+          rawCommand: '/bin/sh -lc "node --version"',
+          cwd: tmp,
+        }),
+      ).toEqual(DENIED_RUNTIME_APPROVAL);
+
+      if (fs.existsSync("/bin/zsh")) {
+        expect(
+          buildSystemRunApprovalPlan({
+            command: ["/bin/zsh", "-c", "node --version"],
+            rawCommand: '/bin/zsh -c "node --version"',
+            cwd: tmp,
+          }),
+        ).toEqual(DENIED_RUNTIME_APPROVAL);
+
+        withTemporaryEnv(
+          { PATH: `${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin` },
+          () => {
+            const startupSuppressed = buildSystemRunApprovalPlan({
+              command: ["/bin/zsh", "-f", "-c", "node --version"],
+              rawCommand: '/bin/zsh -f -c "node --version"',
+              cwd: tmp,
+            });
+            expect(startupSuppressed.ok).toBe(true);
+            if (!startupSuppressed.ok) {
+              throw new Error("unreachable");
+            }
+            expect(startupSuppressed.plan.mutableFileOperand).toBeUndefined();
+          },
+        );
+
+        expect(
+          buildSystemRunApprovalPlan({
+            command: ["/bin/zsh", "-f", "-o", "rcs", "-c", "node --version"],
+            rawCommand: '/bin/zsh -f -o rcs -c "node --version"',
+            cwd: tmp,
+          }),
+        ).toEqual(DENIED_RUNTIME_APPROVAL);
+      }
+    },
+  );
+
+  it("denies shell-wrapped read-only skips with startup env hooks", () => {
+    const tmp = createFixtureDir("openclaw-shell-read-only-startup-env-");
+    const trustedPathEnv = `${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin`;
+
+    for (const [key, value] of [
+      ["BASH_ENV", "/tmp/hook.sh"],
+      ["ENV", "/tmp/hook.sh"],
+      ["ZDOTDIR", "/tmp"],
+    ]) {
+      expect(
+        systemRunCanSkipStableScriptBindingFailure({
+          argv: ["/bin/bash", "-c", "node --version"],
+          cwd: tmp,
+          env: { PATH: trustedPathEnv, [key]: value },
+          shellPayload: "node --version",
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "denies shell-wrapped read-only interpreter info through mutable PATH symlinks",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-read-only-info-symlink-");
+      const binDir = path.join(tmp, "bin");
+      fs.mkdirSync(binDir);
+      fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+      const outsideBinDir = createFixtureDir("openclaw-shell-read-only-info-outside-symlink-");
+      fs.symlinkSync(process.execPath, path.join(outsideBinDir, "node"));
+
+      for (const pathPrefix of [binDir, outsideBinDir]) {
+        withTemporaryEnv(
+          { PATH: `${pathPrefix}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}` },
+          () => {
+            expect(
+              systemRunCanSkipStableScriptBindingFailure({
+                argv: ["node", "--version"],
+                cwd: tmp,
+                shellPayload: null,
+              }),
+            ).toBe(false);
+
+            expect(
+              buildSystemRunApprovalPlan({
+                command: ["/bin/sh", "-c", "node --version"],
+                rawCommand: '/bin/sh -c "node --version"',
+                cwd: tmp,
+              }),
+            ).toEqual(DENIED_RUNTIME_APPROVAL);
+          },
+        );
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "denies multi-segment shell approval plans with nested mutable script payloads",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-nested-mutable-script-plan-");
+      const runScript = path.join(tmp, "run.sh");
+      fs.writeFileSync(runScript, "#!/bin/sh\necho nested\n");
+      fs.chmodSync(runScript, 0o755);
+      const dashScript = path.join(tmp, "-run.sh");
+      fs.writeFileSync(dashScript, "#!/bin/sh\necho dash\n");
+      fs.chmodSync(dashScript, 0o755);
+      fs.writeFileSync(path.join(tmp, "hook.js"), 'console.log("hook");\n');
+      fs.writeFileSync(path.join(tmp, "safe.js"), 'console.log("safe");\n');
+
+      for (const shellPayload of [
+        "echo ok; bash -c ./run.sh",
+        "echo ok; eval ./run.sh",
+        "echo ok; source ./run.sh",
+        "cmd=./run.sh; $cmd",
+        "if true; then ./run.sh; fi",
+        "while true; do ./run.sh; break; done",
+        'for script in ./run.sh; do "$script"; done',
+        "{ node run.js; }",
+        "function run_it { node run.js; }; run_it",
+        "! node run.js",
+        "cat ./run.sh | sh",
+        "cat ./run.sh | nice sh",
+        "cat ./run.sh | timeout 10 sh",
+        "cat ./run.sh | pnpm exec sh",
+        "cat -- -run.sh | sh",
+        "cat ./run.sh | xargs -I{} sh -c {}",
+        "printf ./hook.js | xargs -I{} node --require {} safe.js",
+        "printf ./run.sh | xargs sh",
+        "xargs -a ./run.sh sh -c",
+        "xargs --arg-file=./run.sh sh -c",
+        "xargs --arg-file ./run.sh sh -c",
+        "trap 'cat ./run.sh | sh' EXIT; echo ok",
+        "trap 'printf ./run.sh | xargs sh' EXIT; echo ok",
+        "trap 'hash -p ./run.sh run; run' EXIT; echo ok",
+        "trap 'cd .; ./run.sh' EXIT; echo ok",
+      ]) {
+        runNamedCase(shellPayload, () => {
+          expect(
+            buildSystemRunApprovalPlan({
+              command: ["/bin/sh", "-c", shellPayload],
+              rawCommand: `/bin/sh -c ${JSON.stringify(shellPayload)}`,
+              cwd: tmp,
+            }),
+          ).toEqual(DENIED_RUNTIME_APPROVAL);
+        });
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "denies shell approval plans that mutate PATH before bare command lookup",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-path-mutation-plan-");
+      const binDir = path.join(tmp, "bin");
+      fs.mkdirSync(binDir);
+      const tool = path.join(binDir, "tool");
+      fs.writeFileSync(tool, "#!/bin/sh\necho mutable\n");
+      fs.chmodSync(tool, 0o755);
+
+      for (const shellPayload of [
+        "PATH=./bin; tool --help",
+        "PATH+=:./bin; tool --help",
+        "export PATH=./bin; tool --help",
+        "builtin export PATH=./bin; tool --help",
+        'eval "PATH=./bin"; tool --help',
+        "PATH=./bin tool --help",
+        "PATH+=:./bin tool --help",
+        "PATH=./bin /usr/bin/nice tool --help",
+      ]) {
+        runNamedCase(shellPayload, () => {
+          expect(
+            buildSystemRunApprovalPlan({
+              command: ["/bin/sh", "-c", shellPayload],
+              rawCommand: `/bin/sh -c ${JSON.stringify(shellPayload)}`,
+              cwd: tmp,
+            }),
+          ).toEqual(DENIED_RUNTIME_APPROVAL);
+        });
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "allows harmless multi-segment shell approval plans without script bindings",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-harmless-chain-plan-");
+      withTemporaryEnv({ PATH: "/usr/bin:/bin" }, () => {
+        for (const shellPayload of [
+          "echo ok && echo done",
+          "cd /tmp && echo ok",
+          "env PATH+=:. echo ok",
+        ]) {
+          const prepared = buildSystemRunApprovalPlan({
+            command: ["/bin/sh", "-c", shellPayload],
+            rawCommand: `/bin/sh -c ${JSON.stringify(shellPayload)}`,
+            cwd: tmp,
+          });
+          expect(prepared.ok).toBe(true);
+          if (!prepared.ok) {
+            throw new Error("unreachable");
+          }
+          expect(prepared.plan.mutableFileOperand).toBeUndefined();
+        }
+      });
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "denies shell approval plans that cd before relative executables",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-cd-relative-script-plan-");
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      fs.chmodSync(path.join(otherDir, "run.sh"), 0o755);
+
+      for (const shellPayload of [
+        "cd other && ./run.sh",
+        "builtin cd other && ./run.sh",
+        "FOO=bar cd other && ./run.sh",
+        'eval "cd other" && ./run.sh',
+        "cd other && env ./run.sh",
+        "cd other && sh -c ./run.sh",
+        "cd other && source run.sh",
+        "cd other && . run.sh",
+      ]) {
+        expect(
+          buildSystemRunApprovalPlan({
+            command: ["/bin/sh", "-c", shellPayload],
+            cwd: tmp,
+          }),
+        ).toEqual(DENIED_RUNTIME_APPROVAL);
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "denies shell approval plans that defer relative script execution",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-deferred-script-plan-");
+      const scriptsDir = path.join(tmp, "scripts");
+      fs.mkdirSync(scriptsDir);
+      const runScript = path.join(scriptsDir, "run");
+      fs.writeFileSync(runScript, "#!/bin/sh\necho deferred\n");
+      fs.chmodSync(runScript, 0o755);
+
+      for (const shellPayload of [
+        "trap './scripts/run' EXIT; echo ok",
+        "trap ./scripts/run EXIT; echo ok",
+        "hash -p ./scripts/run run; run",
+        "builtin hash -p ./scripts/run run; run",
+      ]) {
+        expect(
+          buildSystemRunApprovalPlan({
+            command: ["/bin/sh", "-c", shellPayload],
+            cwd: tmp,
+          }),
+        ).toEqual(DENIED_RUNTIME_APPROVAL);
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "denies shell approval plans that cd before bare command lookup",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-cd-bare-path-plan-");
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      const runScript = path.join(otherDir, "run");
+      fs.writeFileSync(runScript, "#!/bin/sh\necho other\n");
+      fs.chmodSync(runScript, 0o755);
+
+      withTemporaryEnv({ PATH: `.${path.delimiter}${process.env.PATH ?? ""}` }, () => {
+        for (const shellPayload of [
+          "cd other && run",
+          "builtin cd other && run",
+          "FOO=bar cd other && run",
+          'eval "cd other" && run',
+        ]) {
+          runNamedCase(shellPayload, () => {
+            expect(
+              buildSystemRunApprovalPlan({
+                command: ["/bin/sh", "-c", shellPayload],
+                cwd: tmp,
+              }),
+            ).toEqual(DENIED_RUNTIME_APPROVAL);
+          });
+        }
+      });
+
+      withTemporaryEnv({ PATH: "/usr/bin:/bin" }, () => {
+        expect(
+          buildSystemRunApprovalPlan({
+            command: ["/bin/sh", "-c", "cd other; env PATH=.:/usr/bin /bin/sh -c run"],
+            cwd: tmp,
+          }),
+        ).toEqual(DENIED_RUNTIME_APPROVAL);
+      });
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "denies shell payload approval plans with unquoted comments or line breaks",
+    () => {
+      const tmp = createFixtureDir("openclaw-shell-unsafe-payload-plan-");
+
+      for (const shellPayload of ["echo ok # comment", "echo ok\necho again"]) {
+        expect(
+          buildSystemRunApprovalPlan({
+            command: ["/bin/sh", "-c", shellPayload],
+            cwd: tmp,
+          }),
+        ).toEqual(DENIED_RUNTIME_APPROVAL);
+      }
+    },
+  );
+
   it("handles shell payloads that invoke absolute-path native binaries", () => {
     if (process.platform === "win32") {
       return;
@@ -791,6 +1192,21 @@ describe("hardenApprovedExecutionPaths", () => {
     ]) {
       expectShellPayloadApprovalDenied(testCase);
     }
+
+    const tmp = createFixtureDir("openclaw-shell-carrier-script-binding-");
+    const scriptPath = path.join(tmp, "run.sh");
+    fs.writeFileSync(scriptPath, "#!/bin/sh\necho SAFE\n");
+    fs.chmodSync(scriptPath, 0o755);
+
+    for (const payload of ["echo ok; command ./run.sh", "echo ok; env ./run.sh"]) {
+      expect(
+        buildSystemRunApprovalPlan({
+          command: ["/bin/sh", "-c", payload],
+          rawCommand: payload,
+          cwd: tmp,
+        }),
+      ).toEqual(DENIED_RUNTIME_APPROVAL);
+    }
   });
 
   it("keeps fail-closed behavior when the shell payload probe stops seeing a file", () => {
@@ -840,6 +1256,71 @@ describe("hardenApprovedExecutionPaths", () => {
     });
   });
 
+  it("denies pnpm approval plans when pnpm changes cwd", () => {
+    withFakeRuntimeBins({
+      binNames: ["pnpm", "tsx"],
+      run: () => {
+        const tmp = createFixtureDir("openclaw-pnpm-exec-cwd-plan-");
+        const subDir = path.join(tmp, "sub");
+        const appDir = path.join(tmp, "app");
+        fs.mkdirSync(subDir);
+        fs.mkdirSync(appDir);
+        fs.writeFileSync(path.join(tmp, "pnpm-workspace.yaml"), 'packages: ["app"]\n');
+        fs.writeFileSync(path.join(tmp, "package.json"), '{"name":"root","version":"1.0.0"}\n');
+        fs.writeFileSync(path.join(appDir, "package.json"), '{"name":"app","version":"1.0.0"}\n');
+        fs.writeFileSync(path.join(tmp, "run.ts"), 'console.log("root");\n');
+        fs.writeFileSync(path.join(subDir, "run.ts"), 'console.log("sub");\n');
+        fs.writeFileSync(path.join(appDir, "run.ts"), 'console.log("app");\n');
+
+        for (const command of [
+          ["pnpm", "-C", "sub", "exec", "tsx", "run.ts"],
+          ["pnpm", "-Csub", "exec", "tsx", "run.ts"],
+          ["pnpm", "--dir", "sub", "exec", "tsx", "run.ts"],
+          ["pnpm", "--dir=sub", "exec", "tsx", "run.ts"],
+          ["pnpm", "-F", "app", "exec", "tsx", "run.ts"],
+          ["pnpm", "-Fapp", "exec", "tsx", "run.ts"],
+          ["pnpm", "--filter", "app", "exec", "tsx", "run.ts"],
+          ["env", "pnpm", "-C", "sub", "exec", "tsx", "run.ts"],
+          ["pnpm", "-w", "exec", "tsx", "run.ts"],
+          ["pnpm", "--workspace-root", "exec", "tsx", "run.ts"],
+          ["pnpm", "-r", "exec", "tsx", "run.ts"],
+          ["pnpm", "--recursive", "exec", "tsx", "run.ts"],
+          ["pnpm", "-C", "sub", "dlx", "tsx", "run.ts"],
+          ["pnpm", "-Csub", "dlx", "tsx", "run.ts"],
+          ["pnpm", "--dir", "sub", "dlx", "tsx", "run.ts"],
+          ["pnpm", "--dir=sub", "dlx", "tsx", "run.ts"],
+        ]) {
+          const cwd = command.includes("-w") || command.includes("--workspace-root") ? appDir : tmp;
+          expect(buildSystemRunApprovalPlan({ command, cwd })).toEqual(DENIED_RUNTIME_APPROVAL);
+        }
+      },
+    });
+  });
+
+  it("denies pnpm node approval plans when pnpm changes cwd", () => {
+    withFakeRuntimeBins({
+      binNames: ["pnpm", "node"],
+      run: () => {
+        const tmp = createFixtureDir("openclaw-pnpm-node-cwd-plan-");
+        const subDir = path.join(tmp, "sub");
+        fs.mkdirSync(subDir);
+        fs.writeFileSync(path.join(tmp, "run.js"), 'console.log("root");\n');
+        fs.writeFileSync(path.join(subDir, "run.js"), 'console.log("sub");\n');
+
+        for (const command of [
+          ["pnpm", "-C", "sub", "node", "run.js"],
+          ["pnpm", "-Csub", "node", "run.js"],
+          ["pnpm", "--dir", "sub", "node", "run.js"],
+          ["pnpm", "--dir=sub", "node", "run.js"],
+        ]) {
+          expect(buildSystemRunApprovalPlan({ command, cwd: tmp })).toEqual(
+            DENIED_RUNTIME_APPROVAL,
+          );
+        }
+      },
+    });
+  });
+
   it("detects rewritten script operands for pnpm dlx approval plans", () => {
     withFakeRuntimeBins({
       binNames: ["pnpm", "tsx"],
@@ -882,19 +1363,39 @@ describe("hardenApprovedExecutionPaths", () => {
     });
   });
 
-  it("does not bind pnpm dlx shell-mode commands to a mutable file operand", () => {
+  it("denies opaque package-manager exec approval plans", () => {
     withFakeRuntimeBins({
-      binNames: ["pnpm", "tsx"],
+      binNames: ["npm", "npx", "pnpm", "tsx"],
       run: () => {
-        const tmp = createFixtureDir("openclaw-pnpm-dlx-shell-mode-");
+        const tmp = createFixtureDir("openclaw-package-manager-opaque-exec-");
         fs.writeFileSync(path.join(tmp, "run.ts"), 'console.log("SAFE");\n');
-        expect(
-          resolveMutableFileOperandSnapshotSync({
-            argv: ["pnpm", "dlx", "--shell-mode", "tsx ./run.ts"],
-            cwd: tmp,
-            shellCommand: null,
-          }),
-        ).toEqual({ ok: true, snapshot: null });
+        for (const command of [
+          ["pnpm", "-c", "exec", "tsx ./run.ts"],
+          ["pnpm", "--shell-mode", "exec", "tsx ./run.ts"],
+          ["pnpm", "exec", "--shell-mode", "tsx ./run.ts"],
+          ["pnpm", "exec", "-c", "tsx ./run.ts"],
+          ["pnpm", "dlx", "--shell-mode", "tsx ./run.ts"],
+          ["pnpm", "dlx", "-c", "tsx ./run.ts"],
+          ["npm", "exec", "-c", "tsx ./run.ts"],
+          ["npm", "exec", "--call", "tsx ./run.ts"],
+          ["npx", "-c", "tsx ./run.ts"],
+          ["npx", "--call", "tsx ./run.ts"],
+          ["npm", "--workspace", "app", "exec", "tsx", "run.ts"],
+          ["npm", "-w", "app", "exec", "tsx", "run.ts"],
+          ["npm", "--registry=https://registry.npmjs.org", "exec", "--", "tsx", "run.ts"],
+          ["npm", "--registry", "https://registry.npmjs.org", "exec", "--", "tsx", "run.ts"],
+        ]) {
+          expect(buildSystemRunApprovalPlan({ command, cwd: tmp })).toEqual(
+            DENIED_RUNTIME_APPROVAL,
+          );
+          expect(
+            resolveMutableFileOperandSnapshotSync({
+              argv: command,
+              cwd: tmp,
+              shellCommand: null,
+            }),
+          ).toEqual(DENIED_RUNTIME_APPROVAL);
+        }
       },
     });
   });

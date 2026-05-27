@@ -383,6 +383,20 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
     }
   }
 
+  async function withTrustedNodePath<T>(run: () => Promise<T>): Promise<T> {
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin`;
+    try {
+      return await run();
+    } finally {
+      if (oldPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = oldPath;
+      }
+    }
+  }
+
   function expectCommandPinnedToCanonicalPath(params: {
     runCommand: MockedRunCommand;
     expected: string;
@@ -671,6 +685,830 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
       );
       expect(runCommand).toHaveBeenCalledTimes(1);
       expectInvokeOk(invoke.sendInvokeResult, { payloadContains: "auto-reviewed" });
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it("uses auto reviewer for non-script interpreter commands when exec mode is auto", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-interpreter-info-");
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+        decision: "allow-once",
+        rationale: "node version check only reads process metadata",
+        risk: "low",
+      }));
+      await withTrustedNodePath(async () => {
+        const runCommand = vi.fn(async () => createLocalRunResult("v22.0.0"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["node", "--version"],
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).toHaveBeenCalledTimes(1);
+        expect(autoReviewer).toHaveBeenCalledWith(
+          expect.objectContaining({
+            command: "node --version",
+            argv: ["node", "--version"],
+            cwd: tmp,
+            host: "node",
+            reason: "approval-required",
+          }),
+        );
+        expect(runCommand).toHaveBeenCalledTimes(1);
+        expectInvokeOk(invoke.sendInvokeResult, { payloadContains: "v22.0.0" });
+      });
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it("executes prepared read-only interpreter info plans without script binding", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-prepared-interpreter-info-");
+    const prepared = buildSystemRunApprovalPlan({
+      command: ["node", "--version"],
+      cwd: tmp,
+    });
+    expect(prepared.ok).toBe(true);
+    if (!prepared.ok) {
+      throw new Error("unreachable");
+    }
+    expect(prepared.plan.mutableFileOperand).toBeUndefined();
+
+    const runCommand = vi.fn(async () => createLocalRunResult("v22.0.0"));
+    const invoke = await runSystemInvoke({
+      preferMacAppExecHost: false,
+      command: prepared.plan.argv,
+      rawCommand: prepared.plan.commandText,
+      systemRunPlan: prepared.plan,
+      cwd: prepared.plan.cwd ?? tmp,
+      approved: true,
+      security: "full",
+      ask: "off",
+      runCommand,
+    });
+
+    expect(runCommand).toHaveBeenCalledTimes(1);
+    expectInvokeOk(invoke.sendInvokeResult, { payloadContains: "v22.0.0" });
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "keeps shell-wrapped interpreter info behind untrusted wrappers on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-shadow-shell-info-");
+      fs.writeFileSync(path.join(tmp, "sh"), "#!/bin/sh\necho shadow\n");
+      fs.chmodSync(path.join(tmp, "sh"), 0o755);
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check only reads process metadata",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("shadow"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["./sh", "-lc", "node --version"],
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it("uses auto reviewer for versioned non-script interpreter commands when exec mode is auto", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-versioned-interpreter-info-");
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+        decision: "allow-once",
+        rationale: "python version check only reads process metadata",
+        risk: "low",
+      }));
+      const runCommand = vi.fn(async () => createLocalRunResult("Python 3.11.0"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["python3", "--version"],
+        cwd: tmp,
+        runCommand,
+        resolveExecSecurity: resolveProductionExecSecurity,
+        resolveExecAsk: resolveProductionExecAsk,
+        autoReviewer,
+      });
+
+      expect(autoReviewer).toHaveBeenCalledTimes(1);
+      expect(autoReviewer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          command: "python3 --version",
+          argv: ["python3", "--version"],
+          cwd: tmp,
+          host: "node",
+          reason: "approval-required",
+        }),
+      );
+      expect(runCommand).toHaveBeenCalledTimes(1);
+      expectInvokeOk(invoke.sendInvokeResult, { payloadContains: "Python 3.11.0" });
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it("keeps python verbose startup commands on explicit approval in auto mode", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-python-verbose-");
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+        decision: "allow-once",
+        rationale: "python verbose startup was reviewed",
+        risk: "low",
+      }));
+      const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["python3", "-v"],
+        cwd: tmp,
+        runCommand,
+        resolveExecSecurity: resolveProductionExecSecurity,
+        resolveExecAsk: resolveProductionExecAsk,
+        autoReviewer,
+      });
+
+      expect(autoReviewer).not.toHaveBeenCalled();
+      expect(runCommand).not.toHaveBeenCalled();
+      expectInvokeErrorMessage(invoke.sendInvokeResult, {
+        message: "SYSTEM_RUN_DENIED: approval required",
+        exact: true,
+      });
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it("keeps padded interpreter info arguments on explicit approval in auto mode", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-padded-info-");
+    fs.writeFileSync(path.join(tmp, " --version "), 'console.log("should-not-run");\n');
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+        decision: "allow-once",
+        rationale: "node version was reviewed",
+        risk: "low",
+      }));
+      const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["node", " --version "],
+        cwd: tmp,
+        runCommand,
+        resolveExecSecurity: resolveProductionExecSecurity,
+        resolveExecAsk: resolveProductionExecAsk,
+        autoReviewer,
+      });
+
+      expect(autoReviewer).not.toHaveBeenCalled();
+      expect(runCommand).not.toHaveBeenCalled();
+      expectInvokeErrorMessage(invoke.sendInvokeResult, {
+        message: "SYSTEM_RUN_DENIED: approval required",
+        exact: true,
+      });
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it("keeps empty interpreter operands on explicit approval in auto mode", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-empty-python-info-");
+    fs.writeFileSync(path.join(tmp, "__main__.py"), 'print("should-not-run")\n');
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+        decision: "allow-once",
+        rationale: "python version was reviewed",
+        risk: "low",
+      }));
+      const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["python3", "", "--version"],
+        cwd: tmp,
+        runCommand,
+        resolveExecSecurity: resolveProductionExecSecurity,
+        resolveExecAsk: resolveProductionExecAsk,
+        autoReviewer,
+      });
+
+      expect(autoReviewer).not.toHaveBeenCalled();
+      expect(runCommand).not.toHaveBeenCalled();
+      expectInvokeErrorMessage(invoke.sendInvokeResult, {
+        message: "SYSTEM_RUN_DENIED: approval required",
+        exact: true,
+      });
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "keeps shell-wrapped empty interpreter operands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-shell-empty-python-info-");
+      fs.writeFileSync(path.join(tmp, "__main__.py"), 'print("should-not-run")\n');
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "python version was reviewed",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/sh", "-lc", "python3 '' --version"],
+          rawCommand: `/bin/sh -lc "python3 '' --version"`,
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it("keeps path-qualified interpreter info commands on explicit approval in auto mode", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-path-interpreter-info-");
+    const executablePath = createTempExecutable({ dir: tmp, name: "python3.11" });
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+        decision: "allow-once",
+        rationale: "path-qualified python version check was reviewed",
+        risk: "low",
+      }));
+      const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: [executablePath, "--version"],
+        cwd: tmp,
+        runCommand,
+        resolveExecSecurity: resolveProductionExecSecurity,
+        resolveExecAsk: resolveProductionExecAsk,
+        autoReviewer,
+      });
+
+      expect(autoReviewer).not.toHaveBeenCalled();
+      expect(runCommand).not.toHaveBeenCalled();
+      expectInvokeErrorMessage(invoke.sendInvokeResult, {
+        message: "SYSTEM_RUN_DENIED: approval required",
+        exact: true,
+      });
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "keeps path-qualified native interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-path-native-interpreter-info-");
+      const executablePath = path.join(tmp, "python3.11");
+      fs.copyFileSync("/bin/echo", executablePath);
+      fs.chmodSync(executablePath, 0o755);
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "path-qualified native version check was reviewed",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: [executablePath, "--version"],
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps PATH-shadowed interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-path-shadowed-interpreter-info-");
+      const executablePath = path.join(tmp, "node");
+      fs.writeFileSync(executablePath, "#!/bin/sh\necho shadowed\n");
+      fs.chmodSync(executablePath, 0o755);
+      const oldPath = process.env.PATH;
+      process.env.PATH = `${tmp}${path.delimiter}${oldPath ?? ""}`;
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check was reviewed",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["node", "--version"],
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        if (oldPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = oldPath;
+        }
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps PATH-shadowed dispatch-wrapped interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir(
+        "openclaw-system-run-auto-dispatch-path-shadowed-interpreter-info-",
+      );
+      const executablePath = path.join(tmp, "node");
+      fs.writeFileSync(executablePath, "#!/bin/sh\necho shadowed\n");
+      fs.chmodSync(executablePath, 0o755);
+      const oldPath = process.env.PATH;
+      process.env.PATH = `${tmp}${path.delimiter}${oldPath ?? ""}`;
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check was reviewed",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["stdbuf", "-o0", "node", "--version"],
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        if (oldPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = oldPath;
+        }
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps PATH-shadowed native interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir(
+        "openclaw-system-run-auto-path-shadowed-native-interpreter-info-",
+      );
+      const executablePath = path.join(tmp, "node");
+      fs.copyFileSync("/bin/echo", executablePath);
+      fs.chmodSync(executablePath, 0o755);
+      const oldPath = process.env.PATH;
+      process.env.PATH = `${tmp}${path.delimiter}${oldPath ?? ""}`;
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check was reviewed",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["node", "--version"],
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        if (oldPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = oldPath;
+        }
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "uses auto reviewer for startup-free shell-wrapped interpreter info commands in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-shell-interpreter-info-");
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const { autoReviewer, invoke, runCommand } = await withTrustedNodePath(async () => {
+          const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+            decision: "allow-once",
+            rationale: "node version check only reads process metadata",
+            risk: "low",
+          }));
+          const runCommand = vi.fn(async () => createLocalRunResult("v22.0.0"));
+          const invoke = await runSystemInvoke({
+            preferMacAppExecHost: false,
+            command: ["/bin/sh", "-c", "node --version"],
+            rawCommand: '/bin/sh -c "node --version"',
+            cwd: tmp,
+            runCommand,
+            resolveExecSecurity: resolveProductionExecSecurity,
+            resolveExecAsk: resolveProductionExecAsk,
+            autoReviewer,
+          });
+          return { autoReviewer, invoke, runCommand };
+        });
+
+        expect(autoReviewer).toHaveBeenCalledTimes(1);
+        expect(autoReviewer).toHaveBeenCalledWith(
+          expect.objectContaining({
+            command: '/bin/sh -c "node --version"',
+            argv: ["node", "--version"],
+            cwd: tmp,
+            host: "node",
+            reason: "approval-required",
+          }),
+        );
+        expect(runCommand).toHaveBeenCalledTimes(1);
+        expectInvokeOk(invoke.sendInvokeResult, { payloadContains: "v22.0.0" });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps startup-reading shell-wrapped interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-shell-login-interpreter-info-");
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check only reads process metadata",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/sh", "-lc", "node --version"],
+          rawCommand: '/bin/sh -lc "node --version"',
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "darwin")(
+    "keeps zsh-wrapped interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-zsh-interpreter-info-");
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check only reads process metadata",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/zsh", "-c", "node --version"],
+          rawCommand: '/bin/zsh -c "node --version"',
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps PATH-shadowed shell-wrapped interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir(
+        "openclaw-system-run-auto-shell-path-shadowed-interpreter-info-",
+      );
+      const executablePath = path.join(tmp, "node");
+      fs.writeFileSync(executablePath, "#!/bin/sh\necho shadowed\n");
+      fs.chmodSync(executablePath, 0o755);
+      const oldPath = process.env.PATH;
+      process.env.PATH = `${tmp}${path.delimiter}${oldPath ?? ""}`;
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check was reviewed",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/sh", "-lc", "node --version"],
+          rawCommand: '/bin/sh -lc "node --version"',
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        if (oldPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = oldPath;
+        }
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps PATH-shadowed native shell-wrapped interpreter info commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir(
+        "openclaw-system-run-auto-shell-path-shadowed-native-interpreter-info-",
+      );
+      const executablePath = path.join(tmp, "node");
+      fs.copyFileSync("/bin/echo", executablePath);
+      fs.chmodSync(executablePath, 0o755);
+      const oldPath = process.env.PATH;
+      process.env.PATH = `${tmp}${path.delimiter}${oldPath ?? ""}`;
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "node version check was reviewed",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/sh", "-lc", "node --version"],
+          rawCommand: '/bin/sh -lc "node --version"',
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        if (oldPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = oldPath;
+        }
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it("keeps project script interpreter subcommands on explicit approval in auto mode", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-node-run-");
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+        decision: "allow-once",
+        rationale: "package script was reviewed",
+        risk: "low",
+      }));
+      const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["node", "--run", "build"],
+        cwd: tmp,
+        runCommand,
+        resolveExecSecurity: resolveProductionExecSecurity,
+        resolveExecAsk: resolveProductionExecAsk,
+        autoReviewer,
+      });
+
+      expect(autoReviewer).not.toHaveBeenCalled();
+      expect(runCommand).not.toHaveBeenCalled();
+      expectInvokeErrorMessage(invoke.sendInvokeResult, {
+        message: "SYSTEM_RUN_DENIED: approval required",
+        exact: true,
+      });
     } finally {
       clearRuntimeConfigSnapshot();
     }
@@ -1088,7 +1926,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
     }
   });
 
-  it("requires mutable script binding for auto-reviewed system.run commands", async () => {
+  it("keeps mutable script system.run commands on explicit approval in auto mode", async () => {
     const tmp = createFixtureDir("openclaw-system-run-auto-script-binding-");
     const scriptPath = path.join(tmp, "read-info.js");
     fs.writeFileSync(scriptPath, 'console.log("auto-reviewed");\n');
@@ -1116,16 +1954,261 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
         autoReviewer,
       });
 
-      expect(autoReviewer).toHaveBeenCalledTimes(1);
+      expect(autoReviewer).not.toHaveBeenCalled();
       expect(runCommand).not.toHaveBeenCalled();
       expectInvokeErrorMessage(invoke.sendInvokeResult, {
-        message: "SYSTEM_RUN_DENIED: approval missing script operand binding",
+        message: "SYSTEM_RUN_DENIED: approval required",
         exact: true,
       });
     } finally {
       clearRuntimeConfigSnapshot();
     }
   });
+
+  it("keeps opaque package-manager system.run commands on explicit approval in auto mode", async () => {
+    const tmp = createFixtureDir("openclaw-system-run-auto-package-manager-opaque-");
+    fs.writeFileSync(path.join(tmp, "run.ts"), 'console.log("auto-reviewed");\n');
+    setRuntimeConfigSnapshot({
+      tools: {
+        exec: {
+          mode: "auto",
+        },
+      },
+    });
+    try {
+      for (const command of [
+        ["pnpm", "dlx", "--shell-mode", "tsx ./run.ts"],
+        ["npm", "exec", "-c", "tsx ./run.ts"],
+        ["npm", "--workspace", "app", "exec", "tsx", "run.ts"],
+        ["npm", "--registry=https://registry.npmjs.org", "exec", "--", "tsx", "run.ts"],
+      ]) {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "script reads fixture metadata only",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command,
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      }
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "keeps wrapped mutable script system.run commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-wrapped-script-binding-");
+      const scriptPath = path.join(tmp, "run.sh");
+      fs.writeFileSync(scriptPath, "#!/bin/sh\necho auto-reviewed\n");
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "script reads fixture metadata only",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/sh", "-lc", "env ./run.sh"],
+          rawCommand: '/bin/sh -lc "env ./run.sh"',
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps PATH-prefixed local script system.run commands on explicit approval in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-path-prefixed-script-binding-");
+      const scriptPath = path.join(tmp, "run");
+      fs.writeFileSync(scriptPath, "#!/bin/sh\necho auto-reviewed\n");
+      fs.chmodSync(scriptPath, 0o755);
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "script reads fixture metadata only",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/sh", "-lc", "PATH=. run"],
+          rawCommand: '/bin/sh -lc "PATH=. run"',
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).not.toHaveBeenCalled();
+        expect(runCommand).not.toHaveBeenCalled();
+        expectInvokeErrorMessage(invoke.sendInvokeResult, {
+          message: "SYSTEM_RUN_DENIED: approval required",
+          exact: true,
+        });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "uses auto reviewer for absolute binary shell payloads in auto mode",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-auto-absolute-binary-");
+      setRuntimeConfigSnapshot({
+        tools: {
+          exec: {
+            mode: "auto",
+          },
+        },
+      });
+      try {
+        const autoReviewer = vi.fn<ExecAutoReviewer>(() => ({
+          decision: "allow-once",
+          rationale: "absolute echo is safe",
+          risk: "low",
+        }));
+        const runCommand = vi.fn(async () => createLocalRunResult("auto-reviewed"));
+        const invoke = await runSystemInvoke({
+          preferMacAppExecHost: false,
+          command: ["/bin/sh", "-lc", "/bin/echo ok"],
+          rawCommand: '/bin/sh -lc "/bin/echo ok"',
+          cwd: tmp,
+          runCommand,
+          resolveExecSecurity: resolveProductionExecSecurity,
+          resolveExecAsk: resolveProductionExecAsk,
+          autoReviewer,
+        });
+
+        expect(autoReviewer).toHaveBeenCalledTimes(1);
+        expect(runCommand).toHaveBeenCalledTimes(1);
+        expectInvokeOk(invoke.sendInvokeResult, { payloadContains: "auto-reviewed" });
+      } finally {
+        clearRuntimeConfigSnapshot();
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "fails closed for approved absolute extensionless shell script payloads",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-approved-extensionless-shell-script-");
+      const scriptPath = path.join(tmp, "run");
+      fs.writeFileSync(scriptPath, "#!/bin/sh\necho approved\n");
+      fs.chmodSync(scriptPath, 0o755);
+
+      const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["/bin/sh", "-lc", scriptPath],
+        rawCommand: `/bin/sh -lc ${scriptPath}`,
+        cwd: tmp,
+        runCommand,
+        security: "full",
+        ask: "always",
+        approved: true,
+      });
+
+      expect(runCommand).not.toHaveBeenCalled();
+      expectInvokeErrorMessage(invoke.sendInvokeResult, {
+        message: "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
+        exact: true,
+      });
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "fails closed for approved shell payloads with comments before scripts",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-approved-shell-comment-script-");
+      const scriptPath = path.join(tmp, "run.sh");
+      fs.writeFileSync(scriptPath, "#!/bin/sh\necho approved\n");
+
+      const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
+      const shellPayload = "node --version # comment\n./run.sh";
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["/bin/sh", "-lc", shellPayload],
+        cwd: tmp,
+        runCommand,
+        security: "full",
+        ask: "always",
+        approved: true,
+      });
+
+      expect(runCommand).not.toHaveBeenCalled();
+      expectInvokeErrorMessage(invoke.sendInvokeResult, {
+        message: "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
+        exact: true,
+      });
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "allows approved shell payloads with quoted hash data",
+    async () => {
+      const tmp = createFixtureDir("openclaw-system-run-approved-quoted-hash-");
+      const runCommand = vi.fn(async () => createLocalRunResult("# ok"));
+      const invoke = await runSystemInvoke({
+        preferMacAppExecHost: false,
+        command: ["/bin/sh", "-lc", "printf '%s\\n' '# ok'"],
+        cwd: tmp,
+        runCommand,
+        security: "full",
+        ask: "always",
+        approved: true,
+      });
+
+      expect(runCommand).toHaveBeenCalledTimes(1);
+      expectInvokeOk(invoke.sendInvokeResult, { payloadContains: "# ok" });
+    },
+  );
 
   it("requires mutable script binding for generic approved system.run commands", async () => {
     const tmp = createFixtureDir("openclaw-system-run-approved-script-binding-");
@@ -1388,8 +2471,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
 
   it("shows auto reviewer rationale when system.run auto mode defers", async () => {
     const tmp = createFixtureDir("openclaw-system-run-auto-defer-");
-    const scriptPath = path.join(tmp, "unclear.js");
-    fs.writeFileSync(scriptPath, 'console.log("unclear");\n');
+    const executablePath = createTempExecutable({ dir: tmp, name: "unclear" });
     setRuntimeConfigSnapshot({
       tools: {
         exec: {
@@ -1406,7 +2488,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
       const runCommand = vi.fn(async () => createLocalRunResult("should-not-run"));
       const invoke = await runSystemInvoke({
         preferMacAppExecHost: false,
-        command: [process.execPath, scriptPath],
+        command: [executablePath],
         cwd: tmp,
         runCommand,
         resolveExecSecurity: resolveProductionExecSecurity,
