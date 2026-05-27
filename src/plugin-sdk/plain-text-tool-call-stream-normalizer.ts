@@ -1342,7 +1342,13 @@ export async function* normalizePlainTextToolCallStreamEvents(
       }
       yield suppressingOverCapTextToolCall
         ? scrubBufferedTextFromError(
-            record,
+            scrubBufferedTextFromPartial(
+              record,
+              bufferedText,
+              options.matcher,
+              hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,
+              { preserveEmptyTextBlocks: true },
+            ),
             bufferedText,
             options.matcher,
             hasSuppressedTextContentIndex ? suppressedTextContentIndex : undefined,

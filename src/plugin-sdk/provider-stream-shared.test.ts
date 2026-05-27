@@ -642,6 +642,46 @@ describe("createPlainTextToolCallCompatWrapper", () => {
     expect(JSON.stringify(events)).not.toContain("[tool:read]");
   });
 
+  it("scrubs over-cap bracketed XML parameter text from terminal error partials", async () => {
+    const rawToolText = ["[tool:read]", "<parameter=path>", "x".repeat(256_001)].join("\n");
+    const baseStreamFn: StreamFn = () =>
+      createEventStream([
+        { type: "text_delta", contentIndex: 0, delta: rawToolText },
+        {
+          type: "error",
+          partial: {
+            content: [
+              { type: "text", text: rawToolText },
+              { type: "thinking", thinking: "checking" },
+            ],
+          },
+          error: {
+            content: [{ type: "text", text: rawToolText }],
+            errorMessage: "stream failed",
+          },
+        },
+      ]);
+    const wrapped = createPlainTextToolCallCompatWrapper(baseStreamFn);
+    const events: unknown[] = [];
+
+    for await (const event of wrapped(
+      {} as never,
+      { tools: [{ name: "read" }] } as never,
+      {},
+    ) as AsyncIterable<unknown>) {
+      events.push(event);
+    }
+
+    expect(events.map((event) => (event as { type?: string }).type)).toEqual(["error"]);
+    const errorEvent = requireRecord(events[0], "error event");
+    expect(requireRecord(errorEvent.partial, "error partial").content).toEqual([
+      { type: "text", text: "" },
+      { type: "thinking", thinking: "checking" },
+    ]);
+    expect(requireRecord(errorEvent.error, "error body").content).toEqual([]);
+    expect(JSON.stringify(events)).not.toContain("[tool:read]");
+  });
+
   it("scrubs over-cap bracketed XML parameter text from done-message-only streams", async () => {
     const rawToolText = [
       "[tool:read]",
