@@ -290,11 +290,15 @@ function parsePlainTextToolCallBlockAt(
   };
 }
 
-function consumeXmlishParameterBlock(
-  text: string,
-  start: number,
-  maxPayloadBytes: number,
-): { end: number; name: string; value: string } | null {
+type XmlishParameterBlockBounds = {
+  closeStart: number;
+  end: number;
+  name: string;
+  payloadStart: number;
+  start: number;
+};
+
+function findXmlishParameterBlock(text: string, start: number): XmlishParameterBlockBounds | null {
   const cursor = skipWhitespace(text, start);
   const openMatch = /^<parameter=([A-Za-z0-9_.:-]{1,120})>/i.exec(text.slice(cursor));
   if (!openMatch?.[1]) {
@@ -307,13 +311,31 @@ function consumeXmlishParameterBlock(
   }
   const closeStart = payloadStart + closeMatch.index;
   const closeEnd = closeStart + closeMatch[0].length;
-  if (closeEnd - cursor > maxPayloadBytes) {
+  return {
+    closeStart,
+    end: closeEnd,
+    name: openMatch[1],
+    payloadStart,
+    start: cursor,
+  };
+}
+
+function consumeXmlishParameterBlock(
+  text: string,
+  start: number,
+  maxPayloadBytes: number,
+): { end: number; name: string; value: string } | null {
+  const bounds = findXmlishParameterBlock(text, start);
+  if (!bounds) {
+    return null;
+  }
+  if (bounds.end - bounds.start > maxPayloadBytes) {
     return null;
   }
   return {
-    end: closeEnd,
-    name: openMatch[1],
-    value: extractXmlishParameterValue(text, payloadStart, closeStart),
+    end: bounds.end,
+    name: bounds.name,
+    value: extractXmlishParameterValue(text, bounds.payloadStart, bounds.closeStart),
   };
 }
 
@@ -347,7 +369,31 @@ function parseXmlishPlainTextToolCallBlockEndAt(
   start: number,
   options?: PlainTextToolCallParseOptions,
 ): number | null {
-  return parseXmlishPlainTextToolCallBlockAt(text, start, options)?.end ?? null;
+  const opening = parseXmlishOpening(text, start);
+  if (!opening) {
+    return null;
+  }
+  const allowedToolNames = options?.allowedToolNames
+    ? new Set(options.allowedToolNames)
+    : undefined;
+  if (allowedToolNames && !allowedToolNames.has(opening.name)) {
+    return null;
+  }
+
+  let cursor = opening.end;
+  let parameterCount = 0;
+  while (true) {
+    const parameter = findXmlishParameterBlock(text, cursor);
+    if (!parameter) {
+      break;
+    }
+    parameterCount += 1;
+    cursor = parameter.end;
+  }
+  if (parameterCount === 0) {
+    return null;
+  }
+  return consumeOptionalXmlishFunctionClose(text, cursor);
 }
 
 function parseXmlishOpening(text: string, start: number): PlainTextToolCallOpening | null {
@@ -378,6 +424,9 @@ function parseXmlishPlainTextToolCallBlockAt(
     const parameter = consumeXmlishParameterBlock(text, cursor, maxPayloadBytes);
     if (!parameter) {
       break;
+    }
+    if (parameter.end - opening.end > maxPayloadBytes) {
+      return null;
     }
     args[parameter.name] = parameter.value;
     parameterCount += 1;

@@ -199,6 +199,20 @@ describe("parseStandalonePlainTextToolCallBlocks", () => {
     expect(blocks?.[0]?.arguments).toEqual({ content: dottedCapitalI });
   });
 
+  it("rejects XML parameter blocks whose cumulative payload exceeds the cap", () => {
+    const firstParameter = ["<parameter=first>", "alpha", "</parameter>"].join("\n");
+    const secondParameter = ["<parameter=second>", "beta", "</parameter>"].join("\n");
+    const raw = ["<function=write>", firstParameter, secondParameter, "</function>"].join("\n");
+    const maxPayloadBytes = Math.max(firstParameter.length, secondParameter.length) + 1;
+
+    expect(
+      parseStandalonePlainTextToolCallBlocks(raw, {
+        allowedToolNames: ["write"],
+        maxPayloadBytes,
+      }),
+    ).toBeNull();
+  });
+
   it("respects allowed tool names for Harmony calls", () => {
     const blocks = parseStandalonePlainTextToolCallBlocks(
       'commentary to=write code {"path":"/tmp/file.txt","content":"x"}',
@@ -277,5 +291,28 @@ describe("stripPlainTextToolCallBlocks", () => {
         ].join("\n"),
       ),
     ).toBe("before\nafter");
+  });
+
+  it("strips oversized XML parameter tool calls without promoting them", () => {
+    const largeValue = "x".repeat(140_000);
+    const block = [
+      "<function=write>",
+      "<parameter=first>",
+      largeValue,
+      "</parameter>",
+      "<parameter=second>",
+      largeValue,
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+
+    expect(
+      parseStandalonePlainTextToolCallBlocks(block, {
+        allowedToolNames: ["write"],
+      }),
+    ).toBeNull();
+    expect(stripPlainTextToolCallBlocks(["before", block, "after"].join("\n"))).toBe(
+      "before\nafter",
+    );
   });
 });
