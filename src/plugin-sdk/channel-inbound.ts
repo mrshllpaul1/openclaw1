@@ -67,6 +67,14 @@ export {
   // @deprecated Prefer `resolveInboundMentionDecision({ facts, policy })`.
   resolveMentionGatingWithBypass,
 } from "../channels/mention-gating.js";
+export type {
+  ResolveMentionPatternPolicyParams,
+  ResolvedMentionPatternPolicy,
+} from "../channels/mention-pattern-policy.js";
+export {
+  resolveMentionPatternPolicy,
+  resolveMentionPatternsEnabled,
+} from "../channels/mention-pattern-policy.js";
 export type { LocationSource, NormalizedLocation } from "../channels/location.js";
 export { formatLocationText, toLocationContext } from "../channels/location.js";
 export type { LogFn } from "../channels/logging.js";
