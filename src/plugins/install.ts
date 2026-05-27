@@ -496,11 +496,19 @@ async function resolveReusableNewerManagedDependency(params: {
   requestedResolution: NpmSpecResolution;
   mode: "install" | "update";
   timeoutMs: number;
-}): Promise<{
-  dependencySpec: string;
-  installed: ManagedNpmRootInstalledDependency | null;
-  resolution: NpmSpecResolution;
-} | null> {
+}): Promise<
+  | {
+      ok: true;
+      dependencySpec: string;
+      installed: ManagedNpmRootInstalledDependency | null;
+      resolution: NpmSpecResolution;
+    }
+  | {
+      ok: false;
+      error: string;
+    }
+  | null
+> {
   const requestedVersion = params.requestedResolution.version;
   if (params.mode !== "update" || !requestedVersion) {
     return null;
@@ -530,32 +538,29 @@ async function resolveReusableNewerManagedDependency(params: {
     return null;
   }
   const preservedSpec = `${params.packageName}@${dependencySpec}`;
-  let preservedResolution: NpmSpecResolution = {
-    name: params.requestedResolution.name ?? params.packageName,
-    version: dependencySpec,
-    resolvedSpec: preservedSpec,
-  };
-  if (installed?.version === dependencySpec) {
-    if (installed.integrity) {
-      preservedResolution = {
-        ...preservedResolution,
-        integrity: installed.integrity,
-      };
-    }
+  let preservedResolution: NpmSpecResolution;
+  if (installed?.version === dependencySpec && installed.integrity) {
+    preservedResolution = {
+      name: params.requestedResolution.name ?? params.packageName,
+      version: dependencySpec,
+      resolvedSpec: preservedSpec,
+      integrity: installed.integrity,
+    };
   } else {
     const metadataResult = await resolveNpmSpecMetadata({
       spec: preservedSpec,
       timeoutMs: params.timeoutMs,
     });
-    preservedResolution = metadataResult.ok
-      ? metadataResult.metadata
-      : {
-          name: params.requestedResolution.name ?? params.packageName,
-          version: dependencySpec,
-          resolvedSpec: preservedSpec,
-        };
+    if (!metadataResult.ok) {
+      return {
+        ok: false,
+        error: `Failed to resolve npm metadata for preserved newer managed dependency ${preservedSpec}: ${metadataResult.error}`,
+      };
+    }
+    preservedResolution = metadataResult.metadata;
   }
   return {
+    ok: true,
     dependencySpec,
     installed,
     resolution: {
@@ -711,12 +716,16 @@ async function installPluginFromManagedNpmRoot(
     mode: effectiveMode,
     timeoutMs,
   });
+  if (reusableNewerDependency && !reusableNewerDependency.ok) {
+    return { ok: false, error: reusableNewerDependency.error };
+  }
   const expectedNpmResolution = reusableNewerDependency?.resolution ?? params.npmResolution;
   const managedDependencySpec = reusableNewerDependency?.dependencySpec ?? params.dependencySpec;
   const installedNewerDependency = reusableNewerDependency?.installed;
   if (
     reusableNewerDependency &&
-    installedNewerDependency?.version === reusableNewerDependency.dependencySpec
+    installedNewerDependency?.version === reusableNewerDependency.dependencySpec &&
+    installedNewerDependency.integrity
   ) {
     logger.warn?.(
       `Keeping newer installed ${params.packageName}@${installedNewerDependency.version} instead of downgrading to ${params.npmResolution.version}.`,
