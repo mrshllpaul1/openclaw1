@@ -463,6 +463,636 @@ describe("wrapStreamFnPromoteStandaloneTextToolCalls", () => {
     ]);
   });
 
+  it("suppresses over-cap serialized XMLish text instead of flushing it", async () => {
+    const rawToolText = [
+      "[tool:exec]",
+      "<parameter=command>",
+      "x".repeat(256_001),
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawToolText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "start", partial: { content: [] } },
+          {
+            type: "text_start",
+            contentIndex: 0,
+            partial: { content: [{ type: "text", text: "" }] },
+          },
+          { type: "text_delta", contentIndex: 0, delta: rawToolText },
+          {
+            type: "thinking_delta",
+            contentIndex: 1,
+            delta: "still thinking",
+            partial: {
+              content: [
+                { type: "text", text: rawToolText },
+                { type: "thinking", thinking: "still thinking" },
+              ],
+            },
+          },
+          { type: "text_end", contentIndex: 0, content: rawToolText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "start",
+      "thinking_delta",
+      "done",
+    ]);
+    const thinkingEvent = requireRecord(events[1], "thinking event");
+    expect(requireRecord(thinkingEvent.partial, "thinking partial").content).toEqual([
+      { type: "text", text: "" },
+      { type: "thinking", thinking: "still thinking" },
+    ]);
+    const doneEvent = requireRecord(events[2], "done event");
+    expect(doneEvent.reason).toBe("stop");
+    expect(doneEvent.message).toMatchObject({
+      role: "assistant",
+      content: [],
+      stopReason: "stop",
+    });
+    expect(result).toMatchObject({ role: "assistant", content: [], stopReason: "stop" });
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("[tool:exec]");
+  });
+
+  it("scrubs split over-cap serialized XMLish text blocks from done messages", async () => {
+    const rawToolTextParts = [
+      "[tool:exec]\n<parameter=command>",
+      ["x".repeat(256_001), "</parameter>", "</function>"].join("\n"),
+    ];
+    const resultMessage = {
+      role: "assistant",
+      content: rawToolTextParts.map((text) => ({ type: "text", text })),
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [{ type: "done", reason: "stop", message: resultMessage }],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [],
+      stopReason: "stop",
+    });
+    expect(result).toMatchObject({ role: "assistant", content: [], stopReason: "stop" });
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("</parameter>");
+  });
+
+  it("scrubs over-cap buffers even when later text blocks contain complete tool calls", async () => {
+    const incompleteOverCapTool = ["[tool:exec]", "<parameter=command>", "x".repeat(256_001)].join(
+      "\n",
+    );
+    const completeTool = '[tool:exec] {"command":"pwd"}';
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        { type: "text", text: incompleteOverCapTool },
+        { type: "text", text: completeTool },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [{ type: "done", reason: "stop", message: resultMessage }],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(requireRecord(events[0], "done event").message).toMatchObject({
+      role: "assistant",
+      content: [],
+      stopReason: "stop",
+    });
+    expect(result).toMatchObject({ role: "assistant", content: [], stopReason: "stop" });
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("pwd");
+  });
+
+  it("does not leak over-cap buffers when stripped later tool blocks are followed by text", async () => {
+    const incompleteOverCapTool = ["[tool:exec]", "<parameter=command>", "x".repeat(256_001)].join(
+      "\n",
+    );
+    const completeTool = '[tool:exec] {"command":"pwd"}';
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        { type: "text", text: incompleteOverCapTool },
+        { type: "text", text: completeTool },
+        { type: "text", text: "Visible text after the tool-looking blocks." },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [{ type: "done", reason: "stop", message: resultMessage }],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(events)).not.toContain("pwd");
+    expect(JSON.stringify(result)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("pwd");
+  });
+
+  it("preserves unallowed tool-looking text while scrubbing an over-cap allowed tool block", async () => {
+    const allowedOverCapTool = [
+      "[tool:exec]",
+      "<parameter=command>",
+      "x".repeat(256_001),
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const unallowedToolText = '[tool:write] {"path":"keep-visible"}';
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        { type: "text", text: allowedOverCapTool },
+        { type: "text", text: unallowedToolText },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [{ type: "done", reason: "stop", message: resultMessage }],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(JSON.stringify(events)).toContain("[tool:write]");
+    expect(JSON.stringify(result)).toContain("[tool:write]");
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("[tool:exec]");
+  });
+
+  it("scrubs over-cap serialized XMLish text from length terminal messages without promotion", async () => {
+    const rawToolText = [
+      "[tool:exec]",
+      "<parameter=command>",
+      "x".repeat(256_001),
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawToolText }],
+      stopReason: "length",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [{ type: "done", reason: "length", message: resultMessage }],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const result = requireRecord(await stream.result(), "result message");
+
+    expect(requireRecord(events[0], "done event")).toMatchObject({
+      reason: "length",
+      message: { role: "assistant", content: [], stopReason: "length" },
+    });
+    expect(result).toMatchObject({ role: "assistant", content: [], stopReason: "length" });
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+    expect(JSON.stringify(result)).not.toContain("[tool:exec]");
+  });
+
+  it("flushes over-cap text for closed tool names that only prefix-match allowed tools", async () => {
+    const rawToolText = [
+      "[tool:read]",
+      "<parameter=path>",
+      "x".repeat(256_001),
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawToolText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: rawToolText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(
+      baseFn as never,
+      new Set(["read_file"]),
+    );
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toContain("[tool:read]");
+  });
+
+  it("flushes long mixed text after a complete serialized tool-call prefix", async () => {
+    const rawText = ['[tool:exec] {"command":"pwd"}', "A".repeat(256_001)].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: rawText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toContain("AAAA");
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("preserves visible suffix text after an over-cap JSON tool payload", async () => {
+    const visibleSuffix = "Visible answer after oversized JSON.";
+    const rawText = [`[tool:exec] {"command":"${"x".repeat(256_001)}"}`, visibleSuffix].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: rawText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    const textEvent = requireRecord(events[0], "text event");
+    expect(String(textEvent.delta)).toBe(visibleSuffix);
+    expect(requireRecord(textEvent.partial, "text partial").content).toEqual([
+      { type: "text", text: visibleSuffix },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("reclassifies split over-cap mixed text and streams the visible suffix", async () => {
+    const toolPrefix = ["[tool:exec]", "<parameter=command>", "x".repeat(256_001)].join("\n");
+    const visibleSuffix = "Visible answer after the tool-looking prefix.";
+    const rawText = [toolPrefix, "</parameter>", "</function>", visibleSuffix].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: toolPrefix },
+          {
+            type: "text_delta",
+            contentIndex: 0,
+            delta: ["</parameter>", "</function>", visibleSuffix].join("\n"),
+          },
+          { type: "text_end", contentIndex: 0, content: rawText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("preserves visible suffix text when the tool terminator arrives after the scan cap", async () => {
+    const toolPrefix = ["[tool:exec]", "<parameter=command>", "x".repeat(400_000)].join("\n");
+    const visibleSuffix = "Visible answer after a very large tool-looking prefix.";
+    const rawText = [toolPrefix, "</parameter>", "</function>", visibleSuffix].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: toolPrefix },
+          {
+            type: "text_delta",
+            contentIndex: 0,
+            delta: ["</parameter>", "</function>", visibleSuffix].join("\n"),
+          },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("preserves visible suffix text when the over-cap terminator is split across chunks", async () => {
+    const toolPrefix = ["[tool:exec]", "<parameter=command>", "x".repeat(400_000)].join("\n");
+    const visibleSuffix = "Visible answer after a split terminator.";
+    const rawText = [toolPrefix, "</parameter>", "</function>", visibleSuffix].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: toolPrefix },
+          { type: "text_delta", contentIndex: 0, delta: "</par" },
+          {
+            type: "text_delta",
+            contentIndex: 0,
+            delta: ["ameter>", "</function>", visibleSuffix].join("\n"),
+          },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("preserves long visible suffix text after an over-cap terminator", async () => {
+    const toolPrefix = ["[tool:exec]", "<parameter=command>", "x".repeat(400_000)].join("\n");
+    const visibleSuffix = `Visible answer ${"y".repeat(70_000)}`;
+    const rawText = [toolPrefix, "</parameter>", "</function>", visibleSuffix].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: toolPrefix },
+          {
+            type: "text_delta",
+            contentIndex: 0,
+            delta: ["</parameter>", "</function>", visibleSuffix].join("\n"),
+          },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("does not duplicate visible suffix text when mixed over-cap events omit contentIndex", async () => {
+    const visibleSuffix = "Visible answer from an index-less stream.";
+    const rawText = [`[tool:exec] {"command":"${"x".repeat(256_001)}"}`, visibleSuffix].join("\n");
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", delta: rawText },
+          { type: "text_end", content: rawText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "done",
+    ]);
+    expect(String(requireRecord(events[0], "text event").delta)).toBe(visibleSuffix);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("keeps partial snapshots current for multi-delta visible suffix text", async () => {
+    const firstVisible = "Visible answer ";
+    const secondVisible = "continues.";
+    const rawPrefix = `[tool:exec] {"command":"${"x".repeat(256_001)}"}`;
+    const firstChunk = [rawPrefix, firstVisible].join("\n");
+    const rawText = `${firstChunk}${secondVisible}`;
+    const resultMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: rawText }],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: firstChunk },
+          {
+            type: "text_delta",
+            contentIndex: 0,
+            delta: secondVisible,
+            partial: { content: [{ type: "text", text: rawText }] },
+          },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const secondEvent = requireRecord(events[1], "second text event");
+
+    expect(events.map((event) => requireRecord(event, "event").type)).toEqual([
+      "text_delta",
+      "text_delta",
+      "done",
+    ]);
+    expect(secondEvent.delta).toBe(secondVisible);
+    expect(requireRecord(secondEvent.partial, "second partial").content).toEqual([
+      { type: "text", text: `${firstVisible}${secondVisible}` },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
+  it("preserves unrelated done-message text blocks when replacing a reclassified suffix", async () => {
+    const introText = "Intro text before the reclassified block.";
+    const visibleSuffix = "Visible suffix from the reclassified block.";
+    const rawToolText = [`[tool:exec] {"command":"${"x".repeat(256_001)}"}`, visibleSuffix].join(
+      "\n",
+    );
+    const resultMessage = {
+      role: "assistant",
+      content: [
+        { type: "text", text: introText },
+        { type: "text", text: rawToolText },
+      ],
+      stopReason: "stop",
+    };
+    const baseFn = vi.fn(() =>
+      createFakeStream({
+        events: [
+          { type: "text_delta", contentIndex: 0, delta: introText },
+          { type: "text_delta", contentIndex: 1, delta: rawToolText },
+          { type: "text_end", contentIndex: 1, content: rawToolText },
+          { type: "done", reason: "stop", message: resultMessage },
+        ],
+        resultMessage,
+      }),
+    );
+    const wrapped = wrapStreamFnPromoteStandaloneTextToolCalls(baseFn as never, new Set(["exec"]));
+    const stream = (await Promise.resolve(
+      wrapped({} as never, {} as never, {} as never),
+    )) as FakeWrappedStream;
+
+    const events = await collectStreamEvents(stream);
+    const doneMessage = requireRecord(
+      requireRecord(events.at(-1), "done event").message,
+      "done message",
+    );
+
+    expect(doneMessage.content).toEqual([
+      { type: "text", text: introText },
+      { type: "text", text: visibleSuffix },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("[tool:exec]");
+  });
+
   it("does not buffer normal prose that starts like a final answer", async () => {
     const resultMessage = {
       role: "assistant",
