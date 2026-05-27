@@ -762,8 +762,11 @@ export function resolveDeletedAgentIdFromSessionKey(
   return agentId;
 }
 
-export function loadSessionEntry(sessionKey: string, opts?: { agentId?: string; clone?: boolean }) {
-  const cfg = getRuntimeConfig();
+export function loadSessionEntry(
+  sessionKey: string,
+  opts?: { agentId?: string; cfg?: OpenClawConfig; clone?: boolean },
+) {
+  const cfg = opts?.cfg ?? getRuntimeConfig();
   const key = normalizeOptionalString(sessionKey) ?? "";
   const target = resolveGatewaySessionStoreTarget({
     cfg,
