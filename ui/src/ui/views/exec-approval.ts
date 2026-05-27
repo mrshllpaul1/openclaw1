@@ -4,9 +4,16 @@ import { t } from "../../i18n/index.ts";
 import type { AppViewState } from "../app-view-state.ts";
 import "../components/modal-dialog.ts";
 import type {
+  ExecApprovalDecision,
   ExecApprovalRequest,
   ExecApprovalRequestPayload,
 } from "../controllers/exec-approval.ts";
+
+const DEFAULT_EXEC_APPROVAL_DECISIONS = [
+  "allow-once",
+  "allow-always",
+  "deny",
+] as const satisfies readonly ExecApprovalDecision[];
 
 function formatRemaining(ms: number): string {
   const remaining = Math.max(0, ms);
@@ -107,6 +114,49 @@ ${active.pluginDescription}</pre
   `;
 }
 
+function approvalDecisionLabel(decision: ExecApprovalDecision): string {
+  switch (decision) {
+    case "allow-once":
+      return t("execApproval.allowOnce");
+    case "allow-always":
+      return t("execApproval.alwaysAllow");
+    case "deny":
+      return t("execApproval.deny");
+  }
+  return t("execApproval.deny");
+}
+
+function approvalDecisionClass(decision: ExecApprovalDecision): string {
+  switch (decision) {
+    case "allow-once":
+      return "btn primary";
+    case "allow-always":
+      return "btn";
+    case "deny":
+      return "btn danger";
+  }
+  return "btn danger";
+}
+
+function resolveApprovalDecisions(active: ExecApprovalRequest): readonly ExecApprovalDecision[] {
+  if (active.request.allowedDecisions?.length) {
+    return active.request.allowedDecisions;
+  }
+  if (active.kind === "exec" && active.request.ask === "always") {
+    return ["allow-once", "deny"];
+  }
+  return DEFAULT_EXEC_APPROVAL_DECISIONS;
+}
+
+function renderUnavailableDecisionWarning(
+  active: ExecApprovalRequest,
+  decisions: readonly ExecApprovalDecision[],
+) {
+  return active.kind !== "exec" || decisions.includes("allow-always")
+    ? nothing
+    : html`<div class="exec-approval-warning">${t("execApproval.allowAlwaysUnavailable")}</div>`;
+}
+
 export function renderExecApprovalPrompt(state: AppViewState) {
   const active = state.execApprovalQueue[0];
   if (!active) {
@@ -125,9 +175,9 @@ export function renderExecApprovalPrompt(state: AppViewState) {
     : t("execApproval.execApprovalNeeded");
   const titleId = "exec-approval-title";
   const descriptionId = "exec-approval-description";
-  const allowedDecisions = request.allowedDecisions ?? ["allow-once", "allow-always", "deny"];
+  const decisions = resolveApprovalDecisions(active);
   const handleCancel = () => {
-    if (!state.execApprovalBusy && allowedDecisions.includes("deny")) {
+    if (!state.execApprovalBusy && decisions.includes("deny")) {
       void state.handleExecApprovalDecision("deny");
     }
   };
@@ -146,37 +196,22 @@ export function renderExecApprovalPrompt(state: AppViewState) {
             : nothing}
         </div>
         ${isPlugin ? renderPluginBody(active) : renderExecBody(request)}
+        ${renderUnavailableDecisionWarning(active, decisions)}
         ${state.execApprovalError
           ? html`<div class="exec-approval-error">${state.execApprovalError}</div>`
           : nothing}
         <div class="exec-approval-actions">
-          ${allowedDecisions.includes("allow-once")
-            ? html`<button
-                class="btn primary"
+          ${decisions.map(
+            (decision) => html`
+              <button
+                class=${approvalDecisionClass(decision)}
                 ?disabled=${state.execApprovalBusy}
-                @click=${() => state.handleExecApprovalDecision("allow-once")}
+                @click=${() => state.handleExecApprovalDecision(decision)}
               >
-                ${t("execApproval.allowOnce")}
-              </button>`
-            : nothing}
-          ${allowedDecisions.includes("allow-always")
-            ? html`<button
-                class="btn"
-                ?disabled=${state.execApprovalBusy}
-                @click=${() => state.handleExecApprovalDecision("allow-always")}
-              >
-                ${t("execApproval.alwaysAllow")}
-              </button>`
-            : nothing}
-          ${allowedDecisions.includes("deny")
-            ? html`<button
-                class="btn danger"
-                ?disabled=${state.execApprovalBusy}
-                @click=${() => state.handleExecApprovalDecision("deny")}
-              >
-                ${t("execApproval.deny")}
-              </button>`
-            : nothing}
+                ${approvalDecisionLabel(decision)}
+              </button>
+            `,
+          )}
         </div>
       </div>
     </openclaw-modal-dialog>

@@ -60,12 +60,12 @@ describe("parseExecApprovalRequested", () => {
     expect(result?.request.command).toBe("rm -rf /");
   });
 
-  it("preserves restricted exec approval decisions", () => {
+  it("preserves allowed approval decisions", () => {
     const result = parseExecApprovalRequested({
       id: "exec-1",
       request: {
-        command: "node script.js",
-        allowedDecisions: ["allow-once", "deny", "allow-always", "bad", "deny"],
+        command: "pwd",
+        allowedDecisions: ["allow-once", "bad", "deny", "allow-always"],
       },
       createdAtMs: 1000,
       expiresAtMs: 2000,
