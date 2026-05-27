@@ -1,9 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { statSync } from "node:fs";
 import fs from "node:fs/promises";
-import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { withOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context.js";
+import { resolveGlobalSingleton } from "../../../shared/global-singleton.js";
+import { normalizeStringEntries } from "../../../shared/string-normalization.js";
 import { isSessionWriteLockTimeoutError } from "../../session-write-lock-error.js";
 import type { acquireSessionWriteLock } from "../../session-write-lock.js";
+import { resolveEmbeddedSessionFileKey } from "../session-file-key.js";
 
 type SessionLock = Awaited<ReturnType<typeof acquireSessionWriteLock>>;
 type AcquireSessionWriteLock = typeof acquireSessionWriteLock;
@@ -128,6 +132,18 @@ type SessionFileFingerprint =
       ctimeNs: bigint;
     };
 
+const TRANSCRIPT_ONLY_OPENCLAW_ASSISTANT_MODELS = new Set(["delivery-mirror", "gateway-injected"]);
+const MAX_BENIGN_SESSION_FENCE_ADVANCE_BYTES = 1024 * 1024;
+const MAX_BENIGN_SESSION_FENCE_REWRITE_BYTES = 8 * 1024 * 1024;
+const MAX_BENIGN_SESSION_FENCE_REWRITE_RESULT_BYTES =
+  MAX_BENIGN_SESSION_FENCE_REWRITE_BYTES + MAX_BENIGN_SESSION_FENCE_ADVANCE_BYTES;
+const MAX_SAFE_FILE_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
+
+type SessionFileFenceSnapshot = {
+  fingerprint: SessionFileFingerprint;
+  text?: string;
+};
+
 function sameSessionFileFingerprint(
   left: SessionFileFingerprint | undefined,
   right: SessionFileFingerprint,
@@ -145,6 +161,227 @@ function sameSessionFileFingerprint(
     left.mtimeNs === right.mtimeNs &&
     left.ctimeNs === right.ctimeNs
   );
+}
+
+function sameSessionFileIdentity(
+  left: SessionFileFingerprint | undefined,
+  right: SessionFileFingerprint,
+): boolean {
+  return Boolean(left?.exists && right.exists && left.dev === right.dev && left.ino === right.ino);
+}
+
+function splitSessionFileLines(text: string): string[] {
+  return normalizeStringEntries(text.split(/\r?\n/));
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isTranscriptOnlyOpenClawAssistantLine(line: string): boolean {
+  try {
+    const parsed = JSON.parse(line) as unknown;
+    if (!isJsonRecord(parsed)) {
+      return false;
+    }
+    const message = parsed.message;
+    if (!isJsonRecord(message)) {
+      return false;
+    }
+    return (
+      message.role === "assistant" &&
+      message.provider === "openclaw" &&
+      typeof message.model === "string" &&
+      TRANSCRIPT_ONLY_OPENCLAW_ASSISTANT_MODELS.has(message.model)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function normalizeTranscriptEntryId(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+function omitRecordKeys(
+  record: Record<string, unknown>,
+  keys: Set<string>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!keys.has(key)) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+function lineMatchesLinearTranscriptMigration(params: {
+  previousLine: string;
+  currentLine: string;
+  expectedParentId: string | null;
+}): { ok: true; nextPreviousId?: string } | { ok: false } {
+  let previousParsed: unknown;
+  let currentParsed: unknown;
+  try {
+    previousParsed = JSON.parse(params.previousLine);
+    currentParsed = JSON.parse(params.currentLine);
+  } catch {
+    return params.previousLine === params.currentLine ? { ok: true } : { ok: false };
+  }
+  if (!isJsonRecord(previousParsed)) {
+    return params.previousLine === params.currentLine ? { ok: true } : { ok: false };
+  }
+  if (!isJsonRecord(currentParsed)) {
+    return { ok: false };
+  }
+  if (previousParsed.type === "session") {
+    return isDeepStrictEqual(
+      omitRecordKeys(previousParsed, new Set(["version"])),
+      omitRecordKeys(currentParsed, new Set(["version"])),
+    )
+      ? { ok: true }
+      : { ok: false };
+  }
+
+  const previousId = normalizeTranscriptEntryId(previousParsed.id);
+  const currentId = normalizeTranscriptEntryId(currentParsed.id);
+  if (previousId ? currentId !== previousId : !currentId) {
+    return { ok: false };
+  }
+  if (Object.hasOwn(previousParsed, "parentId")) {
+    if (!isDeepStrictEqual(previousParsed.parentId, currentParsed.parentId)) {
+      return { ok: false };
+    }
+  } else if (!isDeepStrictEqual(currentParsed.parentId, params.expectedParentId)) {
+    return { ok: false };
+  }
+
+  return isDeepStrictEqual(
+    omitRecordKeys(previousParsed, new Set(["id", "parentId"])),
+    omitRecordKeys(currentParsed, new Set(["id", "parentId"])),
+  )
+    ? { ok: true, nextPreviousId: currentId }
+    : { ok: false };
+}
+
+async function readAppendedSessionFileText(params: {
+  sessionFile: string;
+  previous: Extract<SessionFileFingerprint, { exists: true }>;
+  current: Extract<SessionFileFingerprint, { exists: true }>;
+}): Promise<string | undefined> {
+  if (params.current.size <= params.previous.size || params.previous.size > MAX_SAFE_FILE_OFFSET) {
+    return undefined;
+  }
+  const appendedBytes = params.current.size - params.previous.size;
+  if (
+    appendedBytes > BigInt(MAX_BENIGN_SESSION_FENCE_ADVANCE_BYTES) ||
+    appendedBytes > MAX_SAFE_FILE_OFFSET
+  ) {
+    return undefined;
+  }
+  const length = Number(appendedBytes);
+  const buffer = Buffer.alloc(length);
+  const file = await fs.open(params.sessionFile, "r");
+  try {
+    const { bytesRead } = await file.read(buffer, 0, length, Number(params.previous.size));
+    if (bytesRead !== length) {
+      return undefined;
+    }
+  } finally {
+    await file.close();
+  }
+  return buffer.toString("utf8");
+}
+
+async function readSessionFileFenceSnapshot(
+  sessionFile: string,
+): Promise<SessionFileFenceSnapshot> {
+  const fingerprint = await readSessionFileFingerprint(sessionFile);
+  if (
+    !fingerprint.exists ||
+    fingerprint.size > BigInt(MAX_BENIGN_SESSION_FENCE_REWRITE_BYTES) ||
+    fingerprint.size > MAX_SAFE_FILE_OFFSET
+  ) {
+    return { fingerprint };
+  }
+  try {
+    return {
+      fingerprint,
+      text: await fs.readFile(sessionFile, "utf8"),
+    };
+  } catch {
+    return { fingerprint };
+  }
+}
+
+async function sessionFenceAdvanceIsBenign(params: {
+  sessionFile: string;
+  previous: SessionFileFenceSnapshot | undefined;
+  current: SessionFileFingerprint;
+}): Promise<boolean> {
+  if (
+    !params.previous?.fingerprint.exists ||
+    !params.current.exists ||
+    !sameSessionFileIdentity(params.previous.fingerprint, params.current)
+  ) {
+    return false;
+  }
+  const text = await readAppendedSessionFileText({
+    sessionFile: params.sessionFile,
+    previous: params.previous.fingerprint,
+    current: params.current,
+  });
+  if (!text?.endsWith("\n")) {
+    return false;
+  }
+  const lines = normalizeStringEntries(text.split("\n"));
+  return lines.length > 0 && lines.every(isTranscriptOnlyOpenClawAssistantLine);
+}
+
+async function sessionFenceRewriteIsBenign(params: {
+  sessionFile: string;
+  previous: SessionFileFenceSnapshot | undefined;
+  current: SessionFileFingerprint;
+}): Promise<boolean> {
+  if (
+    !params.previous?.fingerprint.exists ||
+    !params.current.exists ||
+    !params.previous.text ||
+    !sameSessionFileIdentity(params.previous.fingerprint, params.current) ||
+    params.current.size > BigInt(MAX_BENIGN_SESSION_FENCE_REWRITE_RESULT_BYTES) ||
+    params.current.size > MAX_SAFE_FILE_OFFSET
+  ) {
+    return false;
+  }
+  let currentText: string;
+  try {
+    currentText = await fs.readFile(params.sessionFile, "utf8");
+  } catch {
+    return false;
+  }
+  if (!currentText.endsWith("\n")) {
+    return false;
+  }
+  const previousLines = splitSessionFileLines(params.previous.text);
+  const currentLines = splitSessionFileLines(currentText);
+  if (currentLines.length <= previousLines.length) {
+    return false;
+  }
+  let expectedParentId: string | null = null;
+  for (let index = 0; index < previousLines.length; index += 1) {
+    const lineMatch = lineMatchesLinearTranscriptMigration({
+      previousLine: previousLines[index] ?? "",
+      currentLine: currentLines[index] ?? "",
+      expectedParentId,
+    });
+    if (!lineMatch.ok) {
+      return false;
+    }
+    expectedParentId = lineMatch.nextPreviousId ?? expectedParentId;
+  }
+  const appendedLines = currentLines.slice(previousLines.length);
+  return appendedLines.every(isTranscriptOnlyOpenClawAssistantLine);
 }
 
 type OwnedSessionFileWrite = {
@@ -167,7 +404,164 @@ const trustedSessionFileStates = new Map<string, TrustedSessionFileState>();
 let ownedSessionFileWriteGeneration = 0;
 
 function resolveSessionFileFenceKey(sessionFile: string): string {
-  return path.resolve(sessionFile);
+  return resolveEmbeddedSessionFileKey(sessionFile);
+}
+
+type SessionFileOwnerWaiter = {
+  resolve: () => void;
+  reject: (error: unknown) => void;
+  timer?: NodeJS.Timeout;
+  abortListener?: () => void;
+  signal?: AbortSignal;
+};
+
+type SessionFileOwnerEntry = {
+  ownerId: symbol;
+  waiters: Set<SessionFileOwnerWaiter>;
+};
+
+type SessionFileOwnerState = {
+  owners: Map<string, SessionFileOwnerEntry>;
+};
+
+const EMBEDDED_ATTEMPT_SESSION_FILE_OWNER_STATE_KEY = Symbol.for(
+  "openclaw.embeddedAttemptSessionFileOwnerState",
+);
+
+const sessionFileOwnerState = resolveGlobalSingleton(
+  EMBEDDED_ATTEMPT_SESSION_FILE_OWNER_STATE_KEY,
+  (): SessionFileOwnerState => ({
+    owners: new Map<string, SessionFileOwnerEntry>(),
+  }),
+);
+
+export type EmbeddedAttemptSessionFileOwner = {
+  sessionFileKey: string;
+  release(): void;
+};
+
+export class EmbeddedAttemptSessionFileOwnerTimeoutError extends Error {
+  constructor(sessionFile: string, timeoutMs: number) {
+    super(`timed out waiting for embedded session file owner after ${timeoutMs}ms: ${sessionFile}`);
+    this.name = "EmbeddedAttemptSessionFileOwnerTimeoutError";
+  }
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return "reason" in signal ? (signal as { reason?: unknown }).reason : undefined;
+}
+
+function abortOwnerWaitReason(signal: AbortSignal): unknown {
+  return abortReason(signal) ?? new Error("operation aborted", { cause: signal });
+}
+
+function waitForSessionFileOwnerRelease(params: {
+  sessionFile: string;
+  entry: SessionFileOwnerEntry;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  if (params.signal?.aborted) {
+    return Promise.reject(abortOwnerWaitReason(params.signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const waiter: SessionFileOwnerWaiter = {
+      resolve,
+      reject,
+      signal: params.signal,
+    };
+    const cleanup = () => {
+      params.entry.waiters.delete(waiter);
+      if (waiter.timer) {
+        clearTimeout(waiter.timer);
+      }
+      if (waiter.signal && waiter.abortListener) {
+        waiter.signal.removeEventListener("abort", waiter.abortListener);
+      }
+    };
+    waiter.resolve = () => {
+      cleanup();
+      resolve();
+    };
+    waiter.reject = (error) => {
+      cleanup();
+      reject(error);
+    };
+    if (params.timeoutMs !== undefined && Number.isFinite(params.timeoutMs)) {
+      waiter.timer = setTimeout(
+        () => {
+          waiter.reject(
+            new EmbeddedAttemptSessionFileOwnerTimeoutError(
+              params.sessionFile,
+              params.timeoutMs ?? 0,
+            ),
+          );
+        },
+        Math.max(1, Math.floor(params.timeoutMs)),
+      );
+      waiter.timer.unref?.();
+    }
+    if (params.signal) {
+      waiter.abortListener = () => {
+        waiter.reject(abortOwnerWaitReason(params.signal!));
+      };
+      params.signal.addEventListener("abort", waiter.abortListener, { once: true });
+    }
+    params.entry.waiters.add(waiter);
+  });
+}
+
+export async function acquireEmbeddedAttemptSessionFileOwner(params: {
+  sessionFile: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<EmbeddedAttemptSessionFileOwner> {
+  const sessionFileKey = resolveEmbeddedSessionFileKey(params.sessionFile);
+  const ownerId = Symbol(sessionFileKey);
+  while (true) {
+    if (params.signal?.aborted) {
+      throw abortOwnerWaitReason(params.signal);
+    }
+    const entry = sessionFileOwnerState.owners.get(sessionFileKey);
+    if (!entry) {
+      sessionFileOwnerState.owners.set(sessionFileKey, {
+        ownerId,
+        waiters: new Set(),
+      });
+      return {
+        sessionFileKey,
+        release() {
+          const current = sessionFileOwnerState.owners.get(sessionFileKey);
+          if (!current || current.ownerId !== ownerId) {
+            return;
+          }
+          sessionFileOwnerState.owners.delete(sessionFileKey);
+          for (const waiter of current.waiters) {
+            waiter.resolve();
+          }
+        },
+      };
+    }
+    await waitForSessionFileOwnerRelease({
+      sessionFile: params.sessionFile,
+      entry,
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+    });
+  }
+}
+
+export function resetEmbeddedAttemptSessionFileOwnersForTest(): void {
+  for (const entry of sessionFileOwnerState.owners.values()) {
+    for (const waiter of entry.waiters) {
+      waiter.reject(
+        new Error("embedded attempt session file owners reset", {
+          cause: "resetEmbeddedAttemptSessionFileOwnersForTest",
+        }),
+      );
+    }
+  }
+  sessionFileOwnerState.owners.clear();
 }
 
 function recordOwnedSessionFileWrite(
@@ -380,6 +774,7 @@ export function installSessionExternalHookWriteLock(params: {
 
 export type EmbeddedAttemptSessionLockController = {
   releaseForPrompt(): Promise<void>;
+  releaseHeldLockForAbort(): Promise<void>;
   refreshAfterOwnedSessionWrite(): void;
   reacquireAfterPrompt(): Promise<void>;
   waitForSessionEvents(session: unknown): Promise<void>;
@@ -389,6 +784,7 @@ export type EmbeddedAttemptSessionLockController = {
   ): Promise<T>;
   acquireForCleanup(params?: { session?: unknown }): Promise<SessionLock>;
   hasSessionTakeover(): boolean;
+  dispose(): Promise<void>;
 };
 
 export async function createEmbeddedAttemptSessionLockController(params: {
@@ -406,6 +802,7 @@ export async function createEmbeddedAttemptSessionLockController(params: {
   let heldLock: SessionLock | undefined = await acquireLock();
   const activeWriteLock = new AsyncLocalStorage<ActiveWriteLockState>();
   let fenceFingerprint: SessionFileFingerprint | undefined;
+  let fenceSnapshot: SessionFileFenceSnapshot | undefined;
   let fenceGeneration = 0;
   let fenceActive = false;
   let takeoverDetected = false;
@@ -441,7 +838,26 @@ export async function createEmbeddedAttemptSessionLockController(params: {
       sameSessionFileFingerprint(ownedWrite.fingerprint, current)
     ) {
       fenceFingerprint = current;
+      fenceSnapshot = { fingerprint: current };
       fenceGeneration = ownedWrite.generation;
+      return;
+    }
+
+    if (
+      (await sessionFenceAdvanceIsBenign({
+        sessionFile: params.lockOptions.sessionFile,
+        previous: fenceSnapshot,
+        current,
+      })) ||
+      (await sessionFenceRewriteIsBenign({
+        sessionFile: params.lockOptions.sessionFile,
+        previous: fenceSnapshot,
+        current,
+      }))
+    ) {
+      fenceSnapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
+      fenceFingerprint = fenceSnapshot.fingerprint;
+      fenceGeneration = trustSessionFileState(sessionFileFenceKey, current) ?? fenceGeneration;
       return;
     }
 
@@ -470,9 +886,10 @@ export async function createEmbeddedAttemptSessionLockController(params: {
     if (takeoverDetected) {
       return;
     }
-    const fingerprint = await readSessionFileFingerprint(params.lockOptions.sessionFile);
-    if (!sameSessionFileFingerprint(beforeWrite, fingerprint) && fenceActive) {
-      fenceFingerprint = fingerprint;
+    const snapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
+    if (!sameSessionFileFingerprint(beforeWrite, snapshot.fingerprint) && fenceActive) {
+      fenceFingerprint = snapshot.fingerprint;
+      fenceSnapshot = snapshot;
     }
   }
 
@@ -483,33 +900,43 @@ export async function createEmbeddedAttemptSessionLockController(params: {
     const ownedWrite = await publishOwnedSessionFileWriteIfChanged(beforeWrite);
     if (ownedWrite && fenceActive) {
       fenceFingerprint = ownedWrite.fingerprint;
+      fenceSnapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
       fenceGeneration = ownedWrite.generation;
     }
   }
 
   const noopLock: SessionLock = { release: async () => {} };
 
+  async function releaseHeldLockWithFence(): Promise<void> {
+    if (!heldLock) {
+      return;
+    }
+    const lock = heldLock;
+    heldLock = undefined;
+    const fingerprint = await readSessionFileFingerprint(params.lockOptions.sessionFile);
+    const ownedWrite = ownedSessionFileWrites.get(sessionFileFenceKey);
+    const trustedGeneration = trustSessionFileState(sessionFileFenceKey, fingerprint);
+    fenceFingerprint = fingerprint;
+    fenceSnapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
+    fenceGeneration =
+      ownedWrite && sameSessionFileFingerprint(ownedWrite.fingerprint, fingerprint)
+        ? ownedWrite.generation
+        : (trustedGeneration ?? fenceGeneration);
+    fenceActive = true;
+    await lock.release();
+  }
+
   return {
     async releaseForPrompt(): Promise<void> {
-      if (!heldLock) {
-        return;
-      }
-      const lock = heldLock;
-      heldLock = undefined;
-      const fingerprint = await readSessionFileFingerprint(params.lockOptions.sessionFile);
-      const ownedWrite = ownedSessionFileWrites.get(sessionFileFenceKey);
-      const trustedGeneration = trustSessionFileState(sessionFileFenceKey, fingerprint);
-      fenceFingerprint = fingerprint;
-      fenceGeneration =
-        ownedWrite && sameSessionFileFingerprint(ownedWrite.fingerprint, fingerprint)
-          ? ownedWrite.generation
-          : (trustedGeneration ?? fenceGeneration);
-      fenceActive = true;
-      await lock.release();
+      await releaseHeldLockWithFence();
+    },
+    async releaseHeldLockForAbort(): Promise<void> {
+      await releaseHeldLockWithFence();
     },
     refreshAfterOwnedSessionWrite(): void {
       if (fenceActive && !takeoverDetected) {
         fenceFingerprint = readSessionFileFingerprintSync(params.lockOptions.sessionFile);
+        fenceSnapshot = { fingerprint: fenceFingerprint };
       }
     },
     async reacquireAfterPrompt(): Promise<void> {
@@ -607,6 +1034,14 @@ export async function createEmbeddedAttemptSessionLockController(params: {
     hasSessionTakeover(): boolean {
       return takeoverDetected;
     },
+    async dispose(): Promise<void> {
+      if (!heldLock) {
+        return;
+      }
+      const lock = heldLock;
+      heldLock = undefined;
+      await lock.release();
+    },
   };
 }
 
@@ -615,6 +1050,12 @@ export function installPromptSubmissionLockRelease(params: {
   waitForSessionEvents: (session: unknown) => Promise<void>;
   releaseForPrompt: () => Promise<void>;
   reacquireAfterPrompt: () => Promise<void>;
+  sessionFile?: string;
+  sessionKey?: string;
+  withSessionWriteLock?: <T>(
+    run: () => Promise<T> | T,
+    options?: SessionWriteLockRunOptions,
+  ) => Promise<T>;
 }): void {
   const agent = (params.session as SessionWithAgentPrompt).agent;
   if (typeof agent?.streamFn !== "function") {
@@ -629,8 +1070,19 @@ export function installPromptSubmissionLockRelease(params: {
     await params.waitForSessionEvents(params.session);
     await params.releaseForPrompt();
     try {
+      if (params.sessionFile && params.withSessionWriteLock) {
+        return await withOwnedSessionTranscriptWrites(
+          {
+            sessionFile: params.sessionFile,
+            sessionKey: params.sessionKey,
+            withSessionWriteLock: params.withSessionWriteLock,
+          },
+          async () => await originalStreamFn(...args),
+        );
+      }
       return await originalStreamFn(...args);
     } finally {
+      await params.waitForSessionEvents(params.session);
       await params.reacquireAfterPrompt();
     }
   };

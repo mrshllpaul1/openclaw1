@@ -428,6 +428,9 @@ export type PluginHookReplyDispatchResult = {
   counts: Record<ReplyDispatchKind, number>;
 };
 
+export type PluginHookToolKind = "code_mode_exec";
+export type PluginHookToolInputKind = "javascript" | "typescript";
+
 export type PluginHookToolContext = {
   agentId?: string;
   sessionKey?: string;
@@ -435,6 +438,10 @@ export type PluginHookToolContext = {
   runId?: string;
   trace?: DiagnosticTraceContext;
   toolName: string;
+  /** Host-authoritative discriminator for tools that intentionally share names. */
+  toolKind?: PluginHookToolKind;
+  /** Host-authoritative input/runtime family for tools whose payloads need policy distinction. */
+  toolInputKind?: PluginHookToolInputKind;
   toolCallId?: string;
   getSessionExtension?: (namespace: string) => PluginJsonValue | undefined;
   channelId?: string;
@@ -443,6 +450,10 @@ export type PluginHookToolContext = {
 export type PluginHookBeforeToolCallEvent = {
   toolName: string;
   params: Record<string, unknown>;
+  /** Host-authoritative discriminator for tools that intentionally share names. */
+  toolKind?: PluginHookToolKind;
+  /** Host-authoritative input/runtime family for tools whose payloads need policy distinction. */
+  toolInputKind?: PluginHookToolInputKind;
   runId?: string;
   toolCallId?: string;
   /**
@@ -481,6 +492,22 @@ export type PluginHookBeforeToolCallResult = {
     timeoutMs?: number;
     timeoutBehavior?: "allow" | "deny";
     allowedDecisions?: Array<"allow-once" | "allow-always" | "deny">;
+    actions?: Array<
+      | {
+          kind: "decision";
+          label: string;
+          style: "primary" | "secondary" | "success" | "danger";
+          decision: "allow-once" | "allow-always" | "deny";
+          commandTemplate: string;
+        }
+      | {
+          kind: "command";
+          label: string;
+          style: "primary" | "secondary" | "success" | "danger";
+          commandTemplate: string;
+        }
+    >;
+    keepPendingWithoutRoute?: boolean;
     pluginId?: string;
     onResolution?: (decision: PluginApprovalResolution) => Promise<void> | void;
   };

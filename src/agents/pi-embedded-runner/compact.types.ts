@@ -40,6 +40,7 @@ export type CompactEmbeddedPiSessionParams = {
   agentDir?: string;
   config?: OpenClawConfig;
   skillsSnapshot?: SkillSnapshot;
+  senderIsOwner?: boolean;
   provider?: string;
   model?: string;
   /** Effective model fallback chain for this session attempt. Undefined uses config defaults. */
@@ -61,6 +62,11 @@ export type CompactEmbeddedPiSessionParams = {
   tokenBudget?: number;
   force?: boolean;
   trigger?: "budget" | "overflow" | "manual";
+  /**
+   * Preflight callers can allow native/current-session harness compaction but
+   * move plugin-owned budget compaction onto background turn maintenance.
+   */
+  deferOwningContextEngineCompaction?: boolean;
   diagId?: string;
   attempt?: number;
   maxAttempts?: number;

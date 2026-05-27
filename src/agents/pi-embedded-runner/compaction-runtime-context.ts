@@ -6,6 +6,7 @@ import {
   type ActiveProcessSessionReference,
 } from "../bash-process-references.js";
 import type { ExecElevatedDefaults } from "../bash-tools.js";
+import { resolveSelectedOpenAIPiRuntimeProvider } from "../openai-codex-routing.js";
 import type { SkillSnapshot } from "../skills.js";
 
 export type EmbeddedCompactionRuntimeContext = {
@@ -21,8 +22,10 @@ export type EmbeddedCompactionRuntimeContext = {
   agentDir: string;
   config?: OpenClawConfig;
   skillsSnapshot?: SkillSnapshot;
+  senderIsOwner?: boolean;
   senderId?: string;
   provider?: string;
+  runtimeProvider?: string;
   model?: string;
   modelFallbacksOverride?: string[];
   thinkLevel?: ThinkLevel;
@@ -45,15 +48,37 @@ export function resolveEmbeddedCompactionTarget(params: {
   authProfileId?: string | null;
   defaultProvider?: string;
   defaultModel?: string;
-}): { provider: string | undefined; model: string | undefined; authProfileId: string | undefined } {
+}): {
+  provider: string | undefined;
+  runtimeProvider?: string;
+  model: string | undefined;
+  authProfileId: string | undefined;
+} {
   const provider = params.provider?.trim() || params.defaultProvider;
   const model = params.modelId?.trim() || params.defaultModel;
   const override = params.config?.agents?.defaults?.compaction?.model?.trim();
+  const resolveRuntimeProvider = (
+    targetProvider: string | undefined,
+    authProfileId: string | undefined,
+  ) => {
+    if (!targetProvider) {
+      return undefined;
+    }
+    const runtimeProvider = resolveSelectedOpenAIPiRuntimeProvider({
+      provider: targetProvider,
+      harnessRuntime: "pi",
+      authProfileId,
+      config: params.config,
+    });
+    return runtimeProvider === targetProvider ? undefined : runtimeProvider;
+  };
   if (!override) {
+    const authProfileId = params.authProfileId ?? undefined;
     return {
       provider,
+      runtimeProvider: resolveRuntimeProvider(provider, authProfileId),
       model,
-      authProfileId: params.authProfileId ?? undefined,
+      authProfileId,
     };
   }
   const slashIdx = override.indexOf("/");
@@ -66,12 +91,19 @@ export function resolveEmbeddedCompactionTarget(params: {
       overrideProvider !== (params.provider ?? "")?.trim()
         ? undefined
         : (params.authProfileId ?? undefined);
-    return { provider: overrideProvider, model: overrideModel, authProfileId };
+    return {
+      provider: overrideProvider,
+      runtimeProvider: resolveRuntimeProvider(overrideProvider, authProfileId),
+      model: overrideModel,
+      authProfileId,
+    };
   }
+  const authProfileId = params.authProfileId ?? undefined;
   return {
     provider,
+    runtimeProvider: resolveRuntimeProvider(provider, authProfileId),
     model: override,
-    authProfileId: params.authProfileId ?? undefined,
+    authProfileId,
   };
 }
 
@@ -88,6 +120,7 @@ export function buildEmbeddedCompactionRuntimeContext(params: {
   agentDir: string;
   config?: OpenClawConfig;
   skillsSnapshot?: SkillSnapshot;
+  senderIsOwner?: boolean;
   senderId?: string | null;
   provider?: string | null;
   modelId?: string | null;
@@ -125,8 +158,10 @@ export function buildEmbeddedCompactionRuntimeContext(params: {
     agentDir: params.agentDir,
     config: params.config,
     skillsSnapshot: params.skillsSnapshot,
+    senderIsOwner: params.senderIsOwner,
     senderId: params.senderId ?? undefined,
     provider: resolved.provider,
+    runtimeProvider: resolved.runtimeProvider,
     model: resolved.model,
     modelFallbacksOverride: params.modelFallbacksOverride,
     thinkLevel: params.thinkLevel,
