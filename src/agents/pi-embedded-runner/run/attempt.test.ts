@@ -7,6 +7,7 @@ vi.mock("../context-engine-capabilities.js", () => ({
 import type { OpenClawConfig } from "../../../config/config.js";
 import { addSession, resetProcessRegistryForTests } from "../../bash-process-registry.js";
 import { createProcessSessionFixture } from "../../bash-process-registry.test-helpers.js";
+import { wrapPluginSystemContextSection } from "../../hook-system-context-boundary.js";
 import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "../../system-prompt-cache-boundary.js";
 import { buildAgentSystemPrompt } from "../../system-prompt.js";
 import { resolveBootstrapContextTargets } from "./attempt-bootstrap-routing.js";
@@ -89,7 +90,7 @@ function requireContentItem(
 }
 
 function wrappedPluginSystemContext(text: string): string {
-  return `---\n\nOpenClaw plugin-injected system context. This block is not workspace file content.\n\n${text}\n\n---`;
+  return wrapPluginSystemContextSection(text) ?? "";
 }
 
 function expectSingleTextContent(
@@ -676,11 +677,11 @@ describe("composeSystemPromptWithHookContext", () => {
         appendSystemContext: wrappedPluginSystemContext("  append  "),
       }),
     ).toBe(
-      `${wrappedPluginSystemContext("prepend")}\n\nbase system\n\n${wrappedPluginSystemContext("append")}`,
+      `${wrappedPluginSystemContext("  prepend")}\n\nbase system\n\n${wrappedPluginSystemContext("  append")}`,
     );
   });
 
-  it("normalizes hook system context line endings and trailing whitespace", () => {
+  it("normalizes hook system context block line endings and trailing whitespace", () => {
     expect(
       composeSystemPromptWithHookContext({
         baseSystemPrompt: "  base system  ",
@@ -688,7 +689,7 @@ describe("composeSystemPromptWithHookContext", () => {
         appendSystemContext: wrappedPluginSystemContext("  append  \t\r\n"),
       }),
     ).toBe(
-      `${wrappedPluginSystemContext("prepend line\nsecond line")}\n\nbase system\n\n${wrappedPluginSystemContext("append")}`,
+      `${wrappedPluginSystemContext("  prepend line\nsecond line")}\n\nbase system\n\n${wrappedPluginSystemContext("  append")}`,
     );
   });
 
@@ -698,7 +699,7 @@ describe("composeSystemPromptWithHookContext", () => {
         baseSystemPrompt: "   ",
         appendSystemContext: wrappedPluginSystemContext("  append only  "),
       }),
-    ).toBe(wrappedPluginSystemContext("append only"));
+    ).toBe(wrappedPluginSystemContext("  append only"));
   });
 
   it("keeps bootstrap truncation notices in the system prompt instead of the user prompt", () => {
