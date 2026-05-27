@@ -92,25 +92,6 @@ function configuredOpenAIAuthOrderStartsWithCodexProfile(config: OpenClawConfig 
   return hasOpenAICodexAuthProfileOverride(firstProfile);
 }
 
-function configuredOpenAICodexAuthProfileExists(config: OpenClawConfig | undefined): boolean {
-  if (!openAIProviderUsesCodexRuntimeByDefault({ provider: OPENAI_PROVIDER_ID, config })) {
-    return false;
-  }
-  const configuredCodexOrder = findNormalizedProviderValue(
-    config?.auth?.order,
-    OPENAI_CODEX_PROVIDER_ID,
-  );
-  if (
-    configuredCodexOrder?.some(
-      (profileId) => typeof profileId === "string" && profileId.trim().length > 0,
-    ) === true
-  ) {
-    return true;
-  }
-  return Object.values(config?.auth?.profiles ?? {}).some(
-    (profile) => normalizeProviderId(profile?.provider ?? "") === OPENAI_CODEX_PROVIDER_ID,
-  );
-}
 
 export function shouldRouteOpenAIPiThroughCodexAuthProvider(params: {
   provider: string;
@@ -230,12 +211,7 @@ export function resolveOpenAICompactionRuntimeProvider(params: {
   if (!isOpenAIProvider(params.provider)) {
     return params.provider;
   }
-  if (
-    runtime === "codex" &&
-    (hasOpenAICodexAuthProfileOverride(params.authProfileId) ||
-      configuredOpenAIAuthOrderStartsWithCodexProfile(params.config) ||
-      configuredOpenAICodexAuthProfileExists(params.config))
-  ) {
+  if (runtime === "codex") {
     return OPENAI_CODEX_PROVIDER_ID;
   }
   return runtime === "pi" &&
