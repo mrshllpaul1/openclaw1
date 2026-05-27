@@ -610,6 +610,7 @@ async function evaluateSystemRunPolicyPhase(
   const approvals = resolveExecApprovals(parsed.agentId, {
     security: configuredSecurity,
     ask: configuredAsk,
+    requireSocket: opts.preferMacAppExecHost,
   });
   const security = minSecurity(configuredSecurity, approvals.agent.security);
   const ask = maxAsk(configuredAsk, approvals.agent.ask);
