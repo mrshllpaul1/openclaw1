@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
-import fs from "node:fs/promises";
 import {
-  acquireSessionWriteLock,
   appendSessionTranscriptMessage,
   emitSessionTranscriptUpdate,
-  resolveSessionWriteLockOptions,
+  loadSqliteSessionTranscriptEvents,
   runAgentHarnessBeforeMessageWriteHook,
   type AgentMessage,
   type EmbeddedRunAttemptParams,
-  type SessionWriteLockAcquireTimeoutConfig,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 
 type MirroredAgentMessage = Extract<AgentMessage, { role: "user" | "assistant" | "toolResult" }>;
@@ -146,13 +144,19 @@ function buildMirrorDedupeIdentity(message: MirroredAgentMessage): string {
 }
 
 export async function mirrorCodexAppServerTranscript(params: {
-  sessionFile: string;
-  sessionKey?: string;
   agentId?: string;
+  path?: string;
+  sessionId: string;
+  sessionKey?: string;
   messages: AgentMessage[];
   idempotencyScope?: string;
-  config?: SessionWriteLockAcquireTimeoutConfig;
+  config?: OpenClawConfig;
 }): Promise<CodexAppServerTranscriptMirrorResult> {
+  const agentId = params.agentId?.trim() || "main";
+  const sessionId = params.sessionId.trim();
+  if (!sessionId) {
+    return { userMessagesPresent: [] };
+  }
   const messages = params.messages.filter(
     (message): message is MirroredAgentMessage =>
       message.role === "user" || message.role === "assistant" || message.role === "toolResult",
@@ -161,73 +165,72 @@ export async function mirrorCodexAppServerTranscript(params: {
     return { userMessagesPresent: [] };
   }
 
-  const lock = await acquireSessionWriteLock({
-    sessionFile: params.sessionFile,
-    ...resolveSessionWriteLockOptions(params.config),
-  });
   const appendedUpdates: Array<{ messageId: string; message: AgentMessage; messageSeq: number }> =
     [];
   const userMessagesPresent: MirroredUserMessage[] = [];
-  try {
-    const mirrorState = await readTranscriptMirrorState(params.sessionFile);
-    let nextMessageSeq = mirrorState.messageCount;
-    for (const message of messages) {
-      const dedupeIdentity = buildMirrorDedupeIdentity(message);
-      const idempotencyKey = params.idempotencyScope
-        ? `${params.idempotencyScope}:${dedupeIdentity}`
-        : undefined;
-      const transcriptMessage = {
-        ...message,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-      } as AgentMessage;
-      if (idempotencyKey && mirrorState.idempotencyKeys.has(idempotencyKey)) {
-        const persistedUserMessage = mirrorState.userMessagesByIdempotencyKey.get(idempotencyKey);
-        if (persistedUserMessage) {
-          userMessagesPresent.push(persistedUserMessage);
-        }
-        continue;
+  const mirrorState = readTranscriptMirrorState({
+    agentId,
+    ...(params.path ? { path: params.path } : {}),
+    sessionId,
+  });
+  let nextMessageSeq = mirrorState.messageCount;
+  for (const message of messages) {
+    const dedupeIdentity = buildMirrorDedupeIdentity(message);
+    const idempotencyKey = params.idempotencyScope
+      ? `${params.idempotencyScope}:${dedupeIdentity}`
+      : undefined;
+    const transcriptMessage = {
+      ...message,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    } as AgentMessage;
+    if (idempotencyKey && mirrorState.idempotencyKeys.has(idempotencyKey)) {
+      const persistedUserMessage = mirrorState.userMessagesByIdempotencyKey.get(idempotencyKey);
+      if (persistedUserMessage) {
+        userMessagesPresent.push(persistedUserMessage);
       }
-      const nextMessage = runAgentHarnessBeforeMessageWriteHook({
-        message: transcriptMessage,
-        agentId: params.agentId,
-        sessionKey: params.sessionKey,
-      });
-      if (!nextMessage) {
-        continue;
-      }
-      const messageToAppend = (
-        idempotencyKey
-          ? {
-              ...(nextMessage as unknown as Record<string, unknown>),
-              idempotencyKey,
-            }
-          : nextMessage
-      ) as AgentMessage;
-      const { messageId, message: appendedMessage } = await appendSessionTranscriptMessage({
-        transcriptPath: params.sessionFile,
-        message: messageToAppend,
-        idempotencyLookup: idempotencyKey ? "caller-checked" : "scan",
-        config: params.config,
-      });
-      if (appendedMessage.role === "user") {
-        userMessagesPresent.push(appendedMessage);
-        if (idempotencyKey) {
-          mirrorState.userMessagesByIdempotencyKey.set(idempotencyKey, appendedMessage);
-        }
-      }
-      nextMessageSeq += 1;
-      appendedUpdates.push({ messageId, message: appendedMessage, messageSeq: nextMessageSeq });
+      continue;
+    }
+    const nextMessage = runAgentHarnessBeforeMessageWriteHook({
+      message: transcriptMessage,
+      agentId,
+      sessionKey: params.sessionKey,
+    });
+    if (!nextMessage) {
+      continue;
+    }
+    const messageToAppend = (
+      idempotencyKey
+        ? {
+            ...(nextMessage as unknown as Record<string, unknown>),
+            idempotencyKey,
+          }
+        : nextMessage
+    ) as AgentMessage;
+    const { messageId, message: appendedMessage } = await appendSessionTranscriptMessage({
+      agentId,
+      ...(params.path ? { path: params.path } : {}),
+      sessionId,
+      message: messageToAppend,
+      idempotencyLookup: idempotencyKey ? "caller-checked" : "scan",
+      config: params.config,
+    });
+    if (appendedMessage.role === "user") {
+      userMessagesPresent.push(appendedMessage);
       if (idempotencyKey) {
-        mirrorState.idempotencyKeys.add(idempotencyKey);
+        mirrorState.userMessagesByIdempotencyKey.set(idempotencyKey, appendedMessage);
       }
     }
-  } finally {
-    await lock.release();
+    nextMessageSeq += 1;
+    appendedUpdates.push({ messageId, message: appendedMessage, messageSeq: nextMessageSeq });
+    if (idempotencyKey) {
+      mirrorState.idempotencyKeys.add(idempotencyKey);
+    }
   }
 
   for (const update of appendedUpdates) {
     emitSessionTranscriptUpdate({
-      sessionFile: params.sessionFile,
+      agentId,
+      sessionId,
       ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
       message: update.message,
       messageId: update.messageId,
@@ -238,40 +241,31 @@ export async function mirrorCodexAppServerTranscript(params: {
   return { userMessagesPresent };
 }
 
-async function readTranscriptMirrorState(sessionFile: string): Promise<{
+function readTranscriptMirrorState(params: { agentId: string; path?: string; sessionId: string }): {
   idempotencyKeys: Set<string>;
   messageCount: number;
   userMessagesByIdempotencyKey: Map<string, MirroredUserMessage>;
-}> {
+} {
   const idempotencyKeys = new Set<string>();
   const userMessagesByIdempotencyKey = new Map<string, MirroredUserMessage>();
   let messageCount = 0;
-  let raw: string;
-  try {
-    raw = await fs.readFile(sessionFile, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw error;
-    }
-    return { idempotencyKeys, messageCount, userMessagesByIdempotencyKey };
-  }
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) {
+  for (const entry of loadSqliteSessionTranscriptEvents(params)) {
+    const event = entry.event;
+    if (!event || typeof event !== "object" || Array.isArray(event)) {
       continue;
     }
-    try {
-      const parsed = JSON.parse(line) as { message?: AgentMessage & { idempotencyKey?: unknown } };
-      if ((parsed as { type?: unknown }).type === "message") {
-        messageCount += 1;
+    const record = event as {
+      type?: unknown;
+      message?: AgentMessage & { idempotencyKey?: unknown };
+    };
+    if (record.type === "message") {
+      messageCount += 1;
+    }
+    if (typeof record.message?.idempotencyKey === "string") {
+      idempotencyKeys.add(record.message.idempotencyKey);
+      if (record.message.role === "user") {
+        userMessagesByIdempotencyKey.set(record.message.idempotencyKey, record.message);
       }
-      if (typeof parsed.message?.idempotencyKey === "string") {
-        idempotencyKeys.add(parsed.message.idempotencyKey);
-        if (parsed.message.role === "user") {
-          userMessagesByIdempotencyKey.set(parsed.message.idempotencyKey, parsed.message);
-        }
-      }
-    } catch {
-      continue;
     }
   }
   return { idempotencyKeys, messageCount, userMessagesByIdempotencyKey };

@@ -37,6 +37,7 @@ import { resolveChannelModelOverride } from "../../channels/model-overrides.js";
 import { shouldSuppressLocalExecApprovalPrompt } from "../../channels/plugins/exec-approval-local.js";
 import { applyMergePatch } from "../../config/merge-patch.js";
 import { resolveGroupSessionKey } from "../../config/sessions/group.js";
+import { readSqliteSessionRoutingInfo } from "../../config/sessions/session-entries.sqlite.js";
 import { appendAssistantMessageToSessionTranscript } from "../../config/sessions/transcript.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -114,12 +115,12 @@ import { resolveSessionRuntimeOverrideForProvider } from "./agent-runner-executi
 import { resolveConversationBindingContextFromMessage } from "./conversation-binding-input.js";
 import {
   createInternalHookEvent,
-  loadSessionStore,
-  readSessionEntry,
-  resolveSessionStoreEntry,
-  resolveStorePath,
+  getSessionEntry,
+  listSessionEntries,
+  mergeSessionEntry,
+  resolveSessionRowEntry,
   triggerInternalHook,
-  updateSessionStoreEntry,
+  upsertSessionEntry,
 } from "./dispatch-from-config.runtime.js";
 import type {
   DispatchFromConfigParams,
@@ -322,14 +323,13 @@ const resolveRoutedPolicyConversationType = (
   return undefined;
 };
 
-const resolveSessionStoreLookup = (
+const resolveSessionRowLookup = (
   ctx: FinalizedMsgContext,
   cfg: OpenClawConfig,
 ): {
   sessionKey?: string;
-  storePath?: string;
   entry?: SessionEntry;
-  store?: Record<string, SessionEntry>;
+  entries?: Record<string, SessionEntry>;
 } => {
   const targetSessionKey = resolveCommandTurnTargetSessionKey(ctx);
   const sessionKey = normalizeOptionalString(targetSessionKey ?? ctx.SessionKey);
@@ -337,19 +337,18 @@ const resolveSessionStoreLookup = (
     return {};
   }
   const agentId = resolveSessionAgentId({ sessionKey, config: cfg });
-  const storePath = resolveStorePath(cfg.session?.store, { agentId });
   try {
-    const store = loadSessionStore(storePath);
+    const entries = Object.fromEntries(
+      listSessionEntries({ agentId }).map(({ sessionKey: key, entry }) => [key, entry]),
+    );
     return {
       sessionKey,
-      storePath,
-      store,
-      entry: resolveSessionStoreEntry({ store, sessionKey }).existing,
+      entries,
+      entry: resolveSessionRowEntry({ entries, sessionKey }).existing,
     };
   } catch {
     return {
       sessionKey,
-      storePath,
     };
   }
 };
@@ -387,20 +386,19 @@ const resolveBoundAcpDispatchSessionKey = (params: {
 
 const createShouldEmitVerboseProgress = (params: {
   sessionKey?: string;
-  storePath?: string;
-  initialExplicitLevel?: string;
   fallbackLevel: string;
 }) => {
   const resolveCurrentExplicitLevel = () => {
-    if (params.sessionKey && params.storePath) {
+    if (params.sessionKey) {
       try {
-        const entry = readSessionEntry(params.storePath, params.sessionKey);
+        const agentId = resolveSessionAgentId({ sessionKey: params.sessionKey, config: {} });
+        const entry = getSessionEntry({ agentId, sessionKey: params.sessionKey });
         return normalizeVerboseLevel(entry?.verboseLevel ?? "");
       } catch {
         // Ignore transient store read failures and fall back to the current dispatch snapshot.
       }
     }
-    return normalizeVerboseLevel(params.initialExplicitLevel ?? "");
+    return undefined;
   };
   const resolveLevel = () => {
     const explicitLevel = resolveCurrentExplicitLevel();
@@ -512,14 +510,14 @@ function resolveChannelModelCandidate(params: {
 
 function resolveStoredModelCandidate(params: {
   defaultProvider: string;
+  entries?: Record<string, SessionEntry>;
   entry?: SessionEntry;
   parentSessionKey?: string;
   sessionKey?: string;
-  sessionStore?: Record<string, SessionEntry>;
 }): HarnessDefaultCandidate | undefined {
   const storedModelRef = resolveStoredModelOverride({
     sessionEntry: params.entry,
-    sessionStore: params.sessionStore,
+    sessionStore: params.entries,
     sessionKey: params.sessionKey,
     parentSessionKey: params.parentSessionKey,
     defaultProvider: params.defaultProvider,
@@ -551,10 +549,10 @@ function resolveModelOverrideCandidate(params: {
 const resolveHarnessSourceVisibleRepliesDefault = (params: {
   cfg: OpenClawConfig;
   ctx: FinalizedMsgContext;
+  entries?: Record<string, SessionEntry>;
   entry?: SessionEntry;
   sessionAgentId: string;
   sessionKey?: string;
-  sessionStore?: Record<string, SessionEntry>;
   turnModelOverride?: string;
 }): HarnessSourceVisibleRepliesDefault | undefined => {
   if (isNativeCommandTurn(resolveCommandTurnContext(params.ctx))) {
@@ -580,10 +578,10 @@ const resolveHarnessSourceVisibleRepliesDefault = (params: {
     });
     const storedModelCandidate = resolveStoredModelCandidate({
       defaultProvider: defaultModelRef.provider,
+      entries: params.entries,
       entry: params.entry,
       parentSessionKey,
       sessionKey: params.sessionKey,
-      sessionStore: params.sessionStore,
     });
     const turnModelCandidate = resolveModelOverrideCandidate({
       aliasIndex,
@@ -665,30 +663,29 @@ function shouldBypassPluginOwnedBindingForCommand(ctx: FinalizedMsgContext): boo
 }
 
 async function clearPendingFinalDeliveryAfterSuccess(params: {
-  storePath?: string;
   sessionKey?: string;
 }): Promise<void> {
-  if (!params.storePath || !params.sessionKey) {
+  if (!params.sessionKey) {
     return;
   }
-  await updateSessionStoreEntry({
-    storePath: params.storePath,
+  const agentId = resolveSessionAgentId({ sessionKey: params.sessionKey, config: {} });
+  const entry = getSessionEntry({ agentId, sessionKey: params.sessionKey });
+  if (!entry?.pendingFinalDelivery && !entry?.pendingFinalDeliveryText) {
+    return;
+  }
+  upsertSessionEntry({
+    agentId,
     sessionKey: params.sessionKey,
-    update: async (entry) => {
-      if (!entry.pendingFinalDelivery && !entry.pendingFinalDeliveryText) {
-        return null;
-      }
-      return {
-        pendingFinalDelivery: undefined,
-        pendingFinalDeliveryText: undefined,
-        pendingFinalDeliveryCreatedAt: undefined,
-        pendingFinalDeliveryLastAttemptAt: undefined,
-        pendingFinalDeliveryAttemptCount: undefined,
-        pendingFinalDeliveryLastError: undefined,
-        pendingFinalDeliveryContext: undefined,
-        updatedAt: Date.now(),
-      };
-    },
+    entry: mergeSessionEntry(entry, {
+      pendingFinalDelivery: undefined,
+      pendingFinalDeliveryText: undefined,
+      pendingFinalDeliveryCreatedAt: undefined,
+      pendingFinalDeliveryLastAttemptAt: undefined,
+      pendingFinalDeliveryAttemptCount: undefined,
+      pendingFinalDeliveryLastError: undefined,
+      pendingFinalDeliveryContext: undefined,
+      updatedAt: Date.now(),
+    }),
   });
 }
 
@@ -998,15 +995,15 @@ export async function dispatchReplyFromConfig(
     inboundDedupeReplayUnsafe = true;
   };
 
-  const initialSessionStoreEntry = resolveSessionStoreLookup(ctx, cfg);
+  const initialSessionRowEntry = resolveSessionRowLookup(ctx, cfg);
   const boundAcpDispatchSessionKey = resolveBoundAcpDispatchSessionKey({ ctx, cfg });
   const acpDispatchSessionKey =
-    boundAcpDispatchSessionKey ?? initialSessionStoreEntry.sessionKey ?? sessionKey;
-  // initialSessionStoreEntry is command-target-aware, so native command turns
+    boundAcpDispatchSessionKey ?? initialSessionRowEntry.sessionKey ?? sessionKey;
+  // initialSessionRowEntry is command-target-aware, so native command turns
   // stay target-keyed here. Bound ACP dispatch remains source-key owned while
   // ACP routing uses acpDispatchSessionKey.
   const dispatchOperationSessionKey =
-    initialSessionStoreEntry.sessionKey ?? sessionKey ?? acpDispatchSessionKey;
+    initialSessionRowEntry.sessionKey ?? sessionKey ?? acpDispatchSessionKey;
   if (
     params.replyOptions?.isHeartbeat === true &&
     dispatchOperationSessionKey &&
@@ -1026,18 +1023,16 @@ export async function dispatchReplyFromConfig(
       markDiagnosticSessionProgress({ sessionKey: acpDispatchSessionKey });
     }
   };
-  const sessionStoreEntry = boundAcpDispatchSessionKey
-    ? resolveSessionStoreLookup({ ...ctx, SessionKey: boundAcpDispatchSessionKey }, cfg)
-    : initialSessionStoreEntry;
+  const sessionRowEntry = boundAcpDispatchSessionKey
+    ? resolveSessionRowLookup({ ...ctx, SessionKey: boundAcpDispatchSessionKey }, cfg)
+    : initialSessionRowEntry;
   const sessionAgentId = resolveSessionAgentId({ sessionKey: acpDispatchSessionKey, config: cfg });
   const sessionAgentCfg = resolveAgentConfig(cfg, sessionAgentId);
   const verboseProgress = createShouldEmitVerboseProgress({
     sessionKey: acpDispatchSessionKey,
-    storePath: sessionStoreEntry.storePath,
-    initialExplicitLevel: sessionStoreEntry.entry?.verboseLevel,
     fallbackLevel:
       normalizeVerboseLevel(
-        sessionStoreEntry.entry?.verboseLevel ??
+        sessionRowEntry.entry?.verboseLevel ??
           sessionAgentCfg?.verboseDefault ??
           cfg.agents?.defaults?.verboseDefault ??
           "",
@@ -1045,17 +1040,25 @@ export async function dispatchReplyFromConfig(
   });
   const shouldEmitVerboseProgress = verboseProgress.shouldEmit;
   const shouldEmitFullVerboseProgress = verboseProgress.shouldEmitFull;
-  const replyRoute = resolveEffectiveReplyRoute({ ctx, entry: sessionStoreEntry.entry });
-  // Restore route thread context only from the active turn or the thread-scoped session key.
-  // Do not read thread ids from the normalised session store here: `origin.threadId` can be
-  // folded back into lastThreadId/deliveryContext during store normalisation and resurrect a
-  // stale route after thread delivery was intentionally cleared.
-  const routeThreadId = resolveRoutedDeliveryThreadId({
-    ctx,
-    sessionKey: acpDispatchSessionKey,
-  });
+  const replyRoute = resolveEffectiveReplyRoute({ ctx, entry: sessionRowEntry.entry });
+  // Restore route thread context only from the active turn, thread-scoped key,
+  // or typed SQLite conversation metadata. Do not read thread ids from the
+  // normalized session entry shadow: stale origin/thread fields can be folded
+  // into compatibility route fields during row normalization.
+  const typedRouteThreadId =
+    acpDispatchSessionKey && sessionAgentId
+      ? readSqliteSessionRoutingInfo({
+          agentId: sessionAgentId,
+          sessionKey: acpDispatchSessionKey,
+        })?.conversationThreadId
+      : undefined;
+  const routeThreadId =
+    resolveRoutedDeliveryThreadId({
+      ctx,
+      sessionKey: acpDispatchSessionKey,
+    }) ?? typedRouteThreadId;
   const inboundAudio = isInboundAudioContext(ctx);
-  const sessionTtsAuto = normalizeTtsAutoMode(sessionStoreEntry.entry?.ttsAuto);
+  const sessionTtsAuto = normalizeTtsAutoMode(sessionRowEntry.entry?.ttsAuto);
   const workspaceDir = resolveAgentWorkspaceDir(cfg, sessionAgentId);
   let dispatchReplyOperation: ReplyOperation | undefined;
   let dispatchAbortOperation: ReplyOperation | undefined;
@@ -1084,8 +1087,8 @@ export async function dispatchReplyFromConfig(
     }
     const operationSessionId =
       dispatchAbortOperation?.sessionId ??
-      initialSessionStoreEntry.entry?.sessionId ??
-      sessionStoreEntry.entry?.sessionId ??
+      initialSessionRowEntry.entry?.sessionId ??
+      sessionRowEntry.entry?.sessionId ??
       crypto.randomUUID();
     const replyTurnKind = resolveReplyTurnKind(params.replyOptions);
     const allowActivePreDispatch = phase === "pre_dispatch" && replyTurnKind === "visible";
@@ -1219,7 +1222,7 @@ export async function dispatchReplyFromConfig(
   // flow when the provider handles its own messages.
   //
   // Debug: `pnpm test src/auto-reply/reply/dispatch-from-config.test.ts`
-  const suppressAcpChildUserDelivery = isParentOwnedBackgroundAcpSession(sessionStoreEntry.entry);
+  const suppressAcpChildUserDelivery = isParentOwnedBackgroundAcpSession(sessionRowEntry.entry);
   const normalizedRouteReplyChannel = normalizeMessageChannel(replyRoute.channel);
   const normalizedProviderChannel = normalizeMessageChannel(ctx.Provider);
   const normalizedSurfaceChannel = normalizeMessageChannel(ctx.Surface);
@@ -1390,16 +1393,16 @@ export async function dispatchReplyFromConfig(
   // blocked; explicit message tool sends remain available.
   const sendPolicy = resolveSendPolicy({
     cfg,
-    entry: sessionStoreEntry.entry,
-    sessionKey: sessionStoreEntry.sessionKey ?? sessionKey,
+    entry: sessionRowEntry.entry,
+    sessionKey: sessionRowEntry.sessionKey ?? sessionKey,
     channel:
       (shouldRouteToOriginating ? routeReplyChannel : undefined) ??
-      sessionStoreEntry.entry?.channel ??
+      sessionRowEntry.entry?.channel ??
       replyRoute.channel ??
       ctx.Surface ??
       ctx.Provider ??
       undefined,
-    chatType: sessionStoreEntry.entry?.chatType,
+    chatType: sessionRowEntry.entry?.chatType,
   });
   const {
     globalPolicy,
@@ -1425,10 +1428,10 @@ export async function dispatchReplyFromConfig(
       ? resolveHarnessSourceVisibleRepliesDefault({
           cfg,
           ctx,
-          entry: sessionStoreEntry.entry,
+          entries: sessionRowEntry.entries,
+          entry: sessionRowEntry.entry,
           sessionAgentId,
           sessionKey: acpDispatchSessionKey,
-          sessionStore: sessionStoreEntry.store,
           turnModelOverride: resolveTurnModelOverride(params.replyOptions),
         })
       : undefined;
@@ -1868,7 +1871,7 @@ export async function dispatchReplyFromConfig(
               content: hookContext.content,
               body: hookContext.bodyForAgent ?? hookContext.body,
               channel: hookContext.channelId,
-              sessionKey: sessionStoreEntry.sessionKey ?? sessionKey,
+              sessionKey: sessionRowEntry.sessionKey ?? sessionKey,
               senderId: hookContext.senderId,
               isGroup: hookContext.isGroup,
               timestamp: hookContext.timestamp,
@@ -1877,7 +1880,7 @@ export async function dispatchReplyFromConfig(
               channelId: hookContext.channelId,
               accountId: hookContext.accountId,
               conversationId: inboundClaimContext.conversationId,
-              sessionKey: sessionStoreEntry.sessionKey ?? sessionKey,
+              sessionKey: sessionRowEntry.sessionKey ?? sessionKey,
               senderId: hookContext.senderId,
             },
           ),
@@ -1956,7 +1959,7 @@ export async function dispatchReplyFromConfig(
     // outbound source delivery.
     if (suppressDelivery) {
       logVerbose(
-        `Delivery suppressed by ${deliverySuppressionReason} for session ${sessionStoreEntry.sessionKey ?? sessionKey ?? "unknown"} — agent will still process the message`,
+        `Delivery suppressed by ${deliverySuppressionReason} for session ${sessionRowEntry.sessionKey ?? sessionKey ?? "unknown"} — agent will still process the message`,
       );
     }
 
@@ -2634,8 +2637,7 @@ export async function dispatchReplyFromConfig(
     if (attemptedFinalDelivery && !finalDeliveryFailed) {
       throwIfDispatchOperationAborted();
       await clearPendingFinalDeliveryAfterSuccess({
-        storePath: sessionStoreEntry.storePath,
-        sessionKey: sessionStoreEntry.sessionKey ?? sessionKey,
+        sessionKey: sessionRowEntry.sessionKey ?? sessionKey,
       });
     }
 

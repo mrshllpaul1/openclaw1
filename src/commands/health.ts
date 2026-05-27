@@ -11,7 +11,6 @@ import type { ChannelPlugin } from "../channels/plugins/types.plugin.js";
 import type { ChannelAccountSnapshot } from "../channels/plugins/types.public.js";
 import { withProgress } from "../cli/progress.js";
 import { getRuntimeConfig } from "../config/config.js";
-import { resolveStorePath } from "../config/sessions/paths.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   buildGatewayConnectionDetails,
@@ -36,6 +35,7 @@ import { normalizeAgentId } from "../routing/session-key.js";
 import { type RuntimeEnv, writeRuntimeJson } from "../runtime.js";
 import { createLazyImportLoader } from "../shared/lazy-promise.js";
 import { asNullableRecord } from "../shared/record-coerce.js";
+import { resolveOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.js";
 import { styleHealthChannelLine } from "../terminal/health-style.js";
 import { isRich } from "../terminal/theme.js";
 import { formatHealthChannelLines } from "./health-format.js";
@@ -203,7 +203,7 @@ const resolveAgentOrder = (cfg: OpenClawConfig) => {
 
 const buildSessionSummary = async (storePath: string) => {
   const { loadSessionStore } = await import("../config/sessions/store.js");
-  const store = loadSessionStore(storePath, { clone: false });
+  const store = loadSessionStore(storePath);
   const sessions = Object.entries(store)
     .filter(([key]) => key !== "global" && key !== "unknown")
     .map(([key, entry]) => ({ key, updatedAt: entry?.updatedAt ?? 0 }))
@@ -215,10 +215,14 @@ const buildSessionSummary = async (storePath: string) => {
   }));
   return {
     path: storePath,
+    databasePath: storePath,
     count: sessions.length,
     recent,
   } satisfies HealthSummary["sessions"];
 };
+
+const resolveStorePath = (_store: unknown, options: { agentId: string }) =>
+  resolveOpenClawAgentSqlitePath({ agentId: options.agentId });
 
 function buildPluginHealthSummary(): PluginHealthSummary | undefined {
   const registry = getActivePluginRegistry();
@@ -586,6 +590,7 @@ export async function getHealthSnapshot(params?: {
     agents,
     sessions: {
       path: sessions.path,
+      databasePath: sessions.databasePath,
       count: sessions.count,
       recent: sessions.recent,
     },

@@ -49,6 +49,7 @@ import { emitPreAgentMessageHooks } from "./message-preprocess-hooks.js";
 import { createFastTestModelSelectionState, createModelSelectionState } from "./model-selection.js";
 import { sanitizePendingFinalDeliveryText } from "./pending-final-delivery.js";
 import { createReplyTimingTracker } from "./reply-timing-tracker.js";
+import { writeSessionEntryRow } from "./session-row-patch.js";
 import { initSessionState } from "./session.js";
 import {
   isStaleHeartbeatAutoFallbackOverride,
@@ -317,7 +318,8 @@ export async function getReplyFromConfig(
   );
   const resolvedOpts =
     mergedSkillFilter !== undefined ? { ...opts, skillFilter: mergedSkillFilter } : opts;
-  const agentCfg = cfg.agents?.defaults;
+  const agentDefaults = cfg.agents?.defaults;
+  const agentCfg = resolveAgentConfig(cfg, agentId) ?? agentDefaults;
   const sessionCfg = cfg.session;
   const { defaultProvider, defaultModel, aliasIndex } = resolverTiming.measureSync(
     "reply.resolve_default_model",
@@ -365,8 +367,12 @@ export async function getReplyFromConfig(
       };
     });
   const typing = resolverTiming.measureSync("reply.create_typing_controller", () => {
-    const configuredTypingSeconds =
-      agentCfg?.typingIntervalSeconds ?? sessionCfg?.typingIntervalSeconds;
+    const agentTypingSeconds =
+      typeof (agentCfg as { typingIntervalSeconds?: unknown } | undefined)
+        ?.typingIntervalSeconds === "number"
+        ? (agentCfg as { typingIntervalSeconds: number }).typingIntervalSeconds
+        : undefined;
+    const configuredTypingSeconds = agentTypingSeconds ?? sessionCfg?.typingIntervalSeconds;
     const typingIntervalSeconds =
       typeof configuredTypingSeconds === "number" ? configuredTypingSeconds : 6;
     const controller = createTypingController({
@@ -411,8 +417,8 @@ export async function getReplyFromConfig(
       ? (await fs.mkdir(workspaceDirRaw, { recursive: true }), { dir: workspaceDirRaw })
       : await ensureAgentWorkspace({
           dir: workspaceDirRaw,
-          ensureBootstrapFiles: !agentCfg?.skipBootstrap && !isFastTestEnv,
-          skipOptionalBootstrapFiles: agentCfg?.skipOptionalBootstrapFiles,
+          ensureBootstrapFiles: !agentDefaults?.skipBootstrap && !isFastTestEnv,
+          skipOptionalBootstrapFiles: agentDefaults?.skipOptionalBootstrapFiles,
         }),
   );
   const workspaceDir = workspace.dir;
@@ -484,7 +490,6 @@ export async function getReplyFromConfig(
     resetTriggered,
     systemSent,
     abortedLastRun,
-    storePath,
     sessionScope,
     groupResolution,
     isGroup,
@@ -515,11 +520,11 @@ export async function getReplyFromConfig(
         if (sessionKey && sessionStore) {
           sessionStore[sessionKey] = sessionEntry;
         }
-        if (sessionKey && storePath) {
-          const { updateSessionStoreEntry } = await import("../../config/sessions.js");
-          await updateSessionStoreEntry({
-            storePath,
+        if (sessionKey) {
+          await writeSessionEntryRow({
             sessionKey,
+            fallbackEntry: sessionEntry,
+            sessionStore,
             update: async () => ({
               pendingFinalDelivery: undefined,
               pendingFinalDeliveryText: undefined,
@@ -543,11 +548,11 @@ export async function getReplyFromConfig(
         if (sessionKey && sessionStore) {
           sessionStore[sessionKey] = sessionEntry;
         }
-        if (sessionKey && storePath) {
-          const { updateSessionStoreEntry } = await import("../../config/sessions.js");
-          await updateSessionStoreEntry({
-            storePath,
+        if (sessionKey) {
+          await writeSessionEntryRow({
             sessionKey,
+            fallbackEntry: sessionEntry,
+            sessionStore,
             update: async () => ({
               pendingFinalDeliveryText: replayText,
               pendingFinalDeliveryLastAttemptAt: updatedAt,
@@ -575,7 +580,6 @@ export async function getReplyFromConfig(
       sessionEntry,
       sessionStore,
       sessionKey,
-      storePath,
       defaultProvider,
       defaultModel,
       aliasIndex,
@@ -588,7 +592,6 @@ export async function getReplyFromConfig(
         channel:
           groupResolution?.channel ??
           sessionEntry.channel ??
-          sessionEntry.origin?.provider ??
           (typeof finalized.OriginatingChannel === "string"
             ? finalized.OriginatingChannel
             : undefined) ??
@@ -598,7 +601,7 @@ export async function getReplyFromConfig(
         groupChannel:
           sessionEntry.groupChannel ?? sessionCtx.GroupChannel ?? finalized.GroupChannel,
         groupSubject: sessionEntry.subject ?? sessionCtx.GroupSubject ?? finalized.GroupSubject,
-        parentSessionKey: sessionCtx.ModelParentSessionKey ?? sessionCtx.ParentSessionKey,
+        parentConversationId: finalized.ThreadParentId ?? sessionCtx.ThreadParentId,
       })
     : null;
   const resolvedChannelModelOverride =
@@ -734,7 +737,6 @@ export async function getReplyFromConfig(
         sessionStore,
         sessionKey,
         sessionId,
-        storePath,
         workspaceDir,
         abortedLastRun,
         autoFallbackPrimaryProbe,
@@ -756,7 +758,6 @@ export async function getReplyFromConfig(
       sessionEntry,
       sessionStore,
       sessionKey,
-      storePath,
       sessionScope,
       groupResolution,
       isGroup,
@@ -845,7 +846,6 @@ export async function getReplyFromConfig(
       previousSessionEntry,
       sessionStore,
       sessionKey,
-      storePath,
       sessionScope,
       workspaceDir,
       isGroup,
@@ -903,7 +903,6 @@ export async function getReplyFromConfig(
         sessionEntry.parentSessionKey ??
         sessionCtx.ModelParentSessionKey ??
         sessionCtx.ParentSessionKey,
-      storePath,
       defaultProvider,
       defaultModel,
       primaryProvider,
@@ -1035,7 +1034,6 @@ export async function getReplyFromConfig(
       sessionStore,
       sessionKey,
       sessionId,
-      storePath,
       workspaceDir,
       abortedLastRun,
       autoFallbackPrimaryProbe: runAutoFallbackPrimaryProbe,

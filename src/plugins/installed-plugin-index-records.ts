@@ -13,7 +13,7 @@ import {
   refreshPersistedInstalledPluginIndexSync,
 } from "./installed-plugin-index-store.js";
 import { type RefreshInstalledPluginIndexParams } from "./installed-plugin-index.js";
-import { recordPluginInstall, type PluginInstallUpdate } from "./installs.js";
+import { recordPluginInstallInRecordMap, type PluginInstallUpdate } from "./installs.js";
 
 export {
   clearLoadInstalledPluginIndexInstallRecordsCache,
@@ -79,6 +79,16 @@ export function withPluginInstallRecords(
   };
 }
 
+export function readPendingPluginInstallRecords(
+  config: OpenClawConfig,
+): Record<string, PluginInstallRecord> {
+  return config.plugins?.installs ?? {};
+}
+
+export function hasPendingPluginInstallRecords(config: OpenClawConfig): boolean {
+  return Object.keys(readPendingPluginInstallRecords(config)).length > 0;
+}
+
 export function withoutPluginInstallRecords(config: OpenClawConfig): OpenClawConfig {
   if (!config.plugins?.installs) {
     return config;
@@ -98,7 +108,7 @@ export function recordPluginInstallInRecords(
   records: Record<string, PluginInstallRecord>,
   update: PluginInstallUpdate,
 ): Record<string, PluginInstallRecord> {
-  return recordPluginInstall({ plugins: { installs: records } }, update).plugins?.installs ?? {};
+  return recordPluginInstallInRecordMap(records, update);
 }
 
 export function removePluginInstallRecordFromRecords(

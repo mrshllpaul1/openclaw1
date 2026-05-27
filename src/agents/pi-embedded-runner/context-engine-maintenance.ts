@@ -5,6 +5,7 @@ import type {
   ContextEngine,
   ContextEngineMaintenanceResult,
   ContextEngineRuntimeContext,
+  ContextEngineTranscriptScope,
 } from "../../context-engine/types.js";
 import { sleepWithAbort } from "../../infra/backoff.js";
 import { formatErrorMessage } from "../../infra/errors.js";
@@ -14,6 +15,7 @@ import {
   getQueueSize,
   isGatewayDraining,
 } from "../../process/command-queue.js";
+import { resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import {
   completeTaskRunByRunId,
@@ -32,10 +34,7 @@ import { findActiveSessionTask } from "../session-async-task-status.js";
 import { resolveContextEngineCapabilities } from "./context-engine-capabilities.js";
 import { resolveSessionLane } from "./lanes.js";
 import { log } from "./logger.js";
-import {
-  rewriteTranscriptEntriesInSessionFile,
-  rewriteTranscriptEntriesInSessionManager,
-} from "./transcript-rewrite.js";
+import { rewriteTranscriptEntriesInSqliteTranscript } from "./transcript-rewrite.js";
 
 const TURN_MAINTENANCE_TASK_KIND = "context_engine_turn_maintenance";
 const TURN_MAINTENANCE_TASK_LABEL = "Context engine turn maintenance";
@@ -48,10 +47,10 @@ const DEFERRED_TURN_MAINTENANCE_ABORT_STATE_KEY = Symbol.for(
 );
 type DeferredTurnMaintenanceScheduleParams = {
   contextEngine: ContextEngine;
+  sessionAgentId?: string;
   sessionId: string;
   sessionKey: string;
-  sessionFile: string;
-  sessionManager?: Parameters<typeof rewriteTranscriptEntriesInSessionManager>[0]["sessionManager"];
+  transcriptScope?: ContextEngineTranscriptScope;
   runtimeContext?: ContextEngineRuntimeContext;
   agentId?: string;
   config?: OpenClawConfig;
@@ -66,8 +65,6 @@ type DeferredTurnMaintenanceRunState = {
 };
 
 const activeDeferredTurnMaintenanceRuns = new Map<string, DeferredTurnMaintenanceRunState>();
-
-type SessionManagerRewriteLock = <T>(operation: () => Promise<T> | T) => Promise<T>;
 
 type DeferredTurnMaintenanceSignal = "SIGINT" | "SIGTERM";
 type DeferredTurnMaintenanceProcessLike = Pick<NodeJS.Process, "on" | "off"> &
@@ -294,11 +291,10 @@ function promoteTurnMaintenanceTaskVisibility(params: {
  * context-engine runtime context payload.
  */
 export function buildContextEngineMaintenanceRuntimeContext(params: {
+  sessionAgentId?: string;
   sessionId: string;
   sessionKey?: string;
-  sessionFile: string;
-  sessionManager?: Parameters<typeof rewriteTranscriptEntriesInSessionManager>[0]["sessionManager"];
-  withSessionManagerRewriteLock?: SessionManagerRewriteLock;
+  transcriptScope?: ContextEngineTranscriptScope;
   runtimeContext?: ContextEngineRuntimeContext;
   agentId?: string;
   allowDeferredCompactionExecution?: boolean;
@@ -309,6 +305,7 @@ export function buildContextEngineMaintenanceRuntimeContext(params: {
 }): ContextEngineRuntimeContext {
   return {
     ...params.runtimeContext,
+    ...(params.transcriptScope ? { transcriptScope: params.transcriptScope } : {}),
     ...resolveContextEngineCapabilities({
       config: params.config,
       sessionKey: params.sessionKey,
@@ -319,45 +316,43 @@ export function buildContextEngineMaintenanceRuntimeContext(params: {
     }),
     ...(params.allowDeferredCompactionExecution ? { allowDeferredCompactionExecution: true } : {}),
     rewriteTranscriptEntries: async (request) => {
-      if (params.sessionManager) {
-        const sessionManager = params.sessionManager;
-        const rewriteSessionManagerEntries = () =>
-          rewriteTranscriptEntriesInSessionManager({
-            sessionManager,
-            replacements: request.replacements,
-          });
-        return params.withSessionManagerRewriteLock
-          ? await params.withSessionManagerRewriteLock(rewriteSessionManagerEntries)
-          : rewriteSessionManagerEntries();
-      }
-      const rewriteTranscriptEntriesInFile = async () =>
-        await rewriteTranscriptEntriesInSessionFile({
-          sessionFile: params.sessionFile,
-          sessionId: params.sessionId,
-          sessionKey: params.sessionKey,
-          config: params.config,
-          request,
-        });
+      const rewriteAgentId =
+        params.sessionAgentId ?? params.agentId ?? resolveAgentIdFromSessionKey(params.sessionKey);
+      const rewriteTranscriptEntriesInDatabase = async () =>
+        rewriteAgentId
+          ? await rewriteTranscriptEntriesInSqliteTranscript({
+              agentId: rewriteAgentId,
+              ...(params.transcriptScope?.path ? { path: params.transcriptScope.path } : {}),
+              sessionId: params.sessionId,
+              sessionKey: params.sessionKey,
+              config: params.config,
+              request,
+            })
+          : {
+              changed: false,
+              bytesFreed: 0,
+              rewrittenEntries: 0,
+              reason: "missing agent id",
+            };
       const rewriteSessionKey = normalizeSessionKey(params.sessionKey ?? params.sessionId);
       if (params.deferTranscriptRewriteToSessionLane && rewriteSessionKey) {
         return await enqueueCommandInLane(
           resolveSessionLane(rewriteSessionKey),
-          async () => await rewriteTranscriptEntriesInFile(),
+          async () => await rewriteTranscriptEntriesInDatabase(),
         );
       }
-      return await rewriteTranscriptEntriesInFile();
+      return await rewriteTranscriptEntriesInDatabase();
     },
   };
 }
 
 async function executeContextEngineMaintenance(params: {
   contextEngine: ContextEngine;
+  sessionAgentId?: string;
   sessionId: string;
   sessionKey?: string;
-  sessionFile: string;
+  transcriptScope?: ContextEngineTranscriptScope;
   reason: "bootstrap" | "compaction" | "turn";
-  sessionManager?: Parameters<typeof rewriteTranscriptEntriesInSessionManager>[0]["sessionManager"];
-  withSessionManagerRewriteLock?: SessionManagerRewriteLock;
   runtimeContext?: ContextEngineRuntimeContext;
   agentId?: string;
   executionMode: "foreground" | "background";
@@ -369,14 +364,12 @@ async function executeContextEngineMaintenance(params: {
   const result = await params.contextEngine.maintain({
     sessionId: params.sessionId,
     sessionKey: params.sessionKey,
-    sessionFile: params.sessionFile,
+    transcriptScope: params.transcriptScope,
     runtimeContext: buildContextEngineMaintenanceRuntimeContext({
+      sessionAgentId: params.sessionAgentId,
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
-      sessionFile: params.sessionFile,
-      sessionManager: params.executionMode === "background" ? undefined : params.sessionManager,
-      withSessionManagerRewriteLock:
-        params.executionMode === "background" ? undefined : params.withSessionManagerRewriteLock,
+      transcriptScope: params.transcriptScope,
       runtimeContext: params.runtimeContext,
       agentId: params.agentId,
       allowDeferredCompactionExecution: params.executionMode === "background",
@@ -398,10 +391,10 @@ async function executeContextEngineMaintenance(params: {
 
 async function runDeferredTurnMaintenanceWorker(params: {
   contextEngine: ContextEngine;
+  sessionAgentId?: string;
   sessionId: string;
   sessionKey: string;
-  sessionFile: string;
-  sessionManager?: Parameters<typeof rewriteTranscriptEntriesInSessionManager>[0]["sessionManager"];
+  transcriptScope?: ContextEngineTranscriptScope;
   runtimeContext?: ContextEngineRuntimeContext;
   agentId?: string;
   runId: string;
@@ -479,11 +472,11 @@ async function runDeferredTurnMaintenanceWorker(params: {
 
     const result = await executeContextEngineMaintenance({
       contextEngine: params.contextEngine,
+      sessionAgentId: params.sessionAgentId,
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
-      sessionFile: params.sessionFile,
+      transcriptScope: params.transcriptScope,
       reason: "turn",
-      sessionManager: params.sessionManager,
       runtimeContext: params.runtimeContext,
       agentId: params.agentId,
       config: params.config,
@@ -621,10 +614,10 @@ function scheduleDeferredTurnMaintenance(
     runPromise = enqueueCommandInLane(resolveDeferredTurnMaintenanceLane(sessionKey), async () =>
       runDeferredTurnMaintenanceWorker({
         contextEngine: params.contextEngine,
+        sessionAgentId: params.sessionAgentId,
         sessionId: params.sessionId,
         sessionKey,
-        sessionFile: params.sessionFile,
-        sessionManager: params.sessionManager,
+        transcriptScope: params.transcriptScope,
         runtimeContext: params.runtimeContext,
         agentId: params.agentId,
         config: params.config,
@@ -684,12 +677,11 @@ function scheduleDeferredTurnMaintenance(
  */
 export async function runContextEngineMaintenance(params: {
   contextEngine?: ContextEngine;
+  sessionAgentId?: string;
   sessionId: string;
   sessionKey?: string;
-  sessionFile: string;
+  transcriptScope?: ContextEngineTranscriptScope;
   reason: "bootstrap" | "compaction" | "turn";
-  sessionManager?: Parameters<typeof rewriteTranscriptEntriesInSessionManager>[0]["sessionManager"];
-  withSessionManagerRewriteLock?: SessionManagerRewriteLock;
   runtimeContext?: ContextEngineRuntimeContext;
   agentId?: string;
   executionMode?: "foreground" | "background";
@@ -712,10 +704,10 @@ export async function runContextEngineMaintenance(params: {
     try {
       const deferred = scheduleDeferredTurnMaintenance({
         contextEngine: params.contextEngine,
+        sessionAgentId: params.sessionAgentId,
         sessionId: params.sessionId,
         sessionKey: params.sessionKey ?? params.sessionId,
-        sessionFile: params.sessionFile,
-        sessionManager: params.sessionManager,
+        transcriptScope: params.transcriptScope,
         runtimeContext: params.runtimeContext,
         agentId: params.agentId,
         config: params.config,
@@ -734,12 +726,11 @@ export async function runContextEngineMaintenance(params: {
   try {
     return await executeContextEngineMaintenance({
       contextEngine: params.contextEngine,
+      sessionAgentId: params.sessionAgentId,
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
-      sessionFile: params.sessionFile,
+      transcriptScope: params.transcriptScope,
       reason: params.reason,
-      sessionManager: params.sessionManager,
-      withSessionManagerRewriteLock: params.withSessionManagerRewriteLock,
       runtimeContext: params.runtimeContext,
       agentId: params.agentId,
       executionMode,

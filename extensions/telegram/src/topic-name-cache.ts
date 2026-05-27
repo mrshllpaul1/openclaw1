@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readJsonFileWithFallback } from "openclaw/plugin-sdk/json-store";
-import { getTelegramRuntime } from "./runtime.js";
+import { createPluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
 
 export const TELEGRAM_TOPIC_NAME_CACHE_MAX_ENTRIES = 2_048;
 const STORE_NAMESPACE_PREFIX = "telegram.topic-name-cache";
@@ -84,13 +84,32 @@ export function resolveTopicNameCacheNamespace(scope: string): string {
 }
 
 function openTopicNamePersistentStore(namespace: string): TopicNamePersistentStore {
-  return (
-    topicNameStoreFactoryForTest?.(namespace) ??
-    getTelegramRuntime().state.openKeyedStore<TopicEntry>({
-      namespace,
-      maxEntries: TELEGRAM_TOPIC_NAME_CACHE_MAX_ENTRIES,
-    })
-  );
+  const testStore = topicNameStoreFactoryForTest?.(namespace);
+  if (testStore) {
+    return testStore;
+  }
+  const store = createPluginStateSyncKeyedStore<TopicEntry>("telegram", {
+    namespace,
+    maxEntries: TELEGRAM_TOPIC_NAME_CACHE_MAX_ENTRIES,
+  });
+  return {
+    register: async (key, value) => {
+      store.register(key, value);
+    },
+    entries: async () => store.entries(),
+    delete: async (key) => store.delete(key),
+    clear: async () => {
+      store.clear();
+    },
+  };
+}
+
+function openTopicNameSyncStore(namespace: string, env?: NodeJS.ProcessEnv) {
+  return createPluginStateSyncKeyedStore<TopicEntry>("telegram", {
+    namespace,
+    maxEntries: TELEGRAM_TOPIC_NAME_CACHE_MAX_ENTRIES,
+    ...(env ? { env } : {}),
+  });
 }
 
 function evictOldest(store: TopicNameStore): string | undefined {
@@ -245,6 +264,24 @@ export async function listTelegramLegacyTopicNameCacheEntries(params: {
     .map(([key, entry]) => ({ key, value: entry }));
 }
 
+export function importTelegramTopicNameEntry(
+  chatId: number | string,
+  threadId: number | string,
+  entry: TopicEntry,
+  scope?: string,
+  options?: { env?: NodeJS.ProcessEnv },
+): void {
+  const stateKey = scope ?? DEFAULT_TOPIC_NAME_CACHE_SCOPE;
+  const key = cacheKey(chatId, threadId);
+  openTopicNameSyncStore(namespaceForScope(stateKey), options?.env).register(key, entry);
+  if (!options?.env) {
+    const state = getTopicStoreState(stateKey);
+    state.store.set(key, entry);
+    state.lastUpdatedAt = Math.max(state.lastUpdatedAt, entry.updatedAt);
+    state.hydrated = true;
+  }
+}
+
 export async function clearTopicNameCache(): Promise<void> {
   const state = getTopicNameCacheState();
   await Promise.all(
@@ -259,6 +296,10 @@ export function topicNameCacheSize(scope?: string): number {
 
 export function resetTopicNameCacheForTest(): void {
   getTopicNameCacheState().stores.clear();
+}
+
+export function resetTopicNameCacheStoreForTest(): void {
+  resetTopicNameCacheForTest();
 }
 
 export function setTelegramTopicNameStoreFactoryForTest(

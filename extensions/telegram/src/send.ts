@@ -713,7 +713,7 @@ export async function sendMessageTelegram(
         buildTextParams(index === chunks.length - 1),
       );
       const messageId = resolveTelegramMessageIdOrThrow(res, context);
-      recordSentMessage(chatId, messageId, cfg);
+      recordSentMessage(chatId, messageId, { accountId: account.accountId });
       await recordOutboundMessageForPromptContext({
         cfg,
         account,
@@ -964,7 +964,7 @@ export async function sendMessageTelegram(
     const result = await sendMedia(mediaSender.label, mediaSender.sender);
     const mediaMessageId = resolveTelegramMessageIdOrThrow(result, "media send");
     const resolvedChatId = String(result?.chat?.id ?? chatId);
-    recordSentMessage(chatId, mediaMessageId, cfg);
+    recordSentMessage(chatId, mediaMessageId, { accountId: account.accountId });
     await recordOutboundMessageForPromptContext({
       cfg,
       account,
@@ -1562,7 +1562,7 @@ export async function sendStickerTelegram(
 
   const messageId = resolveTelegramMessageIdOrThrow(result, "sticker send");
   const resolvedChatId = String(result?.chat?.id ?? chatId);
-  recordSentMessage(chatId, messageId, opts.cfg);
+  recordSentMessage(chatId, messageId, { accountId: account.accountId });
   recordChannelActivity({
     channel: "telegram",
     accountId: account.accountId,
@@ -1667,7 +1667,7 @@ export async function sendPollTelegram(
   const messageId = resolveTelegramMessageIdOrThrow(result, "poll send");
   const resolvedChatId = String(result?.chat?.id ?? chatId);
   const pollId = result?.poll?.id;
-  recordSentMessage(chatId, messageId, opts.cfg);
+  recordSentMessage(chatId, messageId, { accountId: account.accountId });
 
   recordChannelActivity({
     channel: "telegram",

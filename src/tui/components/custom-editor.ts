@@ -1,4 +1,4 @@
-import { Editor, isKeyRelease, Key, matchesKey } from "@earendil-works/pi-tui";
+import { Editor, isKeyRelease, Key, matchesKey } from "../pi-tui-contract.js";
 
 const KITTY_CSI_U_SUFFIX_REGEX = /^(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/u;
 const KITTY_MODIFIERS = {

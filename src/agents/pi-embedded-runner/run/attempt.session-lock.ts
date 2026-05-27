@@ -1,21 +1,20 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { statSync } from "node:fs";
-import fs from "node:fs/promises";
-import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { withOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context.js";
-import { normalizeStringEntries } from "../../../shared/string-normalization.js";
-import { isSessionWriteLockTimeoutError } from "../../session-write-lock-error.js";
-import type { acquireSessionWriteLock } from "../../session-write-lock.js";
+import { withOpenClawStateLock } from "../../../state/openclaw-state-lock.js";
 
-type SessionLock = Awaited<ReturnType<typeof acquireSessionWriteLock>>;
-type AcquireSessionWriteLock = typeof acquireSessionWriteLock;
 type ActiveWriteLockState = {
   active: boolean;
 };
 
+type HeldSessionLock = {
+  release: () => Promise<void>;
+};
+
 type LockOptions = {
-  sessionFile: string;
+  sessionFile?: string;
+  sessionKey?: string;
+  sessionId?: string;
+  path?: string;
   timeoutMs: number;
   staleMs: number;
   maxHoldMs: number;
@@ -24,6 +23,11 @@ type LockOptions = {
 type SessionWriteLockRunOptions = {
   publishOwnedWrite?: boolean;
 };
+
+type WithSessionWriteLock = <T>(
+  run: () => Promise<T> | T,
+  options?: SessionWriteLockRunOptions,
+) => Promise<T>;
 
 type SessionEventProcessor = {
   _processAgentEvent?: (event: unknown) => Promise<void>;
@@ -70,6 +74,8 @@ type PromptReleaseStreamFn = ((...args: unknown[]) => unknown) & {
 type LockableFunction = ((...args: unknown[]) => unknown) & {
   __openclawSessionWriteLockInstalled?: boolean;
 };
+
+const activeSessionLockState = new AsyncLocalStorage<ActiveWriteLockState>();
 
 function sessionHasExtensionHandlers(session: SessionEventProcessor, eventType: string): boolean {
   const extensionRunner = session["_extensionRunner"];
@@ -120,383 +126,19 @@ function installLockableFunction(params: {
   params.owner[params.key] = wrapped;
 }
 
-type SessionFileFingerprint =
-  | { exists: false }
-  | {
-      exists: true;
-      dev: bigint;
-      ino: bigint;
-      size: bigint;
-      mtimeNs: bigint;
-      ctimeNs: bigint;
-    };
-
-const TRANSCRIPT_ONLY_OPENCLAW_ASSISTANT_MODELS = new Set(["delivery-mirror", "gateway-injected"]);
-const MAX_BENIGN_SESSION_FENCE_ADVANCE_BYTES = 1024 * 1024;
-const MAX_BENIGN_SESSION_FENCE_REWRITE_BYTES = 8 * 1024 * 1024;
-const MAX_BENIGN_SESSION_FENCE_REWRITE_RESULT_BYTES =
-  MAX_BENIGN_SESSION_FENCE_REWRITE_BYTES + MAX_BENIGN_SESSION_FENCE_ADVANCE_BYTES;
-const MAX_SAFE_FILE_OFFSET = BigInt(Number.MAX_SAFE_INTEGER);
-
-type SessionFileFenceSnapshot = {
-  fingerprint: SessionFileFingerprint;
-  text?: string;
-};
-
-function sameSessionFileFingerprint(
-  left: SessionFileFingerprint | undefined,
-  right: SessionFileFingerprint,
-): boolean {
-  if (!left || left.exists !== right.exists) {
-    return false;
-  }
-  if (!left.exists || !right.exists) {
-    return true;
-  }
-  return (
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
-}
-
-function sameSessionFileIdentity(
-  left: SessionFileFingerprint | undefined,
-  right: SessionFileFingerprint,
-): boolean {
-  return Boolean(left?.exists && right.exists && left.dev === right.dev && left.ino === right.ino);
-}
-
-function splitSessionFileLines(text: string): string[] {
-  return normalizeStringEntries(text.split(/\r?\n/));
-}
-
-function isJsonRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isTranscriptOnlyOpenClawAssistantLine(line: string): boolean {
-  try {
-    const parsed = JSON.parse(line) as unknown;
-    if (!isJsonRecord(parsed)) {
-      return false;
-    }
-    const message = parsed.message;
-    if (!isJsonRecord(message)) {
-      return false;
-    }
-    return (
-      message.role === "assistant" &&
-      message.provider === "openclaw" &&
-      typeof message.model === "string" &&
-      TRANSCRIPT_ONLY_OPENCLAW_ASSISTANT_MODELS.has(message.model)
-    );
-  } catch {
-    return false;
-  }
-}
-
-function normalizeTranscriptEntryId(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
-}
-
-function omitRecordKeys(
-  record: Record<string, unknown>,
-  keys: Set<string>,
-): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (!keys.has(key)) {
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
-function lineMatchesLinearTranscriptMigration(params: {
-  previousLine: string;
-  currentLine: string;
-  expectedParentId: string | null;
-}): { ok: true; nextPreviousId?: string } | { ok: false } {
-  let previousParsed: unknown;
-  let currentParsed: unknown;
-  try {
-    previousParsed = JSON.parse(params.previousLine);
-    currentParsed = JSON.parse(params.currentLine);
-  } catch {
-    return params.previousLine === params.currentLine ? { ok: true } : { ok: false };
-  }
-  if (!isJsonRecord(previousParsed)) {
-    return params.previousLine === params.currentLine ? { ok: true } : { ok: false };
-  }
-  if (!isJsonRecord(currentParsed)) {
-    return { ok: false };
-  }
-  if (previousParsed.type === "session") {
-    return isDeepStrictEqual(
-      omitRecordKeys(previousParsed, new Set(["version"])),
-      omitRecordKeys(currentParsed, new Set(["version"])),
-    )
-      ? { ok: true }
-      : { ok: false };
-  }
-
-  const previousId = normalizeTranscriptEntryId(previousParsed.id);
-  const currentId = normalizeTranscriptEntryId(currentParsed.id);
-  if (previousId ? currentId !== previousId : !currentId) {
-    return { ok: false };
-  }
-  if (Object.hasOwn(previousParsed, "parentId")) {
-    if (!isDeepStrictEqual(previousParsed.parentId, currentParsed.parentId)) {
-      return { ok: false };
-    }
-  } else if (!isDeepStrictEqual(currentParsed.parentId, params.expectedParentId)) {
-    return { ok: false };
-  }
-
-  return isDeepStrictEqual(
-    omitRecordKeys(previousParsed, new Set(["id", "parentId"])),
-    omitRecordKeys(currentParsed, new Set(["id", "parentId"])),
-  )
-    ? { ok: true, nextPreviousId: currentId }
-    : { ok: false };
-}
-
-async function readAppendedSessionFileText(params: {
-  sessionFile: string;
-  previous: Extract<SessionFileFingerprint, { exists: true }>;
-  current: Extract<SessionFileFingerprint, { exists: true }>;
-}): Promise<string | undefined> {
-  if (params.current.size <= params.previous.size || params.previous.size > MAX_SAFE_FILE_OFFSET) {
-    return undefined;
-  }
-  const appendedBytes = params.current.size - params.previous.size;
-  if (
-    appendedBytes > BigInt(MAX_BENIGN_SESSION_FENCE_ADVANCE_BYTES) ||
-    appendedBytes > MAX_SAFE_FILE_OFFSET
-  ) {
-    return undefined;
-  }
-  const length = Number(appendedBytes);
-  const buffer = Buffer.alloc(length);
-  const file = await fs.open(params.sessionFile, "r");
-  try {
-    const { bytesRead } = await file.read(buffer, 0, length, Number(params.previous.size));
-    if (bytesRead !== length) {
-      return undefined;
-    }
-  } finally {
-    await file.close();
-  }
-  return buffer.toString("utf8");
-}
-
-async function readSessionFileFenceSnapshot(
-  sessionFile: string,
-): Promise<SessionFileFenceSnapshot> {
-  const fingerprint = await readSessionFileFingerprint(sessionFile);
-  if (
-    !fingerprint.exists ||
-    fingerprint.size > BigInt(MAX_BENIGN_SESSION_FENCE_REWRITE_BYTES) ||
-    fingerprint.size > MAX_SAFE_FILE_OFFSET
-  ) {
-    return { fingerprint };
-  }
-  try {
-    return {
-      fingerprint,
-      text: await fs.readFile(sessionFile, "utf8"),
-    };
-  } catch {
-    return { fingerprint };
-  }
-}
-
-async function sessionFenceAdvanceIsBenign(params: {
-  sessionFile: string;
-  previous: SessionFileFenceSnapshot | undefined;
-  current: SessionFileFingerprint;
-}): Promise<boolean> {
-  if (
-    !params.previous?.fingerprint.exists ||
-    !params.current.exists ||
-    !sameSessionFileIdentity(params.previous.fingerprint, params.current)
-  ) {
-    return false;
-  }
-  const text = await readAppendedSessionFileText({
-    sessionFile: params.sessionFile,
-    previous: params.previous.fingerprint,
-    current: params.current,
-  });
-  if (!text?.endsWith("\n")) {
-    return false;
-  }
-  const lines = normalizeStringEntries(text.split("\n"));
-  return lines.length > 0 && lines.every(isTranscriptOnlyOpenClawAssistantLine);
-}
-
-async function sessionFenceRewriteIsBenign(params: {
-  sessionFile: string;
-  previous: SessionFileFenceSnapshot | undefined;
-  current: SessionFileFingerprint;
-}): Promise<boolean> {
-  if (
-    !params.previous?.fingerprint.exists ||
-    !params.current.exists ||
-    !params.previous.text ||
-    !sameSessionFileIdentity(params.previous.fingerprint, params.current) ||
-    params.current.size > BigInt(MAX_BENIGN_SESSION_FENCE_REWRITE_RESULT_BYTES) ||
-    params.current.size > MAX_SAFE_FILE_OFFSET
-  ) {
-    return false;
-  }
-  let currentText: string;
-  try {
-    currentText = await fs.readFile(params.sessionFile, "utf8");
-  } catch {
-    return false;
-  }
-  if (!currentText.endsWith("\n")) {
-    return false;
-  }
-  const previousLines = splitSessionFileLines(params.previous.text);
-  const currentLines = splitSessionFileLines(currentText);
-  if (currentLines.length <= previousLines.length) {
-    return false;
-  }
-  let expectedParentId: string | null = null;
-  for (let index = 0; index < previousLines.length; index += 1) {
-    const lineMatch = lineMatchesLinearTranscriptMigration({
-      previousLine: previousLines[index] ?? "",
-      currentLine: currentLines[index] ?? "",
-      expectedParentId,
-    });
-    if (!lineMatch.ok) {
-      return false;
-    }
-    expectedParentId = lineMatch.nextPreviousId ?? expectedParentId;
-  }
-  const appendedLines = currentLines.slice(previousLines.length);
-  return appendedLines.every(isTranscriptOnlyOpenClawAssistantLine);
-}
-
-type OwnedSessionFileWrite = {
-  generation: number;
-  fingerprint: SessionFileFingerprint;
-};
-
-type TrustedSessionFileState = {
-  generation: number;
-  fingerprint: SessionFileFingerprint;
-};
-
-// Controllers in the same OpenClaw process can legitimately take turns writing
-// the same session file while another attempt is released for model I/O. Track
-// only fingerprints that changed while OpenClaw held the write lock so the
-// takeover fence can distinguish those locked in-process writes from unowned
-// external file changes.
-const ownedSessionFileWrites = new Map<string, OwnedSessionFileWrite>();
-const trustedSessionFileStates = new Map<string, TrustedSessionFileState>();
-let ownedSessionFileWriteGeneration = 0;
-
-function resolveSessionFileFenceKey(sessionFile: string): string {
-  return path.resolve(sessionFile);
-}
-
-function recordOwnedSessionFileWrite(
-  sessionFileKey: string,
-  fingerprint: SessionFileFingerprint,
-): number {
-  ownedSessionFileWriteGeneration += 1;
-  const state = {
-    generation: ownedSessionFileWriteGeneration,
-    fingerprint,
-  };
-  ownedSessionFileWrites.set(sessionFileKey, state);
-  trustedSessionFileStates.set(sessionFileKey, state);
-  return ownedSessionFileWriteGeneration;
-}
-
-function trustSessionFileState(
-  sessionFileKey: string,
-  fingerprint: SessionFileFingerprint,
-): number | undefined {
-  const trusted = trustedSessionFileStates.get(sessionFileKey);
-  if (trusted) {
-    return sameSessionFileFingerprint(trusted.fingerprint, fingerprint)
-      ? trusted.generation
-      : undefined;
-  }
-  ownedSessionFileWriteGeneration += 1;
-  trustedSessionFileStates.set(sessionFileKey, {
-    generation: ownedSessionFileWriteGeneration,
-    fingerprint,
-  });
-  return ownedSessionFileWriteGeneration;
-}
-
-function isTrustedSessionFileState(
-  sessionFileKey: string,
-  fingerprint: SessionFileFingerprint,
-): boolean {
-  const trusted = trustedSessionFileStates.get(sessionFileKey);
-  return !!trusted && sameSessionFileFingerprint(trusted.fingerprint, fingerprint);
-}
-
-async function readSessionFileFingerprint(sessionFile: string): Promise<SessionFileFingerprint> {
-  try {
-    const stat = await fs.stat(sessionFile, { bigint: true });
-    return {
-      exists: true,
-      dev: stat.dev,
-      ino: stat.ino,
-      size: stat.size,
-      mtimeNs: stat.mtimeNs,
-      ctimeNs: stat.ctimeNs,
-    };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { exists: false };
-    }
-    throw err;
-  }
-}
-
-function readSessionFileFingerprintSync(sessionFile: string): SessionFileFingerprint {
-  try {
-    const stat = statSync(sessionFile, { bigint: true });
-    return {
-      exists: true,
-      dev: stat.dev,
-      ino: stat.ino,
-      size: stat.size,
-      mtimeNs: stat.mtimeNs,
-      ctimeNs: stat.ctimeNs,
-    };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { exists: false };
-    }
-    throw err;
-  }
-}
-
 async function waitForSessionEventQueue(session: unknown): Promise<void> {
-  const owner = session as SessionEventQueueOwner;
+  const owner = session as SessionEventQueueOwner | null | undefined;
   for (let attempts = 0; attempts < 5; attempts += 1) {
-    const queue = owner?.["_agentEventQueue"];
+    const queue = owner?._agentEventQueue;
     if (!queue || typeof queue.then !== "function") {
       return;
     }
     await Promise.resolve(queue).catch(() => {});
-    if (owner?.["_agentEventQueue"] === queue) {
+    if (owner?._agentEventQueue === queue) {
       return;
     }
   }
-  const queue = owner?.["_agentEventQueue"];
+  const queue = owner?._agentEventQueue;
   if (queue && typeof queue.then === "function") {
     await Promise.resolve(queue).catch(() => {});
   }
@@ -511,35 +153,90 @@ function installAwaitableSessionEventQueue(session: unknown): void {
   ) {
     return;
   }
-
   const canReconnect =
-    typeof owner["_disconnectFromAgent"] === "function" &&
-    typeof owner["_reconnectToAgent"] === "function";
+    typeof owner._disconnectFromAgent === "function" &&
+    typeof owner._reconnectToAgent === "function";
   if (canReconnect) {
-    owner["_disconnectFromAgent"]?.();
+    owner._disconnectFromAgent?.();
   }
-
-  const wrapped: AwaitableSessionEventHandler = function awaitableSessionEventQueue(
+  const wrapped: AwaitableSessionEventHandler = function awaitableHandleAgentEvent(
     ...args: [event: unknown, signal?: unknown]
   ) {
     const result = original(...args);
-    const queue = owner["_agentEventQueue"];
-    if (queue && typeof queue.then === "function") {
-      return Promise.resolve(queue);
-    }
-    return result;
+    const queue = owner._agentEventQueue;
+    return queue && typeof queue.then === "function" ? Promise.resolve(queue) : result;
   };
   wrapped["__openclawSessionEventQueueAwaitInstalled"] = true;
   owner["_handleAgentEvent"] = wrapped;
-
   if (canReconnect) {
-    owner["_reconnectToAgent"]?.();
+    owner._reconnectToAgent?.();
   }
 }
 
+function resolveLockKey(options: LockOptions): string {
+  const key =
+    options.sessionKey?.trim() ||
+    options.sessionId?.trim() ||
+    options.sessionFile?.trim() ||
+    "unknown-session";
+  return key.replace(/\s+/g, " ").slice(0, 512);
+}
+
+function resolveRetryCount(timeoutMs: number): number {
+  return Math.max(0, Math.ceil(Math.max(1, timeoutMs) / 100));
+}
+
+async function acquireSqliteSessionWriteLock(options: LockOptions): Promise<HeldSessionLock> {
+  let releaseGate!: () => void;
+  let rejectAcquired!: (error: unknown) => void;
+  let resolveAcquired!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const acquired = new Promise<void>((resolve, reject) => {
+    resolveAcquired = resolve;
+    rejectAcquired = reject;
+  });
+  const lockTask = withOpenClawStateLock(
+    resolveLockKey(options),
+    {
+      ...(options.path ? { path: options.path } : {}),
+      scope: "embedded-attempt-session-write",
+      stale: Math.max(1, options.maxHoldMs || options.staleMs),
+      retries: {
+        retries: resolveRetryCount(options.timeoutMs),
+        minTimeout: 10,
+        maxTimeout: 100,
+        factor: 1,
+        randomize: false,
+      },
+    },
+    async (signal) => {
+      if (signal.aborted) {
+        throw signal.reason;
+      }
+      resolveAcquired();
+      await gate;
+    },
+  );
+  void lockTask.catch(rejectAcquired);
+  await acquired;
+  let released = false;
+  return {
+    release: async () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      releaseGate();
+      await lockTask;
+    },
+  };
+}
+
 export class EmbeddedAttemptSessionTakeoverError extends Error {
-  constructor(sessionFile: string) {
-    super(`session file changed while embedded prompt lock was released: ${sessionFile}`);
+  constructor(sessionRef: string) {
+    super(`session changed while embedded prompt lock was released: ${sessionRef}`);
     this.name = "EmbeddedAttemptSessionTakeoverError";
   }
 }
@@ -550,15 +247,15 @@ export function installSessionEventWriteLock(params: {
 }): void {
   installAwaitableSessionEventQueue(params.session);
   const session = params.session as SessionEventProcessor;
-  const original = session["_processAgentEvent"];
   if (
-    typeof original !== "function" ||
-    session["__openclawSessionEventWriteLockInstalled"] === true
+    typeof session._processAgentEvent !== "function" ||
+    session.__openclawSessionEventWriteLockInstalled === true
   ) {
     return;
   }
-  session["__openclawSessionEventWriteLockInstalled"] = true;
-  session["_processAgentEvent"] = async function lockedProcessAgentEvent(
+  const original = session._processAgentEvent;
+  session.__openclawSessionEventWriteLockInstalled = true;
+  session._processAgentEvent = async function lockedProcessAgentEvent(
     this: unknown,
     event: unknown,
   ) {
@@ -624,265 +321,103 @@ export type EmbeddedAttemptSessionLockController = {
     run: () => Promise<T> | T,
     options?: SessionWriteLockRunOptions,
   ): Promise<T>;
-  acquireForCleanup(params?: { session?: unknown }): Promise<SessionLock>;
+  acquireForCleanup(params?: { session?: unknown }): Promise<HeldSessionLock>;
   hasSessionTakeover(): boolean;
   dispose(): Promise<void>;
 };
 
 export async function createEmbeddedAttemptSessionLockController(params: {
-  acquireSessionWriteLock: AcquireSessionWriteLock;
   lockOptions: LockOptions;
 }): Promise<EmbeddedAttemptSessionLockController> {
-  const acquireLock = async (): Promise<SessionLock> =>
-    await params.acquireSessionWriteLock({
-      sessionFile: params.lockOptions.sessionFile,
-      timeoutMs: params.lockOptions.timeoutMs,
-      staleMs: params.lockOptions.staleMs,
-      maxHoldMs: params.lockOptions.maxHoldMs,
-    });
-
-  let heldLock: SessionLock | undefined = await acquireLock();
-  const activeWriteLock = new AsyncLocalStorage<ActiveWriteLockState>();
-  let fenceFingerprint: SessionFileFingerprint | undefined;
-  let fenceSnapshot: SessionFileFenceSnapshot | undefined;
-  let fenceGeneration = 0;
-  let fenceActive = false;
+  let lock: HeldSessionLock | null = await acquireSqliteSessionWriteLock(params.lockOptions);
+  let lockHeldByCleanup = false;
   let takeoverDetected = false;
-  const sessionFileFenceKey = resolveSessionFileFenceKey(params.lockOptions.sessionFile);
 
-  async function acquireWriteLock(): Promise<{ lock: SessionLock; owned: boolean }> {
-    if (heldLock) {
-      return { lock: heldLock, owned: false };
+  const acquire = async (): Promise<HeldSessionLock> => {
+    if (lock) {
+      return lock;
     }
-    try {
-      return { lock: await acquireLock(), owned: true };
-    } catch (err) {
-      if (isSessionWriteLockTimeoutError(err)) {
-        takeoverDetected = true;
-      }
-      throw err;
-    }
-  }
-
-  async function assertSessionFileFence(): Promise<void> {
-    if (!fenceActive) {
+    lock = await acquireSqliteSessionWriteLock(params.lockOptions);
+    return lock;
+  };
+  const release = async (): Promise<void> => {
+    if (!lock) {
       return;
     }
-    const current = await readSessionFileFingerprint(params.lockOptions.sessionFile);
-    if (sameSessionFileFingerprint(fenceFingerprint, current)) {
-      return;
-    }
-
-    const ownedWrite = ownedSessionFileWrites.get(sessionFileFenceKey);
-    if (
-      ownedWrite &&
-      ownedWrite.generation > fenceGeneration &&
-      sameSessionFileFingerprint(ownedWrite.fingerprint, current)
-    ) {
-      fenceFingerprint = current;
-      fenceSnapshot = { fingerprint: current };
-      fenceGeneration = ownedWrite.generation;
-      return;
-    }
-
-    if (
-      (await sessionFenceAdvanceIsBenign({
-        sessionFile: params.lockOptions.sessionFile,
-        previous: fenceSnapshot,
-        current,
-      })) ||
-      (await sessionFenceRewriteIsBenign({
-        sessionFile: params.lockOptions.sessionFile,
-        previous: fenceSnapshot,
-        current,
-      }))
-    ) {
-      fenceSnapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
-      fenceFingerprint = fenceSnapshot.fingerprint;
-      fenceGeneration = trustSessionFileState(sessionFileFenceKey, current) ?? fenceGeneration;
-      return;
-    }
-
-    takeoverDetected = true;
-    throw new EmbeddedAttemptSessionTakeoverError(params.lockOptions.sessionFile);
-  }
-
-  async function publishOwnedSessionFileWriteIfChanged(
-    beforeWrite: SessionFileFingerprint,
-  ): Promise<{
-    fingerprint: SessionFileFingerprint;
-    generation: number;
-  } | null> {
-    const fingerprint = await readSessionFileFingerprint(params.lockOptions.sessionFile);
-    if (sameSessionFileFingerprint(beforeWrite, fingerprint)) {
-      return null;
-    }
-    if (!isTrustedSessionFileState(sessionFileFenceKey, beforeWrite)) {
-      return null;
-    }
-    const generation = recordOwnedSessionFileWrite(sessionFileFenceKey, fingerprint);
-    return { fingerprint, generation };
-  }
-
-  async function refreshSessionFileFence(beforeWrite: SessionFileFingerprint): Promise<void> {
-    if (takeoverDetected) {
-      return;
-    }
-    const snapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
-    if (!sameSessionFileFingerprint(beforeWrite, snapshot.fingerprint) && fenceActive) {
-      fenceFingerprint = snapshot.fingerprint;
-      fenceSnapshot = snapshot;
-    }
-  }
-
-  async function publishOwnedSessionFileFence(beforeWrite: SessionFileFingerprint): Promise<void> {
-    if (takeoverDetected) {
-      return;
-    }
-    const ownedWrite = await publishOwnedSessionFileWriteIfChanged(beforeWrite);
-    if (ownedWrite && fenceActive) {
-      fenceFingerprint = ownedWrite.fingerprint;
-      fenceSnapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
-      fenceGeneration = ownedWrite.generation;
-    }
-  }
-
-  const noopLock: SessionLock = { release: async () => {} };
-
-  async function releaseHeldLockWithFence(): Promise<void> {
-    if (!heldLock) {
-      return;
-    }
-    const lock = heldLock;
-    heldLock = undefined;
-    const fingerprint = await readSessionFileFingerprint(params.lockOptions.sessionFile);
-    const ownedWrite = ownedSessionFileWrites.get(sessionFileFenceKey);
-    const trustedGeneration = trustSessionFileState(sessionFileFenceKey, fingerprint);
-    fenceFingerprint = fingerprint;
-    fenceSnapshot = await readSessionFileFenceSnapshot(params.lockOptions.sessionFile);
-    fenceGeneration =
-      ownedWrite && sameSessionFileFingerprint(ownedWrite.fingerprint, fingerprint)
-        ? ownedWrite.generation
-        : (trustedGeneration ?? fenceGeneration);
-    fenceActive = true;
-    await lock.release();
-  }
+    const lockToRelease = lock;
+    lock = null;
+    await lockToRelease.release();
+  };
 
   return {
     async releaseForPrompt(): Promise<void> {
-      await releaseHeldLockWithFence();
+      lockHeldByCleanup = false;
+      await release();
     },
     async releaseHeldLockForAbort(): Promise<void> {
-      await releaseHeldLockWithFence();
+      lockHeldByCleanup = false;
+      await release();
     },
     refreshAfterOwnedSessionWrite(): void {
-      if (fenceActive && !takeoverDetected) {
-        fenceFingerprint = readSessionFileFingerprintSync(params.lockOptions.sessionFile);
-        fenceSnapshot = { fingerprint: fenceFingerprint };
-      }
+      takeoverDetected = false;
     },
     async reacquireAfterPrompt(): Promise<void> {
-      if (takeoverDetected || heldLock) {
-        return;
-      }
-      const lock = await acquireLock();
-      try {
-        heldLock = lock;
-        await assertSessionFileFence();
-      } catch (err) {
-        heldLock = undefined;
-        await lock.release();
-        throw err;
-      }
+      await acquire();
     },
     waitForSessionEvents: waitForSessionEventQueue,
     async withSessionWriteLock<T>(
       run: () => Promise<T> | T,
       options?: SessionWriteLockRunOptions,
     ): Promise<T> {
-      if (takeoverDetected) {
-        throw new EmbeddedAttemptSessionTakeoverError(params.lockOptions.sessionFile);
+      const active = activeSessionLockState.getStore();
+      if (active?.active && !options?.publishOwnedWrite) {
+        return await run();
       }
-      if (activeWriteLock.getStore()?.active === true) {
-        if (options?.publishOwnedWrite !== true) {
-          return await run();
-        }
-        const beforeWrite = await readSessionFileFingerprint(params.lockOptions.sessionFile);
-        try {
-          return await run();
-        } finally {
-          await publishOwnedSessionFileFence(beforeWrite);
-        }
-      }
-      const { lock, owned } = await acquireWriteLock();
+      const writeLock = lock ? null : await acquireSqliteSessionWriteLock(params.lockOptions);
+      const state: ActiveWriteLockState = { active: true };
       try {
-        await assertSessionFileFence();
-        const beforeWrite = await readSessionFileFingerprint(params.lockOptions.sessionFile);
-        const runWithLock = async () => {
-          try {
-            return await run();
-          } finally {
-            if (options?.publishOwnedWrite === true) {
-              await publishOwnedSessionFileFence(beforeWrite);
-            } else {
-              await refreshSessionFileFence(beforeWrite);
-            }
-          }
-        };
-        if (owned) {
-          const activeLockState: ActiveWriteLockState = { active: true };
-          try {
-            return await activeWriteLock.run(activeLockState, runWithLock);
-          } finally {
-            activeLockState.active = false;
-          }
-        }
-        return await runWithLock();
+        return await activeSessionLockState.run(state, async () => await run());
+      } catch (error) {
+        throw error;
       } finally {
-        if (owned) {
-          await lock.release();
-        }
+        state.active = false;
+        await writeLock?.release();
       }
     },
-    async acquireForCleanup(cleanupParams?: { session?: unknown }): Promise<SessionLock> {
-      if (cleanupParams?.session) {
-        await waitForSessionEventQueue(cleanupParams.session);
+    async acquireForCleanup(cleanupParams?: { session?: unknown }): Promise<HeldSessionLock> {
+      await waitForSessionEventQueue(cleanupParams?.session);
+      if (lock) {
+        lockHeldByCleanup = true;
+        const cleanupLock = lock;
+        return {
+          release: async () => {
+            if (lock === cleanupLock) {
+              lock = null;
+            }
+            await cleanupLock.release();
+          },
+        };
       }
-      if (takeoverDetected) {
-        return noopLock;
-      }
-      try {
-        heldLock ??= await acquireLock();
-      } catch (err) {
-        if (isSessionWriteLockTimeoutError(err)) {
-          takeoverDetected = true;
-          return noopLock;
-        }
-        throw err;
-      }
-      const cleanupLock = heldLock;
-      heldLock = undefined;
-      try {
-        await assertSessionFileFence();
-      } catch (err) {
-        await cleanupLock.release();
-        if (err instanceof EmbeddedAttemptSessionTakeoverError) {
-          return noopLock;
-        }
-        throw err;
-      }
-      return cleanupLock;
+      lock = await acquireSqliteSessionWriteLock(params.lockOptions);
+      lockHeldByCleanup = true;
+      const cleanupLock = lock;
+      return {
+        release: async () => {
+          if (lock === cleanupLock) {
+            lock = null;
+          }
+          await cleanupLock.release();
+        },
+      };
     },
     hasSessionTakeover(): boolean {
       return takeoverDetected;
     },
     async dispose(): Promise<void> {
-      if (!heldLock) {
+      if (!lock || lockHeldByCleanup) {
         return;
       }
-      const lock = heldLock;
-      heldLock = undefined;
-      await lock.release();
+      await release();
     },
   };
 }
@@ -894,29 +429,26 @@ export function installPromptSubmissionLockRelease(params: {
   reacquireAfterPrompt: () => Promise<void>;
   sessionFile?: string;
   sessionKey?: string;
-  withSessionWriteLock?: <T>(
-    run: () => Promise<T> | T,
-    options?: SessionWriteLockRunOptions,
-  ) => Promise<T>;
+  withSessionWriteLock?: WithSessionWriteLock;
 }): void {
-  const agent = (params.session as SessionWithAgentPrompt).agent;
-  if (typeof agent?.streamFn !== "function") {
+  const session = params.session as SessionWithAgentPrompt;
+  const currentStreamFn = session.agent?.streamFn;
+  if (
+    typeof currentStreamFn !== "function" ||
+    currentStreamFn.__openclawSessionLockPromptReleaseInstalled === true
+  ) {
     return;
   }
-  const currentStreamFn = agent.streamFn;
-  if (currentStreamFn["__openclawSessionLockPromptReleaseInstalled"] === true) {
-    return;
-  }
-  const originalStreamFn = currentStreamFn.bind(agent);
+  const originalStreamFn = currentStreamFn.bind(session.agent);
   const wrappedStreamFn: PromptReleaseStreamFn = async (...args: unknown[]) => {
     await params.waitForSessionEvents(params.session);
     await params.releaseForPrompt();
     try {
-      if (params.sessionFile && params.withSessionWriteLock) {
+      if ((params.sessionFile || params.sessionKey) && params.withSessionWriteLock) {
         return await withOwnedSessionTranscriptWrites(
           {
-            sessionFile: params.sessionFile,
-            sessionKey: params.sessionKey,
+            ...(params.sessionFile ? { sessionFile: params.sessionFile } : {}),
+            ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
             withSessionWriteLock: params.withSessionWriteLock,
           },
           async () => await originalStreamFn(...args),
@@ -927,6 +459,6 @@ export function installPromptSubmissionLockRelease(params: {
       await params.reacquireAfterPrompt();
     }
   };
-  wrappedStreamFn["__openclawSessionLockPromptReleaseInstalled"] = true;
-  agent.streamFn = wrappedStreamFn;
+  wrappedStreamFn.__openclawSessionLockPromptReleaseInstalled = true;
+  session.agent!.streamFn = wrappedStreamFn;
 }

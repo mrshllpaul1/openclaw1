@@ -146,11 +146,13 @@ function resolveDisplayAuthOrder(params: {
   config: AuthProfileOrderConfig;
   store: AuthProfileStore;
 }): DisplayAuthOrder {
-  const codexOrder =
+  const configuredOrder =
     resolveOrder(params.store.order, OPENAI_CODEX_PROVIDER_ID) ??
-    resolveOrder(params.config?.auth?.order, OPENAI_CODEX_PROVIDER_ID);
-  if (codexOrder && codexOrder.length > 0) {
-    return { order: normalizeUniqueStringEntries(codexOrder), explicit: true };
+    resolveOrder(params.store.order, OPENAI_PROVIDER_ID) ??
+    resolveOrder(params.config?.auth?.order, OPENAI_CODEX_PROVIDER_ID) ??
+    resolveOrder(params.config?.auth?.order, OPENAI_PROVIDER_ID);
+  if (configuredOrder && configuredOrder.length > 0) {
+    return { order: normalizeUniqueStringEntries(configuredOrder), explicit: true };
   }
   const order = resolveAuthProfileOrder({
     cfg: params.config,

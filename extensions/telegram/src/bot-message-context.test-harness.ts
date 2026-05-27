@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
 import type { BuildTelegramMessageContextParams, TelegramMediaRef } from "./bot-message-context.js";
 import { setTelegramTopicNameStoreFactoryForTest } from "./topic-name-cache.js";
@@ -40,17 +39,7 @@ type BuildTelegramMessageContextForTestParams = {
 
 const telegramTopicNameStoresForTest = new Map<string, Map<string, TopicNameEntryForTest>>();
 
-function resolveSessionStorePathForTest(testName: string | undefined): string {
-  const hash = createHash("sha256")
-    .update(`${process.pid}:${testName ?? "unknown"}`)
-    .digest("hex")
-    .slice(0, 16);
-  return `/tmp/openclaw/session-store-${hash}.json`;
-}
-
-function createTelegramMessageContextSessionRuntimeForTest(
-  storePath: string,
-): TelegramTestSessionRuntime {
+function createTelegramMessageContextSessionRuntimeForTest(): TelegramTestSessionRuntime {
   return {
     buildChannelInboundEventContext,
     readSessionUpdatedAt: () => undefined,
@@ -58,7 +47,6 @@ function createTelegramMessageContextSessionRuntimeForTest(
     resolveInboundLastRouteSessionKey: ({ route, sessionKey }) =>
       route.lastRoutePolicy === "main" ? route.mainSessionKey : sessionKey,
     resolvePinnedMainDmOwnerFromAllowlist: () => null,
-    resolveStorePath: () => storePath,
   };
 }
 
@@ -88,15 +76,13 @@ export async function buildTelegramMessageContextForTest(
 ): Promise<
   Awaited<ReturnType<typeof import("./bot-message-context.js").buildTelegramMessageContext>>
 > {
-  const { expect, vi } = await loadVitestModule();
+  const { vi } = await loadVitestModule();
   const buildTelegramMessageContext = await loadBuildTelegramMessageContext();
   const sessionRuntime =
     params.sessionRuntime === null
       ? undefined
       : {
-          ...createTelegramMessageContextSessionRuntimeForTest(
-            resolveSessionStorePathForTest(expect.getState().currentTestName),
-          ),
+          ...createTelegramMessageContextSessionRuntimeForTest(),
           ...params.sessionRuntime,
         };
   return await buildTelegramMessageContext({
@@ -152,14 +138,6 @@ let buildTelegramMessageContextLoader:
   | undefined;
 let vitestModuleLoader: Promise<typeof import("vitest")> | undefined;
 let messageContextMocksInstalled = false;
-type TopicNameCacheEntry = {
-  name: string;
-  iconColor?: number;
-  iconCustomEmojiId?: string;
-  closed?: boolean;
-  updatedAt: number;
-};
-const topicNameStoresForTest = new Map<string, Map<string, TopicNameCacheEntry>>();
 
 async function loadBuildTelegramMessageContext() {
   await installMessageContextTestMocks();
@@ -176,27 +154,9 @@ async function loadVitestModule() {
 }
 
 async function installMessageContextTestMocks() {
-  installTelegramTopicNameStoreForTest();
   if (messageContextMocksInstalled) {
     return;
   }
   messageContextMocksInstalled = true;
-  const { setTelegramTopicNameStoreFactoryForTest } = await import("./topic-name-cache.js");
-  setTelegramTopicNameStoreFactoryForTest((namespace) => {
-    let store = topicNameStoresForTest.get(namespace);
-    if (!store) {
-      store = new Map();
-      topicNameStoresForTest.set(namespace, store);
-    }
-    return {
-      register: async (key, value) => {
-        store.set(key, value);
-      },
-      entries: async () => [...store.entries()].map(([key, value]) => ({ key, value })),
-      delete: async (key) => store.delete(key),
-      clear: async () => {
-        store.clear();
-      },
-    };
-  });
+  installTelegramTopicNameStoreForTest();
 }

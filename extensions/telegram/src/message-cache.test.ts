@@ -1,6 +1,7 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import type { Message } from "grammy/types";
-import { describe, expect, it } from "vitest";
+import { resetPluginStateStoreForTests } from "openclaw/plugin-sdk/plugin-state-runtime";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   buildTelegramConversationContext,
   buildTelegramReplyChain,
@@ -72,6 +73,11 @@ function unscopedPersistentKeys(entries: Map<string, PersistedCacheValue>): stri
 }
 
 describe("telegram message cache", () => {
+  afterEach(() => {
+    resetTelegramMessageCacheBucketsForTest();
+    resetPluginStateStoreForTests();
+  });
+
   it("hydrates reply chains from persisted cached messages", async () => {
     const storePath = `/tmp/openclaw-telegram-message-cache-${process.pid}-${Date.now()}.json`;
     const persistedPath = resolveTelegramMessageCachePath(storePath);

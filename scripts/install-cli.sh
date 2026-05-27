@@ -353,6 +353,21 @@ node_bin() {
   echo "$(node_dir)/bin/node"
 }
 
+npm_node_version_is_supported() {
+  local raw="$1"
+  local version
+  local major
+  local minor
+
+  version="${raw#v}"
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  [[ "$major" =~ ^[0-9]+$ ]] || return 1
+  [[ "$minor" =~ ^[0-9]+$ ]] || minor=0
+  [[ "$major" -gt 22 ]] || { [[ "$major" -eq 22 ]] && [[ "$minor" -ge 19 ]]; }
+}
+
 npm_bin() {
   echo "$(node_dir)/bin/npm"
 }
@@ -766,6 +781,10 @@ install_node() {
   if linked_node_is_usable; then
     emit_json "{\"event\":\"step\",\"name\":\"node\",\"status\":\"skip\",\"path\":\"${dir//\"/\\\\\\\"}\"}"
     return
+  fi
+
+  if ! npm_node_version_is_supported "$NODE_VERSION"; then
+    fail "OpenClaw requires Node 22.19.0 or newer; got --node-version ${NODE_VERSION}"
   fi
 
   emit_json "{\"event\":\"step\",\"name\":\"node\",\"status\":\"start\",\"version\":\"${NODE_VERSION}\"}"

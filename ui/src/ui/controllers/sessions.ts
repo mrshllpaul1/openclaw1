@@ -50,12 +50,12 @@ export type LoadSessionsOverrides = {
   activeMinutes?: number;
   limit?: number;
   offset?: number;
+  append?: boolean;
   search?: string;
   includeGlobal?: boolean;
   includeUnknown?: boolean;
   showArchived?: boolean;
   configuredAgentsOnly?: boolean;
-  append?: boolean;
   publishChatRunStatus?: boolean;
 };
 
@@ -240,37 +240,6 @@ function projectSessionsResultForAvailability(
   return {
     ...result,
     count: sessions.length,
-    sessions,
-  };
-}
-
-function appendSessionsResult(
-  previous: SessionsListResult,
-  page: SessionsListResult,
-): SessionsListResult {
-  const seen = new Set<string>();
-  const sessions: SessionsListResult["sessions"] = [];
-  for (const row of [...previous.sessions, ...page.sessions]) {
-    if (!row.key || seen.has(row.key)) {
-      continue;
-    }
-    seen.add(row.key);
-    sessions.push(row);
-  }
-  const totalCount = page.totalCount ?? previous.totalCount;
-  const hasMore =
-    page.hasMore ??
-    (typeof totalCount === "number" && Number.isFinite(totalCount)
-      ? sessions.length < totalCount
-      : false);
-  const nextOffset =
-    page.nextOffset !== undefined ? page.nextOffset : hasMore ? sessions.length : null;
-  return {
-    ...page,
-    count: sessions.length,
-    totalCount,
-    hasMore,
-    nextOffset,
     sessions,
   };
 }
@@ -803,7 +772,7 @@ export async function deleteSessionsAndRefresh(
     return [];
   }
   const confirmed = window.confirm(
-    `Delete ${keys.length} ${keys.length === 1 ? "session" : "sessions"}?\n\nThis will delete the session entries and archive their transcripts.`,
+    `Delete ${keys.length} ${keys.length === 1 ? "session" : "sessions"}?\n\nThis will delete the session entries and their transcript rows.`,
   );
   if (!confirmed) {
     return [];
@@ -813,7 +782,7 @@ export async function deleteSessionsAndRefresh(
   const refreshedDuringDelete = await withSessionsLoading(state, async () => {
     for (const key of keys) {
       try {
-        await client.request("sessions.delete", { key, deleteTranscript: true });
+        await client.request("sessions.delete", { key });
         deleted.push(key);
       } catch (err) {
         deleteErrors.push(String(err));

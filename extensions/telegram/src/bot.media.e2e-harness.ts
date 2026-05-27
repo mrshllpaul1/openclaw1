@@ -196,6 +196,9 @@ export const telegramBotDepsForTest: TelegramBotDeps = {
     ({
       channels: { telegram: { dmPolicy: "open", allowFrom: ["*"] } },
     }) as OpenClawConfig) as TelegramBotDeps["getRuntimeConfig"],
+  getSessionEntry: vi.fn(() => undefined) as TelegramBotDeps["getSessionEntry"],
+  listSessionEntries: vi.fn(() => []) as TelegramBotDeps["listSessionEntries"],
+  patchSessionEntry: vi.fn(async () => null) as TelegramBotDeps["patchSessionEntry"],
   resolveStorePath: vi.fn(
     (storePath?: string) => storePath ?? path.join(ensureMediaHarnessStoreRoot(), "sessions.json"),
   ) as TelegramBotDeps["resolveStorePath"],

@@ -29,7 +29,11 @@ export function resolveInstalledPluginIndexRegistry(params: LoadInstalledPluginI
 
   const normalized = normalizePluginsConfig(params.config?.plugins);
   const installRecords =
-    params.installRecords ?? loadInstalledPluginIndexInstallRecordsSync({ env: params.env });
+    params.installRecords ??
+    loadInstalledPluginIndexInstallRecordsSync({
+      env: params.env,
+      ...(params.stateDir ? { stateDir: params.stateDir } : {}),
+    });
   const discovery =
     params.discovery ??
     discoverOpenClawPlugins({

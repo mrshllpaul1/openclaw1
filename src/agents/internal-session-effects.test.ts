@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { withTempDir } from "../test-helpers/temp-dir.js";
 import {
   prepareInternalSessionEffectsTranscript,
+  prepareInternalSessionEffectsTranscriptScope,
   removeInternalSessionEffectsTranscript,
 } from "./internal-session-effects.js";
 
@@ -67,6 +68,24 @@ describe("prepareInternalSessionEffectsTranscript", () => {
 
       expect(await fs.readFile(sessionFile, "utf8")).toBe("");
       expect((await fs.stat(sessionFile)).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  it("resolves a hidden SQLite transcript scope for an internal run", async () => {
+    await withTempDir({ prefix: "openclaw-internal-session-effects-" }, async (dir) => {
+      process.env.OPENCLAW_STATE_DIR = dir;
+
+      const scope = await prepareInternalSessionEffectsTranscriptScope({
+        agentId: "Ops",
+        runId: "run/with space",
+      });
+
+      expect(scope).toEqual({
+        agentId: "ops",
+        sessionId: "internal-agent-run:run_with_space",
+        sessionKey: "internal-agent-run:run_with_space",
+        transcriptFile: path.join(dir, "internal-agent-runs", "run_with_space.jsonl"),
+      });
     });
   });
 });

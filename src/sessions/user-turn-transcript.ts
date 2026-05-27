@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentMessage } from "../agents/agent-core-contract.js";
 import { appendSessionTranscriptMessage } from "../config/sessions/transcript-append.js";
 import { mimeTypeFromFilePath } from "../media/mime.js";
 import {
@@ -52,10 +52,10 @@ export type UserTurnBeforeMessageWrite = (params: {
 }) => AgentMessage | null;
 
 type AppendUserTurnTranscriptMessageParams = {
-  transcriptPath: string;
+  path?: string;
   input?: UserTurnInput;
   message?: PersistedUserTurnMessage;
-  sessionId?: string;
+  sessionId: string;
   agentId?: string;
   sessionKey?: string;
   cwd?: string;
@@ -86,8 +86,8 @@ type UserTurnTranscriptPersistenceTarget = Omit<
 >;
 
 type UserTurnTranscriptFileTarget = {
-  transcriptPath: string;
-  sessionId?: string;
+  path?: string;
+  sessionId: string;
   agentId?: string;
   sessionKey?: string;
   cwd?: string;
@@ -97,7 +97,8 @@ type UserTurnTranscriptFileTarget = {
 type UserTurnTranscriptTarget = UserTurnTranscriptPersistenceTarget | UserTurnTranscriptFileTarget;
 
 type UserTurnTranscriptPersistResult = {
-  sessionFile: string;
+  agentId: string;
+  sessionId: string;
   sessionEntry: UserTurnSessionEntry | undefined;
   messageId: string;
   message: PersistedUserTurnMessage;
@@ -377,28 +378,23 @@ function applyBeforeMessageWriteToUserTurn(
 
 export async function appendUserTurnTranscriptMessage(
   params: AppendUserTurnTranscriptMessageParams,
-): Promise<
-  | {
-      sessionFile: string;
-      messageId: string;
-      message: PersistedUserTurnMessage;
-    }
-  | undefined
-> {
+): Promise<UserTurnTranscriptPersistResult | undefined> {
   const resolvedMessage = resolvePersistedUserTurnMessage(params);
   if (!resolvedMessage) {
     return undefined;
   }
 
+  const agentId = params.agentId ?? "main";
   const appended = await appendSessionTranscriptMessage({
-    transcriptPath: params.transcriptPath,
-    ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+    agentId,
+    ...(params.path ? { path: params.path } : {}),
+    sessionId: params.sessionId,
     ...(params.cwd ? { cwd: params.cwd } : {}),
     ...(params.config ? { config: params.config } : {}),
     message: resolvedMessage,
     idempotencyLookup: "scan",
     prepareMessageAfterIdempotencyCheck: (message) =>
-      applyBeforeMessageWriteToUserTurn(message, params),
+      applyBeforeMessageWriteToUserTurn(message as PersistedUserTurnMessage, params),
   });
   if (!appended) {
     return undefined;
@@ -408,7 +404,8 @@ export async function appendUserTurnTranscriptMessage(
     case "inline":
       if (appended.appended) {
         emitSessionTranscriptUpdate({
-          sessionFile: params.transcriptPath,
+          agentId: params.agentId,
+          sessionId: params.sessionId,
           ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
           message: appended.message,
           messageId: appended.messageId,
@@ -420,9 +417,11 @@ export async function appendUserTurnTranscriptMessage(
   }
 
   return {
-    sessionFile: params.transcriptPath,
+    agentId,
+    sessionId: params.sessionId,
+    sessionEntry: undefined,
     messageId: appended.messageId,
-    message: appended.message,
+    message: appended.message as PersistedUserTurnMessage,
   };
 }
 
@@ -434,8 +433,8 @@ export async function persistUserTurnTranscript(
     return undefined;
   }
 
-  const { resolveSessionTranscriptFile } = await import("../config/sessions/transcript.js");
-  const { sessionFile, sessionEntry } = await resolveSessionTranscriptFile({
+  const { resolveSessionTranscriptTarget } = await import("../config/sessions/transcript.js");
+  const { agentId, sessionId, sessionEntry } = await resolveSessionTranscriptTarget({
     sessionId: params.sessionId,
     sessionKey: params.sessionKey,
     sessionEntry: params.sessionEntry,
@@ -446,10 +445,9 @@ export async function persistUserTurnTranscript(
   });
 
   const appended = await appendUserTurnTranscriptMessage({
-    transcriptPath: sessionFile,
+    agentId,
+    sessionId,
     message,
-    sessionId: params.sessionId,
-    agentId: params.agentId,
     sessionKey: params.sessionKey,
     ...(params.cwd ? { cwd: params.cwd } : {}),
     ...(params.config ? { config: params.config } : {}),
@@ -475,7 +473,7 @@ async function resolveUserTurnTranscriptTarget(
 function isUserTurnTranscriptFileTarget(
   target: UserTurnTranscriptTarget,
 ): target is UserTurnTranscriptFileTarget {
-  return "transcriptPath" in target;
+  return "sessionId" in target && !("sessionEntry" in target);
 }
 
 export function createUserTurnTranscriptRecorder(
@@ -584,7 +582,6 @@ export function createUserTurnTranscriptRecorder(
             appended
               ? {
                   ...appended,
-                  sessionEntry: undefined,
                 }
               : undefined,
           )

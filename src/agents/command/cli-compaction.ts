@@ -1,12 +1,11 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { AgentCompactionMode } from "../../config/types.agent-defaults.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { ensureContextEnginesInitialized as ensureContextEnginesInitializedImpl } from "../../context-engine/init.js";
 import { resolveContextEngine as resolveContextEngineImpl } from "../../context-engine/registry.js";
-import type { ContextEngine } from "../../context-engine/types.js";
+import type { ContextEngine, ContextEngineTranscriptScope } from "../../context-engine/types.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import type { AgentMessage } from "../agent-core-contract.js";
 import { resolveAgentHarnessPolicy } from "../harness/policy.js";
 import { ensureSelectedAgentHarnessPlugin as ensureSelectedAgentHarnessPluginImpl } from "../harness/runtime-plugin.js";
 import { maybeCompactAgentHarnessSession as maybeCompactAgentHarnessSessionImpl } from "../harness/selection.js";
@@ -26,9 +25,12 @@ import {
   resolveEffectiveCompactionMode,
 } from "../pi-settings.js";
 import type { SkillSnapshot } from "../skills.js";
-import { recordCliCompactionInStore as recordCliCompactionInStoreImpl } from "./session-store.js";
+import {
+  readTranscriptStateForSession as readTranscriptStateForSessionImpl,
+  type TranscriptState,
+} from "../transcript/transcript-state.js";
+import { recordCliCompactionInSessionEntry as recordCliCompactionInSessionEntryImpl } from "./session-entry-updates.js";
 
-type SessionManagerLike = ReturnType<typeof SessionManager.open>;
 type SettingsManagerLike = {
   getCompactionReserveTokens: () => number;
   getCompactionKeepRecentTokens: () => number;
@@ -41,7 +43,10 @@ type SettingsManagerLike = {
   setCompactionEnabled?: (enabled: boolean) => void;
 };
 type CliCompactionDeps = {
-  openSessionManager: (sessionFile: string) => SessionManagerLike;
+  readTranscriptStateForSession: (scope: {
+    agentId: string;
+    sessionId: string;
+  }) => Promise<TranscriptState>;
   ensureContextEnginesInitialized: () => void;
   resolveContextEngine: (cfg: OpenClawConfig) => Promise<ContextEngine>;
   createPreparedEmbeddedPiSettingsManager: (params: {
@@ -60,7 +65,7 @@ type CliCompactionDeps = {
   runContextEngineMaintenance: typeof runContextEngineMaintenanceImpl;
   ensureSelectedAgentHarnessPlugin: typeof ensureSelectedAgentHarnessPluginImpl;
   maybeCompactAgentHarnessSession: typeof maybeCompactAgentHarnessSessionImpl;
-  recordCliCompactionInStore: typeof recordCliCompactionInStoreImpl;
+  recordCliCompactionInSessionEntry: typeof recordCliCompactionInSessionEntryImpl;
 };
 
 type NativeHarnessCliCompactionOutcome = {
@@ -94,7 +99,7 @@ type CliCompactionRuntimeContextParams = {
 const log = createSubsystemLogger("agents/cli-compaction");
 
 const cliCompactionDeps: CliCompactionDeps = {
-  openSessionManager: (sessionFile: string) => SessionManager.open(sessionFile),
+  readTranscriptStateForSession: readTranscriptStateForSessionImpl,
   ensureContextEnginesInitialized: ensureContextEnginesInitializedImpl,
   resolveContextEngine: resolveContextEngineImpl,
   createPreparedEmbeddedPiSettingsManager: createPreparedEmbeddedPiSettingsManagerImpl,
@@ -104,7 +109,7 @@ const cliCompactionDeps: CliCompactionDeps = {
   runContextEngineMaintenance: runContextEngineMaintenanceImpl,
   ensureSelectedAgentHarnessPlugin: ensureSelectedAgentHarnessPluginImpl,
   maybeCompactAgentHarnessSession: maybeCompactAgentHarnessSessionImpl,
-  recordCliCompactionInStore: recordCliCompactionInStoreImpl,
+  recordCliCompactionInSessionEntry: recordCliCompactionInSessionEntryImpl,
 };
 
 export function setCliCompactionTestDeps(overrides: Partial<typeof cliCompactionDeps>): void {
@@ -113,7 +118,7 @@ export function setCliCompactionTestDeps(overrides: Partial<typeof cliCompaction
 
 export function resetCliCompactionTestDeps(): void {
   Object.assign(cliCompactionDeps, {
-    openSessionManager: (sessionFile: string) => SessionManager.open(sessionFile),
+    readTranscriptStateForSession: readTranscriptStateForSessionImpl,
     ensureContextEnginesInitialized: ensureContextEnginesInitializedImpl,
     resolveContextEngine: resolveContextEngineImpl,
     createPreparedEmbeddedPiSettingsManager: createPreparedEmbeddedPiSettingsManagerImpl,
@@ -123,7 +128,7 @@ export function resetCliCompactionTestDeps(): void {
     runContextEngineMaintenance: runContextEngineMaintenanceImpl,
     ensureSelectedAgentHarnessPlugin: ensureSelectedAgentHarnessPluginImpl,
     maybeCompactAgentHarnessSession: maybeCompactAgentHarnessSessionImpl,
-    recordCliCompactionInStore: recordCliCompactionInStoreImpl,
+    recordCliCompactionInSessionEntry: recordCliCompactionInSessionEntryImpl,
   });
 }
 
@@ -134,8 +139,8 @@ function resolvePositiveInteger(value: number | undefined): number | undefined {
   return Math.floor(value);
 }
 
-function getSessionBranchMessages(sessionManager: SessionManagerLike): AgentMessage[] {
-  return sessionManager
+function getSessionBranchMessages(transcriptState: TranscriptState): AgentMessage[] {
+  return transcriptState
     .getBranch()
     .flatMap((entry) =>
       entry.type === "message" && typeof entry.message === "object" && entry.message !== null
@@ -254,8 +259,7 @@ async function compactCliTranscript(params: {
   contextEngine: ContextEngine;
   sessionId: string;
   sessionKey: string;
-  sessionFile: string;
-  sessionManager: SessionManagerLike;
+  transcriptScope: ContextEngineTranscriptScope;
   cfg: OpenClawConfig;
   workspaceDir: string;
   agentDir: string;
@@ -296,7 +300,7 @@ async function compactCliTranscript(params: {
       {
         sessionId: params.sessionId,
         sessionKey: params.sessionKey,
-        sessionFile: params.sessionFile,
+        transcriptScope: params.transcriptScope,
         tokenBudget: params.contextTokenBudget,
         currentTokenCount: params.currentTokenCount,
         force: true,
@@ -330,9 +334,8 @@ async function compactCliTranscript(params: {
       contextEngine: params.contextEngine,
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
-      sessionFile: params.sessionFile,
+      transcriptScope: params.transcriptScope,
       reason: "compaction",
-      sessionManager: params.sessionManager,
       runtimeContext,
       config: params.cfg,
     });
@@ -351,7 +354,7 @@ async function compactNativeHarnessCliTranscript(params: {
   cfg: OpenClawConfig;
   sessionId: string;
   sessionKey: string;
-  sessionFile: string;
+  sessionFile?: string;
   sessionEntry: SessionEntry;
   workspaceDir: string;
   agentDir: string;
@@ -385,7 +388,7 @@ async function compactNativeHarnessCliTranscript(params: {
         cliCompactionDeps.maybeCompactAgentHarnessSession({
           sessionId: params.sessionId,
           sessionKey: params.sessionKey,
-          sessionFile: params.sessionFile,
+          ...(params.sessionFile ? { sessionFile: params.sessionFile } : {}),
           workspaceDir: params.workspaceDir,
           agentDir: params.agentDir,
           config: params.cfg,
@@ -463,7 +466,6 @@ export async function runCliTurnCompactionLifecycle(params: {
   sessionKey: string;
   sessionEntry: SessionEntry | undefined;
   sessionStore?: Record<string, SessionEntry>;
-  storePath?: string;
   sessionAgentId: string;
   workspaceDir: string;
   agentDir: string;
@@ -477,9 +479,8 @@ export async function runCliTurnCompactionLifecycle(params: {
   extraSystemPrompt?: string;
 }): Promise<SessionEntry | undefined> {
   const sessionEntry = params.sessionEntry;
-  const sessionFile = sessionEntry?.sessionFile;
   const contextTokenBudget = resolvePositiveInteger(sessionEntry?.contextTokens);
-  if (!sessionFile || !contextTokenBudget) {
+  if (!sessionEntry?.sessionId || !contextTokenBudget) {
     return sessionEntry;
   }
   if (
@@ -493,8 +494,7 @@ export async function runCliTurnCompactionLifecycle(params: {
     })
   ) {
     // Codex CLI/app-server runtimes own their automatic transcript compaction.
-    // Avoid resurrecting OpenClaw's paternalistic budget fallback here; explicit
-    // /compact or plugin compaction still forwards through the harness path.
+    // Explicit /compact or plugin compaction still forwards through the harness path.
     log.debug("skipping OpenClaw CLI compaction for Codex runtime session", {
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
@@ -503,8 +503,14 @@ export async function runCliTurnCompactionLifecycle(params: {
     });
     return sessionEntry;
   }
-
-  const sessionManager = cliCompactionDeps.openSessionManager(sessionFile);
+  const transcriptScope = {
+    agentId: params.sessionAgentId,
+    sessionId: sessionEntry.sessionId,
+  };
+  const transcriptState = await cliCompactionDeps.readTranscriptStateForSession({
+    agentId: params.sessionAgentId,
+    sessionId: sessionEntry.sessionId,
+  });
   const settingsManager = await cliCompactionDeps.createPreparedEmbeddedPiSettingsManager({
     cwd: params.workspaceDir,
     agentDir: params.agentDir,
@@ -513,7 +519,7 @@ export async function runCliTurnCompactionLifecycle(params: {
   });
 
   const preemptiveCompaction = cliCompactionDeps.shouldPreemptivelyCompactBeforePrompt({
-    messages: getSessionBranchMessages(sessionManager),
+    messages: getSessionBranchMessages(transcriptState),
     prompt: "",
     contextTokenBudget,
     reserveTokens: settingsManager.getCompactionReserveTokens(),
@@ -523,7 +529,7 @@ export async function runCliTurnCompactionLifecycle(params: {
       agentId: params.sessionAgentId,
     }),
   });
-  const tokenSnapshot = resolveSessionTokenSnapshot(params.sessionEntry);
+  const tokenSnapshot = resolveSessionTokenSnapshot(sessionEntry);
   const currentTokenCount = Math.max(
     preemptiveCompaction.estimatedPromptTokens,
     tokenSnapshot ?? 0,
@@ -532,7 +538,7 @@ export async function runCliTurnCompactionLifecycle(params: {
     !preemptiveCompaction.shouldCompact &&
     currentTokenCount <= preemptiveCompaction.promptBudgetBeforeReserve
   ) {
-    return params.sessionEntry;
+    return sessionEntry;
   }
 
   let compacted = false;
@@ -553,7 +559,7 @@ export async function runCliTurnCompactionLifecycle(params: {
     });
   };
 
-  if (isNativeHarnessCompactionSession(params.sessionEntry, params.provider)) {
+  if (isNativeHarnessCompactionSession(sessionEntry, params.provider)) {
     cliCompactionDeps.ensureContextEnginesInitialized();
     resolvedContextEngine = await cliCompactionDeps.resolveContextEngine(params.cfg);
     await applyAutoCompactionGuard(resolvedContextEngine);
@@ -561,8 +567,8 @@ export async function runCliTurnCompactionLifecycle(params: {
       cfg: params.cfg,
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
-      sessionFile,
-      sessionEntry: params.sessionEntry,
+      sessionFile: sessionEntry.sessionFile,
+      sessionEntry,
       workspaceDir: params.workspaceDir,
       agentDir: params.agentDir,
       provider: params.provider,
@@ -604,8 +610,7 @@ export async function runCliTurnCompactionLifecycle(params: {
       contextEngine,
       sessionId: params.sessionId,
       sessionKey: params.sessionKey,
-      sessionFile,
-      sessionManager,
+      transcriptScope,
       cfg: params.cfg,
       workspaceDir: params.workspaceDir,
       agentDir: params.agentDir,
@@ -631,19 +636,17 @@ export async function runCliTurnCompactionLifecycle(params: {
     }
   }
 
-  if (!compacted || !params.sessionStore || !params.storePath) {
-    return params.sessionEntry;
+  if (!compacted || !params.sessionStore) {
+    return sessionEntry;
   }
 
   return (
-    (await cliCompactionDeps.recordCliCompactionInStore({
+    (await cliCompactionDeps.recordCliCompactionInSessionEntry({
       provider: params.provider,
       sessionKey: params.sessionKey,
       sessionStore: params.sessionStore,
-      storePath: params.storePath,
       tokensAfter: nativeCompactionResult?.result?.tokensAfter,
       newSessionId: nativeCompactionResult?.result?.sessionId,
-      newSessionFile: nativeCompactionResult?.result?.sessionFile,
-    })) ?? params.sessionEntry
+    })) ?? sessionEntry
   );
 }

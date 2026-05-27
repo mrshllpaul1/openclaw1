@@ -1,8 +1,8 @@
-import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { writeStoredModelsConfigRaw } from "../agents/models-config-store.js";
 import type { OpenClawConfig } from "../config/config.js";
 import {
   resetGatewayModelPricingCacheForTest,
@@ -141,7 +141,7 @@ describe("usage-format", () => {
     ).toBeUndefined();
   });
 
-  it("prefers models.json pricing over openclaw config and cached pricing", async () => {
+  it("prefers stored model catalog pricing over openclaw config and cached pricing", async () => {
     const config = {
       models: {
         providers: {
@@ -157,25 +157,20 @@ describe("usage-format", () => {
       },
     } as unknown as OpenClawConfig;
 
-    await fs.writeFile(
-      path.join(agentDir, "models.json"),
-      JSON.stringify(
-        {
-          providers: {
-            "demo-preferred": {
-              models: [
-                {
-                  id: "demo-model",
-                  cost: { input: 10, output: 11, cacheRead: 12, cacheWrite: 13 },
-                },
-              ],
-            },
+    writeStoredModelsConfigRaw(
+      agentDir,
+      `${JSON.stringify({
+        providers: {
+          "demo-preferred": {
+            models: [
+              {
+                id: "demo-model",
+                cost: { input: 10, output: 11, cacheRead: 12, cacheWrite: 13 },
+              },
+            ],
           },
         },
-        null,
-        2,
-      ),
-      "utf8",
+      })}\n`,
     );
 
     setGatewayModelPricingForTest([
@@ -200,7 +195,7 @@ describe("usage-format", () => {
     });
   });
 
-  it("falls back to openclaw config pricing when models.json is absent", () => {
+  it("falls back to openclaw config pricing when stored model catalog pricing is absent", () => {
     const config = {
       models: {
         providers: {
@@ -521,9 +516,9 @@ describe("usage-format", () => {
       })?.input,
     ).toBe(9);
 
-    await fs.writeFile(
-      path.join(agentDir, "models.json"),
-      JSON.stringify({
+    writeStoredModelsConfigRaw(
+      agentDir,
+      `${JSON.stringify({
         providers: {
           "demo-metadata-json": {
             models: [
@@ -535,8 +530,7 @@ describe("usage-format", () => {
             ],
           },
         },
-      }),
-      "utf8",
+      })}\n`,
     );
 
     expect(
@@ -576,7 +570,7 @@ describe("usage-format", () => {
     ).toBe(9);
   });
 
-  it("retries models.json after an initial missing read", async () => {
+  it("retries stored model catalog after an initial missing read", async () => {
     expect(
       resolveModelCostConfig({
         provider: "demo-late",
@@ -584,9 +578,9 @@ describe("usage-format", () => {
       }),
     ).toBeUndefined();
 
-    await fs.writeFile(
-      path.join(agentDir, "models.json"),
-      JSON.stringify({
+    writeStoredModelsConfigRaw(
+      agentDir,
+      `${JSON.stringify({
         providers: {
           "demo-late": {
             models: [
@@ -597,8 +591,7 @@ describe("usage-format", () => {
             ],
           },
         },
-      }),
-      "utf8",
+      })}\n`,
     );
 
     expect(
@@ -609,12 +602,12 @@ describe("usage-format", () => {
     ).toBe(1);
   });
 
-  it("does not poll models.json stats after the process-local cost index is loaded", async () => {
-    await fs.writeFile(
-      path.join(agentDir, "models.json"),
-      JSON.stringify({
+  it("reloads stored model catalog pricing when the stored timestamp changes", async () => {
+    writeStoredModelsConfigRaw(
+      agentDir,
+      `${JSON.stringify({
         providers: {
-          "demo-stat": {
+          "demo-reload": {
             models: [
               {
                 id: "demo-model",
@@ -623,31 +616,40 @@ describe("usage-format", () => {
             ],
           },
         },
-      }),
-      "utf8",
+      })}\n`,
+      { now: () => 1000 },
     );
 
     expect(
       resolveModelCostConfig({
-        provider: "demo-stat",
+        provider: "demo-reload",
         model: "demo-model",
       })?.input,
     ).toBe(1);
 
-    const statSpy = vi.spyOn(nodeFs, "statSync");
-    try {
-      for (let i = 0; i < 20; i += 1) {
-        expect(
-          resolveModelCostConfig({
-            provider: "demo-stat",
-            model: "demo-model",
-          })?.input,
-        ).toBe(1);
-      }
-      expect(statSpy).not.toHaveBeenCalled();
-    } finally {
-      statSpy.mockRestore();
-    }
+    writeStoredModelsConfigRaw(
+      agentDir,
+      `${JSON.stringify({
+        providers: {
+          "demo-reload": {
+            models: [
+              {
+                id: "demo-model",
+                cost: { input: 9, output: 8, cacheRead: 7, cacheWrite: 6 },
+              },
+            ],
+          },
+        },
+      })}\n`,
+      { now: () => 2000 },
+    );
+
+    expect(
+      resolveModelCostConfig({
+        provider: "demo-reload",
+        model: "demo-model",
+      })?.input,
+    ).toBe(9);
   });
 
   // -----------------------------------------------------------------------
@@ -841,48 +843,43 @@ describe("usage-format", () => {
     expect(total).toBeCloseTo(0.00225, 8);
   });
 
-  it("normalizes open-ended range from models.json ([start] and [start, -1])", async () => {
-    await fs.writeFile(
-      path.join(agentDir, "models.json"),
-      JSON.stringify(
-        {
-          providers: {
-            volcengine: {
-              models: [
-                {
-                  id: "doubao-open-ended",
-                  cost: {
-                    input: 0.46,
-                    output: 2.3,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                    tieredPricing: [
-                      { input: 0.46, output: 2.3, cacheRead: 0, cacheWrite: 0, range: [0, 32000] },
-                      { input: 0.7, output: 3.5, cacheRead: 0, cacheWrite: 0, range: [32000] },
-                    ],
-                  },
+  it("normalizes open-ended range from stored model catalog ([start] and [start, -1])", async () => {
+    writeStoredModelsConfigRaw(
+      agentDir,
+      `${JSON.stringify({
+        providers: {
+          volcengine: {
+            models: [
+              {
+                id: "doubao-open-ended",
+                cost: {
+                  input: 0.46,
+                  output: 2.3,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  tieredPricing: [
+                    { input: 0.46, output: 2.3, cacheRead: 0, cacheWrite: 0, range: [0, 32000] },
+                    { input: 0.7, output: 3.5, cacheRead: 0, cacheWrite: 0, range: [32000] },
+                  ],
                 },
-                {
-                  id: "doubao-neg-one",
-                  cost: {
-                    input: 0.46,
-                    output: 2.3,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                    tieredPricing: [
-                      { input: 0.46, output: 2.3, cacheRead: 0, cacheWrite: 0, range: [0, 32000] },
-                      { input: 0.7, output: 3.5, cacheRead: 0, cacheWrite: 0, range: [32000, -1] },
-                    ],
-                  },
+              },
+              {
+                id: "doubao-neg-one",
+                cost: {
+                  input: 0.46,
+                  output: 2.3,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  tieredPricing: [
+                    { input: 0.46, output: 2.3, cacheRead: 0, cacheWrite: 0, range: [0, 32000] },
+                    { input: 0.7, output: 3.5, cacheRead: 0, cacheWrite: 0, range: [32000, -1] },
+                  ],
                 },
-              ],
-            },
+              },
+            ],
           },
         },
-        null,
-        2,
-      ),
-      "utf8",
+      })}\n`,
     );
 
     // [32000] should be normalized to [32000, Infinity]
@@ -904,48 +901,46 @@ describe("usage-format", () => {
     expect(tiers2[1].range).toEqual([32000, Infinity]);
   });
 
-  it("resolves tiered pricing from models.json", async () => {
-    await fs.writeFile(
-      path.join(agentDir, "models.json"),
-      JSON.stringify(
-        {
-          providers: {
-            volcengine: {
-              models: [
-                {
-                  id: "doubao-seed-2-0-pro",
-                  cost: {
-                    input: 0.46,
-                    output: 2.3,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                    tieredPricing: [
-                      { input: 0.46, output: 2.3, cacheRead: 0, cacheWrite: 0, range: [0, 32000] },
-                      {
-                        input: 0.7,
-                        output: 3.5,
-                        cacheRead: 0,
-                        cacheWrite: 0,
-                        range: [32000, 128000],
-                      },
-                    ],
-                  },
+  it("resolves tiered pricing from stored model catalog", async () => {
+    writeStoredModelsConfigRaw(
+      agentDir,
+      `${JSON.stringify({
+        providers: {
+          volcengine: {
+            models: [
+              {
+                id: "doubao-seed-2-0-pro",
+                cost: {
+                  input: 0.46,
+                  output: 2.3,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  tieredPricing: [
+                    { input: 0.46, output: 2.3, cacheRead: 0, cacheWrite: 0, range: [0, 32000] },
+                    {
+                      input: 0.7,
+                      output: 3.5,
+                      cacheRead: 0,
+                      cacheWrite: 0,
+                      range: [32000, 128000],
+                    },
+                  ],
                 },
-              ],
-            },
+              },
+            ],
           },
         },
-        null,
-        2,
-      ),
-      "utf8",
+      })}\n`,
     );
 
     const cost = resolveModelCostConfig({
       provider: "volcengine",
       model: "doubao-seed-2-0-pro",
     });
-    const tiers = requireTieredPricing(requireCostConfig(cost, "models.json"), "models.json");
+    const tiers = requireTieredPricing(
+      requireCostConfig(cost, "stored model catalog"),
+      "stored model catalog",
+    );
 
     expect(tiers).toHaveLength(2);
     expect(tiers[0].range).toEqual([0, 32000]);

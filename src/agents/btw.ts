@@ -16,7 +16,7 @@ import { prepareProviderRuntimeAuth } from "../plugins/provider-runtime.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import { resolveAgentWorkspaceDir, resolveSessionAgentId } from "./agent-scope.js";
 import { resolveSessionAuthProfileOverride } from "./auth-profiles/session-override.js";
-import { readBtwTranscriptMessages, resolveBtwSessionTranscriptPath } from "./btw-transcript.js";
+import { readBtwTranscriptMessages } from "./btw-transcript.js";
 import { resolveAvailableAgentHarnessPolicy, selectAgentHarness } from "./harness/selection.js";
 import {
   resolveImageSanitizationLimits,
@@ -263,7 +263,6 @@ async function resolveRuntimeModel(params: {
     sessionEntry: params.sessionEntry,
     sessionStore: params.sessionStore,
     sessionKey: params.sessionKey,
-    storePath: params.storePath,
     isNewSession: params.isNewSession,
   });
   return {
@@ -302,16 +301,6 @@ export async function runBtwSideQuestion(
     throw new Error("No active session context.");
   }
 
-  const sessionFile = resolveBtwSessionTranscriptPath({
-    sessionId,
-    sessionEntry: params.sessionEntry,
-    sessionKey: params.sessionKey,
-    storePath: params.storePath,
-  });
-  if (!sessionFile) {
-    throw new Error("No active session transcript.");
-  }
-
   const sessionAgentId = resolveSessionAgentId({
     sessionKey: params.sessionKey,
     config: params.cfg,
@@ -344,7 +333,6 @@ export async function runBtwSideQuestion(
       model: model.id,
       runtimeModel: model,
       sessionId,
-      sessionFile,
       agentId: sessionAgentId,
       workspaceDir,
       authProfileId,
@@ -372,7 +360,7 @@ export async function runBtwSideQuestion(
   if (messages.length === 0) {
     messages = await toSimpleContextMessages({
       messages: await readBtwTranscriptMessages({
-        sessionFile,
+        agentId: sessionAgentId,
         sessionId,
         snapshotLeafId: activeRunSnapshot?.transcriptLeafId,
       }),

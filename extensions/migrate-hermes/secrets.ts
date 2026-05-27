@@ -1,4 +1,7 @@
-import { loadAuthProfileStoreWithoutExternalProfiles } from "openclaw/plugin-sdk/agent-runtime";
+import {
+  loadAuthProfileStoreWithoutExternalProfiles,
+  resolveAuthProfileStoreLocationForDisplay,
+} from "openclaw/plugin-sdk/agent-runtime";
 import type { MigrationItem, MigrationProviderContext } from "openclaw/plugin-sdk/plugin-entry";
 import { updateAuthProfileStoreWithLock } from "openclaw/plugin-sdk/provider-auth";
 import {
@@ -128,6 +131,10 @@ type SecretCandidate = {
   sourceProvider?: string;
   secretField?: string;
 };
+
+function buildStateEnv(ctx: MigrationProviderContext): NodeJS.ProcessEnv {
+  return { ...process.env, OPENCLAW_STATE_DIR: ctx.stateDir };
+}
 
 function secretAuthProfileConfig(details: {
   provider: string;
@@ -267,7 +274,10 @@ export async function buildSecretItems(params: {
   targets: PlannedTargets;
 }): Promise<MigrationItem[]> {
   const env = parseEnv(await readText(params.source.envPath));
-  const store = loadAuthProfileStoreWithoutExternalProfiles(params.targets.agentDir);
+  const stateEnv = buildStateEnv(params.ctx);
+  const store = loadAuthProfileStoreWithoutExternalProfiles(params.targets.agentDir, {
+    env: stateEnv,
+  });
   const seenProfiles = new Set<string>();
   const items: MigrationItem[] = [];
   const candidates = [
@@ -289,7 +299,10 @@ export async function buildSecretItems(params: {
       createHermesSecretItem({
         id: candidate.id,
         source: candidate.source,
-        target: `${params.targets.agentDir}/auth-profiles.json#${candidate.profileId}`,
+        target: `${resolveAuthProfileStoreLocationForDisplay(
+          params.targets.agentDir,
+          stateEnv,
+        )}/${candidate.profileId}`,
         includeSecrets: params.ctx.includeSecrets,
         existsAlready: (existsAlready && !params.ctx.overwrite) || configConflict,
         details: {
@@ -332,6 +345,7 @@ export async function applySecretItem(
   let wrote = false;
   const store = await updateAuthProfileStoreWithLock({
     agentDir: targets.agentDir,
+    env: buildStateEnv(ctx),
     updater: (freshStore) => {
       if (!ctx.overwrite && freshStore.profiles[details.profileId]) {
         conflicted = true;

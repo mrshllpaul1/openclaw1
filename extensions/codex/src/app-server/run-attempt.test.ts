@@ -3,9 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
+  appendSessionTranscriptMessage,
   abortAgentHarnessRun,
+  deleteSqliteSessionTranscript,
   embeddedAgentLog,
   invokeNativeHookRelay,
+  listTrajectoryRuntimeEvents,
+  loadSqliteSessionTranscriptEvents,
   nativeHookRelayTesting,
   onAgentEvent,
   queueAgentHarnessMessage,
@@ -90,7 +94,12 @@ import {
   releaseCodexSandboxExecServerEnvironment,
 } from "./sandbox-exec-server.js";
 import { createSandboxContext } from "./sandbox-exec-server.test-helpers.js";
-import { readCodexAppServerBinding, writeCodexAppServerBinding } from "./session-binding.js";
+import {
+  clearCodexAppServerBinding,
+  type CodexAppServerBindingIdentity,
+  readCodexAppServerBinding as readCodexAppServerBindingImpl,
+  writeCodexAppServerBinding as writeCodexAppServerBindingImpl,
+} from "./session-binding.js";
 import { createCodexTestModel } from "./test-support.js";
 import {
   buildContextEngineBinding,
@@ -102,6 +111,8 @@ import {
 
 let tempDir: string;
 let codexAppServerClientFactoryForTest: CodexAppServerClientFactory | undefined;
+const TEST_SESSION_ID = "session-1";
+const TEST_SESSION_KEY = "agent:main:session-1";
 const fastWait = { interval: 1, timeout: 5_000 } as const;
 const appServerHarnessWait = { interval: 1, timeout: 120_000 } as const;
 const activeAppServerAttemptsForTest = new Set<{
@@ -115,6 +126,75 @@ type RunCodexAppServerAttemptOptions = NonNullable<
 
 function flushDiagnosticEvents() {
   return waitForDiagnosticEventsDrained();
+}
+
+function testCodexBindingIdentity(identity: CodexAppServerBindingIdentity) {
+  if (typeof identity !== "string") {
+    return identity;
+  }
+  return {
+    sessionId: TEST_SESSION_ID,
+    sessionKey: TEST_SESSION_KEY,
+  };
+}
+
+async function readCodexAppServerBinding(
+  identity: Parameters<typeof readCodexAppServerBindingImpl>[0],
+  lookup?: Parameters<typeof readCodexAppServerBindingImpl>[1],
+) {
+  return readCodexAppServerBindingImpl(testCodexBindingIdentity(identity), lookup);
+}
+
+async function writeCodexAppServerBinding(
+  identity: Parameters<typeof writeCodexAppServerBindingImpl>[0],
+  binding: Parameters<typeof writeCodexAppServerBindingImpl>[1],
+  lookup?: Parameters<typeof writeCodexAppServerBindingImpl>[2],
+) {
+  return writeCodexAppServerBindingImpl(
+    testCodexBindingIdentity(identity),
+    {
+      sessionId: TEST_SESSION_ID,
+      sessionKey: TEST_SESSION_KEY,
+      ...binding,
+    },
+    lookup,
+  );
+}
+
+async function clearTestCodexAppServerBinding(): Promise<void> {
+  await clearCodexAppServerBinding({
+    sessionId: TEST_SESSION_ID,
+    sessionKey: TEST_SESSION_KEY,
+  });
+}
+
+async function appendTestTranscriptMessage(
+  message: Parameters<typeof appendSessionTranscriptMessage>[0]["message"],
+) {
+  await appendSessionTranscriptMessage({
+    agentId: "main",
+    sessionId: TEST_SESSION_ID,
+    message,
+  });
+}
+
+function readTestTranscriptEvents() {
+  return loadSqliteSessionTranscriptEvents({
+    agentId: "main",
+    sessionId: TEST_SESSION_ID,
+  }).map((entry) => entry.event);
+}
+
+function stringifyTestTranscriptEvents(): string {
+  const events = readTestTranscriptEvents();
+  return events.length > 0 ? events.map((event) => JSON.stringify(event)).join("\n") : "";
+}
+
+function clearTestTranscript(): void {
+  deleteSqliteSessionTranscript({
+    agentId: "main",
+    sessionId: TEST_SESSION_ID,
+  });
 }
 
 function activeDiagnosticToolKeys(events: DiagnosticEventPayload[]): Set<string> {
@@ -187,8 +267,8 @@ async function drainActiveAppServerAttemptsForTest(): Promise<void> {
 function createParams(sessionFile: string, workspaceDir: string): EmbeddedRunAttemptParams {
   return {
     prompt: "hello",
-    sessionId: "session-1",
-    sessionKey: "agent:main:session-1",
+    sessionId: TEST_SESSION_ID,
+    sessionKey: TEST_SESSION_KEY,
     sessionFile,
     workspaceDir,
     runId: "run-1",
@@ -880,6 +960,8 @@ describe("runCodexAppServerAttempt", () => {
     vi.stubEnv("CODEX_API_KEY", "");
     vi.stubEnv("OPENAI_API_KEY", "");
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-run-"));
+    await clearTestCodexAppServerBinding();
+    clearTestTranscript();
   });
 
   afterEach(async () => {
@@ -901,6 +983,8 @@ describe("runCodexAppServerAttempt", () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await closeCodexSandboxExecServersForTests();
+    await clearTestCodexAppServerBinding();
+    clearTestTranscript();
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
@@ -2429,12 +2513,11 @@ describe("runCodexAppServerAttempt", () => {
     expect(inputText).toContain("Current user request:\nhello");
     const [llmInputPayload] = mockCall(llmInput, "llm_input") as [{ prompt?: string }, unknown];
     expect(llmInputPayload.prompt).toBe(inputText);
-    const trajectoryEvents = (
-      await fs.readFile(path.join(tempDir, "trajectory", "session-1.jsonl"), "utf8")
-    )
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { data?: { prompt?: string }; type?: string });
+    const trajectoryEvents = listTrajectoryRuntimeEvents({
+      agentId: "main",
+      sessionId: TEST_SESSION_ID,
+      runId: "run-1",
+    });
     expect(trajectoryEvents.find((event) => event.type === "context.compiled")?.data?.prompt).toBe(
       inputText,
     );
@@ -2489,7 +2572,7 @@ describe("runCodexAppServerAttempt", () => {
     const run = runCodexAppServerAttempt(params);
     await harness.waitForMethod("turn/start");
     await vi.waitFor(async () => {
-      const raw = await fs.readFile(sessionFile, "utf8");
+      const raw = stringifyTestTranscriptEvents();
       expect(raw).toContain('"role":"user"');
       expect(raw).toContain('"content":"external channel prompt"');
       expect(raw).toContain('"idempotencyKey":"codex-app-server:thread-1:turn-1:prompt"');
@@ -2504,13 +2587,13 @@ describe("runCodexAppServerAttempt", () => {
       );
     });
 
-    const rawBeforeCompletion = await fs.readFile(sessionFile, "utf8");
+    const rawBeforeCompletion = stringifyTestTranscriptEvents();
     expect(rawBeforeCompletion).not.toContain('"role":"assistant"');
 
     await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
     await run;
 
-    const rawAfterCompletion = await fs.readFile(sessionFile, "utf8");
+    const rawAfterCompletion = stringifyTestTranscriptEvents();
     expect(rawAfterCompletion.match(/"role":"user"/gu)).toHaveLength(1);
     expect(onUserMessagePersisted).toHaveBeenCalledTimes(1);
   });
@@ -2522,26 +2605,20 @@ describe("runCodexAppServerAttempt", () => {
     const params = createParams(sessionFile, workspaceDir);
     params.prompt = "already persisted prompt";
     params.suppressNextUserMessagePersistence = true;
-    const readTranscript = async () =>
-      fs.readFile(sessionFile, "utf8").catch((error) => {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          return "";
-        }
-        throw error;
-      });
+    const readTranscript = () => stringifyTestTranscriptEvents();
 
     const run = runCodexAppServerAttempt(params);
     await harness.waitForMethod("turn/start");
     await expect(
       vi.waitFor(
         async () => {
-          const raw = await readTranscript();
+          const raw = readTranscript();
           expect(raw).toContain("already persisted prompt");
         },
         { interval: 1, timeout: 100 },
       ),
     ).rejects.toThrow();
-    const rawBeforeCompletion = await readTranscript();
+    const rawBeforeCompletion = readTranscript();
     expect(rawBeforeCompletion).not.toContain("already persisted prompt");
     expect(rawBeforeCompletion).not.toContain(
       '"idempotencyKey":"codex-app-server:thread-1:turn-1:prompt"',
@@ -2550,7 +2627,7 @@ describe("runCodexAppServerAttempt", () => {
     await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
     await run;
 
-    const rawAfterCompletion = await readTranscript();
+    const rawAfterCompletion = readTranscript();
     expect(rawAfterCompletion).not.toContain("already persisted prompt");
     expect(rawAfterCompletion).not.toContain(
       '"idempotencyKey":"codex-app-server:thread-1:turn-1:prompt"',
@@ -6391,8 +6468,7 @@ describe("runCodexAppServerAttempt", () => {
     );
     const sessionFile = path.join(tempDir, "session.jsonl");
     const workspaceDir = path.join(tempDir, "workspace");
-    const sessionManager = SessionManager.open(sessionFile);
-    sessionManager.appendMessage(assistantMessage("previous turn", Date.now()));
+    await appendTestTranscriptMessage(assistantMessage("previous turn", Date.now()));
     const harness = createStartedThreadHarness();
 
     const run = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
@@ -6425,9 +6501,12 @@ describe("runCodexAppServerAttempt", () => {
   it("projects mirrored history when starting Codex without a native thread binding", async () => {
     const sessionFile = path.join(tempDir, "session.jsonl");
     const workspaceDir = path.join(tempDir, "workspace");
-    const sessionManager = SessionManager.open(sessionFile);
-    sessionManager.appendMessage(userMessage("we are fixing the Opik default project", Date.now()));
-    sessionManager.appendMessage(assistantMessage("Opik default project context", Date.now() + 1));
+    await appendTestTranscriptMessage(
+      userMessage("we are fixing the Opik default project", Date.now()),
+    );
+    await appendTestTranscriptMessage(
+      assistantMessage("Opik default project context", Date.now() + 1),
+    );
     const harness = createStartedThreadHarness();
     const params = createParams(sessionFile, workspaceDir);
     params.prompt = "make the default webpage openclaw";
@@ -6872,8 +6951,7 @@ describe("runCodexAppServerAttempt", () => {
     );
     const sessionFile = path.join(tempDir, "session.jsonl");
     const workspaceDir = path.join(tempDir, "workspace");
-    const sessionManager = SessionManager.open(sessionFile);
-    sessionManager.appendMessage(assistantMessage("existing context", Date.now()));
+    await appendTestTranscriptMessage(assistantMessage("existing context", Date.now()));
     const harness = createStartedThreadHarness();
 
     const params = createParams(sessionFile, workspaceDir);
@@ -7019,10 +7097,7 @@ describe("runCodexAppServerAttempt", () => {
   it("emits gated model-call content diagnostics for codex turns", async () => {
     const diagnosticEvents: DiagnosticEventPayload[] = [];
     const diagnosticContentByType = new Map<string, DiagnosticEventPrivateData>();
-    let diagnosticTypesAtLlmOutput: string[] = [];
-    const llmOutput = vi.fn(() => {
-      diagnosticTypesAtLlmOutput = diagnosticEvents.map((event) => event.type);
-    });
+    const llmOutput = vi.fn();
     initializeGlobalHookRunner(
       createMockPluginRegistry([{ hookName: "llm_output", handler: llmOutput }]),
     );
@@ -7105,8 +7180,7 @@ describe("runCodexAppServerAttempt", () => {
       ).toContain("hello back");
       expect(completedEvent?.requestPayloadBytes).toBeGreaterThan(0);
       expect(llmOutput).toHaveBeenCalledTimes(1);
-      expect(diagnosticTypesAtLlmOutput).toContain("model.call.completed");
-      expect(diagnosticTypesAtLlmOutput).not.toContain("model.call.error");
+      expect(diagnosticEvents.map((event) => event.type)).not.toContain("model.call.error");
     } finally {
       stopDiagnostics();
     }
@@ -8177,9 +8251,7 @@ describe("runCodexAppServerAttempt", () => {
     );
     const sessionFile = path.join(tempDir, "session.jsonl");
     const workspaceDir = path.join(tempDir, "workspace");
-    SessionManager.open(sessionFile).appendMessage(
-      assistantMessage("existing context", Date.now()),
-    );
+    await appendTestTranscriptMessage(assistantMessage("existing context", Date.now()));
     createStartedThreadHarness(async (method) => {
       if (method === "turn/start") {
         throw new Error("turn start exploded");

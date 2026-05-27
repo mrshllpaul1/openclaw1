@@ -1,26 +1,17 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { TextContent } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
 import { normalizeLowercaseStringOrEmpty } from "../../shared/string-coerce.js";
+import type { AgentMessage } from "../agent-core-contract.js";
 import { resolveAgentContextLimits } from "../agent-scope.js";
-import {
-  acquireSessionWriteLock,
-  type SessionWriteLockAcquireTimeoutConfig,
-  resolveSessionWriteLockOptions,
-} from "../session-write-lock.js";
+import type { SessionManager } from "../transcript/session-transcript-contract.js";
+import { readTranscriptStateForSession } from "../transcript/transcript-state.js";
 import { formatContextLimitTruncationNotice } from "./context-truncation-notice.js";
 import { log } from "./logger.js";
 import {
-  persistTranscriptStateMutation,
-  readTranscriptFileState,
-  type TranscriptFileState,
-} from "./transcript-file-state.js";
-import {
+  rewriteTranscriptEntriesInSqliteTranscript,
   rewriteTranscriptEntriesInSessionManager,
-  rewriteTranscriptEntriesInState,
 } from "./transcript-rewrite.js";
 
 /**
@@ -679,9 +670,9 @@ function truncateOversizedToolResultsInExistingSessionManager(params: {
     sessionManager,
     replacements: plan.replacements,
   });
-  if (rewriteResult.changed && params.sessionFile) {
+  if (rewriteResult.changed && params.sessionId) {
     emitSessionTranscriptUpdate({
-      sessionFile: params.sessionFile,
+      sessionId: params.sessionId,
       sessionKey: params.sessionKey,
     });
   }
@@ -700,24 +691,48 @@ function truncateOversizedToolResultsInExistingSessionManager(params: {
   };
 }
 
-async function truncateOversizedToolResultsInTranscriptState(params: {
-  state: TranscriptFileState;
-  sessionFile: string;
+async function readTranscriptMessages(params: {
+  agentId: string;
+  path?: string;
+  sessionId: string;
+}): Promise<AgentMessage[]> {
+  const state = await readTranscriptStateForSession(params);
+  return state
+    .getBranch()
+    .filter(
+      (entry): entry is Extract<ReturnType<typeof state.getBranch>[number], { type: "message" }> =>
+        entry.type === "message" && Boolean(entry.message),
+    )
+    .map((entry) => entry.message);
+}
+
+async function truncateOversizedToolResultsInSqliteTranscript(params: {
+  agentId: string;
+  path?: string;
+  sessionId: string;
   contextWindowTokens: number;
+  config?: OpenClawConfig;
   maxCharsOverride?: number;
-  sessionId?: string;
   sessionKey?: string;
-  config?: SessionWriteLockAcquireTimeoutConfig;
-}): Promise<{ truncated: boolean; truncatedCount: number; reason?: string }> {
-  const { state, contextWindowTokens } = params;
+}): Promise<{
+  truncated: boolean;
+  truncatedCount: number;
+  reason?: string;
+  messages?: AgentMessage[];
+}> {
   const maxChars = Math.max(
     1,
-    params.maxCharsOverride ?? calculateMaxToolResultChars(contextWindowTokens),
+    params.maxCharsOverride ?? calculateMaxToolResultChars(params.contextWindowTokens),
   );
   const aggregateBudgetChars = calculateRecoveryAggregateToolResultChars(
-    contextWindowTokens,
+    params.contextWindowTokens,
     maxChars,
   );
+  const state = await readTranscriptStateForSession({
+    agentId: params.agentId,
+    ...(params.path ? { path: params.path } : {}),
+    sessionId: params.sessionId,
+  });
   const branch = state.getBranch() as ToolResultBranchEntry[];
 
   if (branch.length === 0) {
@@ -737,33 +752,35 @@ async function truncateOversizedToolResultsInTranscriptState(params: {
       reason: "no oversized or aggregate tool results",
     };
   }
-  const rewriteResult = rewriteTranscriptEntriesInState({
-    state,
-    replacements: plan.replacements,
+
+  const rewriteResult = await rewriteTranscriptEntriesInSqliteTranscript({
+    agentId: params.agentId,
+    ...(params.path ? { path: params.path } : {}),
+    sessionId: params.sessionId,
+    sessionKey: params.sessionKey,
+    request: { replacements: plan.replacements },
   });
-  if (rewriteResult.changed) {
-    await persistTranscriptStateMutation({
-      sessionFile: params.sessionFile,
-      state,
-      appendedEntries: rewriteResult.appendedEntries,
-    });
-    emitSessionTranscriptUpdate({
-      sessionFile: params.sessionFile,
-      sessionKey: params.sessionKey,
-    });
-  }
 
   log.info(
     `[tool-result-truncation] Truncated ${rewriteResult.rewrittenEntries} tool result(s) in session ` +
-      `(contextWindow=${contextWindowTokens} maxChars=${maxChars} aggregateBudgetChars=${aggregateBudgetChars} ` +
+      `(contextWindow=${params.contextWindowTokens} maxChars=${maxChars} aggregateBudgetChars=${aggregateBudgetChars} ` +
       `oversized=${plan.oversizedReplacementCount} aggregate=${plan.aggregateReplacementCount}) ` +
-      `sessionKey=${params.sessionKey ?? params.sessionId ?? "unknown"}`,
+      `sessionKey=${params.sessionKey ?? params.sessionId}`,
   );
 
   return {
     truncated: rewriteResult.changed,
     truncatedCount: rewriteResult.rewrittenEntries,
     reason: rewriteResult.reason,
+    ...(rewriteResult.changed
+      ? {
+          messages: await readTranscriptMessages({
+            agentId: params.agentId,
+            ...(params.path ? { path: params.path } : {}),
+            sessionId: params.sessionId,
+          }),
+        }
+      : {}),
   };
 }
 
@@ -785,36 +802,33 @@ export function truncateOversizedToolResultsInSessionManager(params: {
 }
 
 export async function truncateOversizedToolResultsInSession(params: {
-  sessionFile: string;
+  agentId: string;
+  path?: string;
+  sessionId: string;
   contextWindowTokens: number;
+  config?: OpenClawConfig;
   maxCharsOverride?: number;
-  sessionId?: string;
   sessionKey?: string;
-  config?: SessionWriteLockAcquireTimeoutConfig;
-}): Promise<{ truncated: boolean; truncatedCount: number; reason?: string }> {
-  const { sessionFile, contextWindowTokens } = params;
-  let sessionLock: Awaited<ReturnType<typeof acquireSessionWriteLock>> | undefined;
-
+}): Promise<{
+  truncated: boolean;
+  truncatedCount: number;
+  reason?: string;
+  messages?: AgentMessage[];
+}> {
   try {
-    sessionLock = await acquireSessionWriteLock({
-      sessionFile,
-      ...resolveSessionWriteLockOptions(params.config),
-    });
-    const state = await readTranscriptFileState(sessionFile);
-    return await truncateOversizedToolResultsInTranscriptState({
-      state,
-      contextWindowTokens,
-      maxCharsOverride: params.maxCharsOverride,
-      sessionFile,
+    return await truncateOversizedToolResultsInSqliteTranscript({
+      agentId: params.agentId,
+      ...(params.path ? { path: params.path } : {}),
       sessionId: params.sessionId,
+      contextWindowTokens: params.contextWindowTokens,
+      config: params.config,
+      maxCharsOverride: params.maxCharsOverride,
       sessionKey: params.sessionKey,
     });
   } catch (err) {
     const errMsg = formatErrorMessage(err);
     log.warn(`[tool-result-truncation] Failed to truncate: ${errMsg}`);
     return { truncated: false, truncatedCount: 0, reason: errMsg };
-  } finally {
-    await sessionLock?.release();
   }
 }
 

@@ -3,7 +3,6 @@ import { isEmbeddedMode, setEmbeddedMode } from "../infra/embedded-mode.js";
 import { defaultRuntime } from "../runtime.js";
 
 const agentCommandFromIngressMock = vi.fn();
-const updateSessionStoreMock = vi.fn();
 const applySessionsPatchToStoreMock = vi.fn();
 const getRuntimeConfigMock = vi.fn(() => ({}));
 const loadGatewayModelCatalogMock = vi.fn(
@@ -14,6 +13,7 @@ const loadSessionEntryMock = vi.fn((sessionKey: string) => ({
   canonicalKey: sessionKey,
   entry: {},
 }));
+const sessionEntryStore = new Map<string, Record<string, unknown>>();
 let registeredListener: ((evt: unknown) => void) | undefined;
 const embeddedEventTimestamp = Date.parse("2026-05-09T07:26:00.000Z");
 
@@ -38,8 +38,18 @@ vi.mock("../cli/deps.js", () => ({
 
 vi.mock("../config/sessions.js", () => ({
   resolveAgentMainSessionKey: () => "agent:main:main",
-  resolveStorePath: () => "/tmp/openclaw-sessions.json",
-  updateSessionStore: (...args: unknown[]) => updateSessionStoreMock(...args),
+  getSessionEntry: ({ sessionKey }: { sessionKey: string }) => sessionEntryStore.get(sessionKey),
+  listSessionEntries: () =>
+    [...sessionEntryStore.entries()].map(([sessionKey, entry]) => ({ sessionKey, entry })),
+  upsertSessionEntry: ({
+    sessionKey,
+    entry,
+  }: {
+    sessionKey: string;
+    entry: Record<string, unknown>;
+  }) => {
+    sessionEntryStore.set(sessionKey, entry);
+  },
 }));
 
 vi.mock("../agents/agent-scope.js", () => ({
@@ -95,16 +105,16 @@ vi.mock("../gateway/server-methods/chat.js", () => ({
 vi.mock("../gateway/session-utils.js", () => ({
   listAgentsForGateway: () => [],
   listSessionsFromStoreAsync: async () => ({ sessions: [] }),
-  loadCombinedSessionStoreForGateway: () => ({
-    storePath: "/tmp/openclaw-sessions.json",
-    store: {},
+  loadCombinedSessionEntriesForGateway: () => ({
+    databasePath: "/tmp/openclaw-agent.sqlite",
+    entries: Object.fromEntries(sessionEntryStore),
   }),
   loadSessionEntry: (sessionKey: string) => loadSessionEntryMock(sessionKey),
-  migrateAndPruneGatewaySessionStoreKey: ({ key }: { key: string }) => ({ primaryKey: key }),
   readSessionMessagesAsync: async () => [],
-  resolveGatewaySessionStoreTarget: ({ key }: { key: string }) => ({
+  resolveGatewaySessionDatabaseTarget: ({ key }: { key: string }) => ({
+    agentId: "main",
     canonicalKey: key,
-    storePath: "/tmp/openclaw-sessions.json",
+    databasePath: "/tmp/openclaw-agent.sqlite",
   }),
   resolveSessionModelRef: () => ({ provider: "openai", model: "gpt-5.4" }),
 }));
@@ -117,7 +127,7 @@ vi.mock("../gateway/session-reset-service.js", () => ({
   performGatewaySessionReset: () => ({ ok: true, key: "agent:main:main", entry: {} }),
 }));
 
-vi.mock("../gateway/session-utils.fs.js", () => ({
+vi.mock("../gateway/session-transcript-readers.js", () => ({
   capArrayByJsonBytes: (items: unknown[]) => ({ items }),
 }));
 
@@ -156,11 +166,8 @@ describe("EmbeddedTuiBackend", () => {
     vi.useFakeTimers();
     vi.setSystemTime(embeddedEventTimestamp);
     agentCommandFromIngressMock.mockReset();
-    updateSessionStoreMock.mockReset();
-    updateSessionStoreMock.mockImplementation(
-      async (_storePath: string, update: (store: Record<string, unknown>) => unknown) =>
-        await update({}),
-    );
+    sessionEntryStore.clear();
+    sessionEntryStore.set("agent:main:main", { sessionId: "existing-session" });
     applySessionsPatchToStoreMock.mockReset();
     applySessionsPatchToStoreMock.mockResolvedValue({ ok: true, entry: {} });
     getRuntimeConfigMock.mockReset();

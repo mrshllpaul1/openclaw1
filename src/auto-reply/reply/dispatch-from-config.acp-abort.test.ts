@@ -195,10 +195,8 @@ describe("dispatchReplyFromConfig ACP abort", () => {
     internalHookMocks.createInternalHookEvent.mockImplementation(createInternalHookEventPayload);
     internalHookMocks.triggerInternalHook.mockReset();
     sessionStoreMocks.currentEntry = undefined;
-    sessionStoreMocks.loadSessionStore.mockReset().mockReturnValue({});
-    sessionStoreMocks.readSessionEntry.mockReset().mockReturnValue(undefined);
-    sessionStoreMocks.resolveStorePath.mockReset().mockReturnValue("/tmp/mock-sessions.json");
-    sessionStoreMocks.resolveSessionStoreEntry.mockReset().mockReturnValue({ existing: undefined });
+    sessionStoreMocks.entries.clear();
+    sessionStoreMocks.resolveSessionRowEntry.mockReset().mockReturnValue({ existing: undefined });
     acpMocks.listAcpSessionEntries.mockReset().mockResolvedValue([]);
     acpMocks.readAcpSessionEntry.mockReset().mockReturnValue(null);
     acpMocks.upsertAcpSessionMeta.mockReset().mockResolvedValue(null);
@@ -502,7 +500,7 @@ describe("dispatchReplyFromConfig ACP abort", () => {
         conversationId: "C1",
       },
     };
-    const sessionStore = {
+    const sessionEntries = {
       [sourceSessionKey]: {
         sessionId: "source-session-id",
         updatedAt: Date.now(),
@@ -513,11 +511,16 @@ describe("dispatchReplyFromConfig ACP abort", () => {
       },
     };
     sessionBindingMocks.resolveByConversation.mockReturnValue(boundConversation);
-    sessionStoreMocks.loadSessionStore.mockReturnValue(sessionStore);
-    sessionStoreMocks.resolveSessionStoreEntry.mockImplementation((...args: unknown[]) => {
-      const params = args[0] as { store?: Record<string, unknown>; sessionKey?: string };
+    for (const [key, entry] of Object.entries(sessionEntries)) {
+      sessionStoreMocks.entries.set(key, entry);
+    }
+    sessionStoreMocks.resolveSessionRowEntry.mockImplementation((...args: unknown[]) => {
+      const params = args[0] as {
+        entries?: Record<string, Record<string, unknown>>;
+        sessionKey?: string;
+      };
       const existing =
-        params.store && params.sessionKey ? params.store[params.sessionKey] : undefined;
+        params.entries && params.sessionKey ? params.entries[params.sessionKey] : undefined;
       return {
         existing:
           existing && typeof existing === "object"
@@ -532,7 +535,7 @@ describe("dispatchReplyFromConfig ACP abort", () => {
             storeSessionKey: boundAcpSessionKey,
             cfg: {},
             storePath: "/tmp/mock-sessions.json",
-            entry: sessionStore[boundAcpSessionKey],
+            entry: sessionEntries[boundAcpSessionKey],
             acp: {
               backend: "acpx",
               agent: "codex",

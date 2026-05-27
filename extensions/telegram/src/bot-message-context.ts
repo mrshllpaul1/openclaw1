@@ -23,10 +23,7 @@ import {
   resolveTelegramEffectiveDmPolicy,
 } from "./bot-access.js";
 import { resolveTelegramInboundBody } from "./bot-message-context.body.js";
-import {
-  buildTelegramInboundContextPayload,
-  resolveTelegramMessageContextStorePath,
-} from "./bot-message-context.session.js";
+import { buildTelegramInboundContextPayload } from "./bot-message-context.session.js";
 import type { BuildTelegramMessageContextParams } from "./bot-message-context.types.js";
 import {
   buildTelegramInboundOriginTarget,
@@ -174,15 +171,9 @@ export const buildTelegramMessageContext = async ({
   const resolvedThreadId = threadSpec.scope === "forum" ? threadSpec.id : undefined;
   const replyThreadId = threadSpec.id;
   const dmThreadId = threadSpec.scope === "dm" ? threadSpec.id : undefined;
+  const topicNameCacheScope = resolveTopicNameCacheScope(`telegram:${account.accountId}`);
   let topicName: string | undefined;
   if (isForum && resolvedThreadId != null) {
-    const topicNameCacheScope = resolveTopicNameCacheScope(
-      await resolveTelegramMessageContextStorePath({
-        cfg,
-        agentId: account.accountId,
-        sessionRuntime,
-      }),
-    );
     const ftCreated = msg.forum_topic_created;
     const ftEdited = msg.forum_topic_edited;
     const ftClosed = msg.forum_topic_closed;

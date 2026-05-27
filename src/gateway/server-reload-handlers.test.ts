@@ -136,7 +136,7 @@ function createReloadHandlersForTest(logReload = { info: vi.fn(), warn: vi.fn() 
       hooksConfig: {} as never,
       hookClientIpConfig: {} as never,
       heartbeatRunner: heartbeatRunner as never,
-      cronState: { cron, storePath: "/tmp/cron.json", cronEnabled: false } as never,
+      cronState: { cron, storeKey: "cron-test", cronEnabled: false } as never,
       channelHealthMonitor: null,
     }),
     setState: vi.fn(),
@@ -167,7 +167,7 @@ afterEach(() => {
   hoisted.activeEmbeddedRunSessionIds.length = 0;
   hoisted.activeEmbeddedRunSessionKeys.length = 0;
   hoisted.markRestartAbortedMainSessions.mockClear();
-  hoisted.runtimeConfig.value = { session: { store: "/tmp/active-sessions.json" } };
+  hoisted.runtimeConfig.value = {};
   hoisted.reloadEvents.length = 0;
   hoisted.resetModelCatalogCache.mockClear();
   hoisted.clearCurrentProviderAuthState.mockClear();
@@ -692,10 +692,6 @@ describe("gateway restart deferral preflight", () => {
         reason: "config reload forced restart",
       });
       expect(hoisted.markRestartAbortedMainSessions).toHaveBeenCalledWith({
-        cfg: {
-          gateway: { reload: { deferralTimeoutMs: 1_000 } },
-        },
-        additionalCfgs: [{ session: { store: "/tmp/active-sessions.json" } }],
         sessionIds: new Set(["session-issue-82433"]),
         sessionKeys: new Set(["agent:main:issue-82433"]),
         reason: "config reload forced restart",
@@ -1426,7 +1422,7 @@ describe("gateway plugin hot reload handlers", () => {
         hooksConfig: {} as never,
         hookClientIpConfig: {} as never,
         heartbeatRunner: heartbeatRunner as never,
-        cronState: { cron, storePath: "/tmp/cron.json", cronEnabled: false } as never,
+        cronState: { cron, storeKey: "cron-test", cronEnabled: false } as never,
         channelHealthMonitor: null,
       }),
       setState,

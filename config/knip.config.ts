@@ -36,6 +36,9 @@ const bundledPluginIgnoredRuntimeDependencies = [
   "@azure/identity",
   "@clawdbot/lobster",
   "@discordjs/opus",
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-coding-agent",
   "@homebridge/ciao",
   "@lit/context",
   "@matrix-org/matrix-sdk-crypto-wasm",
@@ -44,6 +47,7 @@ const bundledPluginIgnoredRuntimeDependencies = [
   "@pierre/theme",
   "@tloncorp/tlon-skill",
   "@zed-industries/codex-acp",
+  "audio-decode",
   "jiti",
   "json5",
   "lit",
@@ -160,12 +164,7 @@ const config = {
       ],
     },
     ui: {
-      entry: [
-        "index.html!",
-        "src/main.ts!",
-        "vite.config.ts!",
-        "vitest*.ts!",
-      ],
+      entry: ["index.html!", "src/main.ts!", "vite.config.ts!", "vitest*.ts!"],
       project: ["src/**/*.{ts,tsx}!"],
     },
     "packages/sdk": {

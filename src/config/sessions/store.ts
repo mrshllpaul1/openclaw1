@@ -1,9 +1,10 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { MsgContext } from "../../auto-reply/templating.js";
-import { writeTextAtomic } from "../../infra/json-files.js";
-import { createSubsystemLogger } from "../../logging/subsystem.js";
-import { resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
+import {
+  DEFAULT_AGENT_ID,
+  normalizeAgentId,
+  parseAgentSessionKey,
+  resolveAgentIdFromSessionKey,
+} from "../../routing/session-key.js";
 import {
   deliveryContextFromChannelRoute,
   deliveryContextFromSession,
@@ -12,81 +13,252 @@ import {
   normalizeSessionDeliveryFields,
 } from "../../utils/delivery-context.shared.js";
 import type { DeliveryContext } from "../../utils/delivery-context.types.js";
-import { getFileStatSnapshot } from "../cache-utils.js";
-import { getRuntimeConfig } from "../io.js";
-import { enforceSessionDiskBudget, type SessionDiskBudgetSweepResult } from "./disk-budget.js";
+import type { ConversationIdentity } from "./conversation-identity.js";
+import { conversationIdentityFromMsgContext } from "./conversation-identity.js";
 import { deriveSessionMetaPatch } from "./metadata.js";
-import { resolveStorePath } from "./paths.js";
 import {
-  cloneSessionStoreRecord,
-  dropSessionStoreObjectCache,
-  dropSessionStoreSnapshotCache,
-  getSerializedSessionStore,
-  isSessionStoreCacheEnabled,
-  setSerializedSessionStore,
-  takeMutableSessionStoreCache,
-  writeSessionStoreCache,
-} from "./store-cache.js";
-import { normalizeStoreSessionKey, resolveSessionStoreEntry } from "./store-entry.js";
-import {
-  loadSessionStore,
-  normalizeSessionStore,
-  readSessionEntries,
-  readSessionEntry,
-} from "./store-load.js";
-import { collectSessionMaintenancePreserveKeys } from "./store-maintenance-preserve.js";
-import { resolveMaintenanceConfig } from "./store-maintenance-runtime.js";
-import {
-  capEntryCount,
-  getActiveSessionMaintenanceWarning,
-  pruneQuotaSuspensions,
-  pruneStaleEntries,
-  shouldRunSessionEntryMaintenance,
-  type QuotaSuspensionMaintenanceResult,
-  type ResolvedSessionMaintenanceConfig,
-  type SessionMaintenanceWarning,
-} from "./store-maintenance.js";
-import { runExclusiveSessionStoreWrite } from "./store-writer.js";
+  applySqliteSessionEntriesPatch,
+  deleteSqliteSessionEntry,
+  listSqliteSessionEntries,
+  moveSqliteSessionEntryKey,
+  readSqliteSessionEntry,
+  replaceSqliteSessionEntry,
+} from "./session-entries.sqlite.js";
+import { normalizeSessionRowKey } from "./store-entry.js";
 import {
   mergeSessionEntry,
   mergeSessionEntryPreserveActivity,
   type SessionEntry,
 } from "./types.js";
 
-export {
-  clearSessionStoreCacheForTest,
-  drainSessionStoreWriterQueuesForTest,
-  getSessionStoreWriterQueueSizeForTest,
-} from "./store-writer-state.js";
-export { withSessionStoreWriterForTest } from "./store-writer.js";
-export {
-  loadSessionStore,
-  readSessionEntries,
-  readSessionEntry,
-  readSessionStoreSnapshot,
-} from "./store-load.js";
-export type {
-  SessionStoreSnapshot,
-  SessionStoreSnapshotEntries,
-  SessionStoreSnapshotEntry,
-} from "./store-cache.js";
-export { normalizeStoreSessionKey, resolveSessionStoreEntry } from "./store-entry.js";
+export { normalizeSessionRowKey, resolveSessionRowEntry } from "./store-entry.js";
 
-const log = createSubsystemLogger("sessions/store");
-let sessionArchiveRuntimePromise: Promise<
-  typeof import("../../gateway/session-archive.runtime.js")
-> | null = null;
-let trajectoryCleanupRuntimePromise: Promise<typeof import("../../trajectory/cleanup.js")> | null =
-  null;
+const SESSION_ROW_PATCH_RETRY_LIMIT = 16;
 
-function loadSessionArchiveRuntime() {
-  sessionArchiveRuntimePromise ??= import("../../gateway/session-archive.runtime.js");
-  return sessionArchiveRuntimePromise;
+type SessionEntryRowOptions = {
+  agentId: string;
+  env?: NodeJS.ProcessEnv;
+  path?: string;
+};
+
+type SessionEntryPatchResult =
+  | Partial<SessionEntry>
+  | {
+      patch: Partial<SessionEntry>;
+      mergePolicy?: "preserve-activity";
+      conversationIdentities?: readonly ConversationIdentity[];
+    }
+  | null;
+
+function resolveSessionRowOptionsFromSessionKey(params: {
+  agentId?: string;
+  sessionKey: string;
+  env?: NodeJS.ProcessEnv;
+}): SessionEntryRowOptions {
+  const agentId =
+    params.agentId ?? resolveAgentIdFromSessionKey(params.sessionKey) ?? DEFAULT_AGENT_ID;
+  return {
+    agentId: normalizeAgentId(agentId),
+    ...(params.env ? { env: params.env } : {}),
+  };
 }
 
-function loadTrajectoryCleanupRuntime() {
-  trajectoryCleanupRuntimePromise ??= import("../../trajectory/cleanup.js");
-  return trajectoryCleanupRuntimePromise;
+function uniqueSessionKeys(keys: Array<string | undefined>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const key of keys) {
+    if (!key || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    result.push(key);
+  }
+  return result;
+}
+
+function resolveLegacyRelativeSessionKey(params: {
+  agentId: string;
+  sessionKey: string;
+}): string | undefined {
+  const parsed = parseAgentSessionKey(params.sessionKey);
+  if (!parsed || normalizeAgentId(parsed.agentId) !== normalizeAgentId(params.agentId)) {
+    return undefined;
+  }
+  return normalizeSessionRowKey(parsed.rest);
+}
+
+function resolveSessionReadCandidateKeys(options: SessionEntryRowOptions & { sessionKey: string }) {
+  const trimmedKey = options.sessionKey.trim();
+  const normalizedKey = normalizeSessionRowKey(trimmedKey);
+  return uniqueSessionKeys([
+    trimmedKey,
+    normalizedKey,
+    resolveLegacyRelativeSessionKey({
+      agentId: options.agentId,
+      sessionKey: normalizedKey,
+    }),
+  ]);
+}
+
+function readSessionEntryCandidate(options: SessionEntryRowOptions & { sessionKey: string }): {
+  entry?: SessionEntry;
+  entryKey?: string;
+} {
+  for (const sessionKey of resolveSessionReadCandidateKeys(options)) {
+    const entry = readSqliteSessionEntry({ ...options, sessionKey });
+    if (entry) {
+      return { entry, entryKey: sessionKey };
+    }
+  }
+  return {};
+}
+
+export function getSessionEntry(
+  options: SessionEntryRowOptions & { sessionKey: string },
+): SessionEntry | undefined {
+  return readSessionEntryCandidate(options).entry;
+}
+
+export function listSessionEntries(
+  options: SessionEntryRowOptions,
+): Array<{ sessionKey: string; entry: SessionEntry }> {
+  return listSqliteSessionEntries(options);
+}
+
+export function loadSessionStore(
+  _storePath?: string,
+  _options?: { skipCache?: boolean },
+): Record<string, SessionEntry> {
+  return Object.fromEntries(
+    listSessionEntries({ agentId: DEFAULT_AGENT_ID }).map(({ sessionKey, entry }) => [
+      `agent:${DEFAULT_AGENT_ID}:${sessionKey}`,
+      entry,
+    ]),
+  );
+}
+
+export function upsertSessionEntry(
+  options: SessionEntryRowOptions & {
+    sessionKey: string;
+    entry: SessionEntry;
+    conversationIdentities?: readonly ConversationIdentity[];
+    allowDropAcpMeta?: boolean;
+  },
+): void {
+  const existing = readSessionEntryCandidate(options).entry;
+  const next = structuredClone(options.entry);
+  if (!options.allowDropAcpMeta && existing?.acp && !next.acp) {
+    next.acp = existing.acp;
+  }
+  replaceSqliteSessionEntry({
+    ...options,
+    entry: next,
+  });
+}
+
+export function deleteSessionEntry(
+  options: SessionEntryRowOptions & { sessionKey: string },
+): boolean {
+  for (const sessionKey of resolveSessionReadCandidateKeys(options)) {
+    if (deleteSqliteSessionEntry({ ...options, sessionKey })) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function moveSessionEntryKey(
+  options: SessionEntryRowOptions & {
+    fromSessionKey: string;
+    toSessionKey: string;
+    entry?: SessionEntry;
+  },
+): boolean {
+  return moveSqliteSessionEntryKey(options);
+}
+
+function resolvePatchSessionEntry(options: SessionEntryRowOptions & { sessionKey: string }): {
+  entry?: SessionEntry;
+  entryKey: string;
+  normalizedKey: string;
+} {
+  const trimmedKey = options.sessionKey.trim();
+  const normalizedKey = normalizeSessionRowKey(trimmedKey);
+  for (const sessionKey of resolveSessionReadCandidateKeys(options)) {
+    const entry = readSqliteSessionEntry({ ...options, sessionKey });
+    if (entry) {
+      return { entry, entryKey: sessionKey, normalizedKey };
+    }
+  }
+  return { entryKey: normalizedKey, normalizedKey };
+}
+
+export async function patchSessionEntry(
+  options: SessionEntryRowOptions & {
+    sessionKey: string;
+    fallbackEntry?: SessionEntry;
+    update: (entry: SessionEntry) => Promise<SessionEntryPatchResult> | SessionEntryPatchResult;
+  },
+): Promise<SessionEntry | null> {
+  for (let attempt = 0; attempt < SESSION_ROW_PATCH_RETRY_LIMIT; attempt += 1) {
+    const resolved = resolvePatchSessionEntry(options);
+    const expected = resolved.entry ? structuredClone(resolved.entry) : null;
+    const existing = resolved.entry
+      ? structuredClone(resolved.entry)
+      : options.fallbackEntry
+        ? structuredClone(options.fallbackEntry)
+        : undefined;
+    if (!existing) {
+      return null;
+    }
+    const patchResult = await options.update(existing);
+    if (!patchResult) {
+      return resolved.entry ? existing : null;
+    }
+    const patch = "patch" in patchResult ? patchResult.patch : patchResult;
+    const conversationIdentities =
+      "patch" in patchResult ? patchResult.conversationIdentities : undefined;
+    const next =
+      "patch" in patchResult && patchResult.mergePolicy === "preserve-activity"
+        ? mergeSessionEntryPreserveActivity(existing, patch)
+        : mergeSessionEntry(existing, patch);
+    const expectedEntries = new Map([[resolved.entryKey, expected]]);
+    if (resolved.entryKey !== resolved.normalizedKey) {
+      expectedEntries.set(resolved.normalizedKey, null);
+    }
+    const applied = applySqliteSessionEntriesPatch({
+      agentId: options.agentId,
+      env: options.env,
+      path: options.path,
+      upsertEntries: { [resolved.normalizedKey]: next },
+      ...(conversationIdentities
+        ? { conversationIdentities: { [resolved.normalizedKey]: conversationIdentities } }
+        : {}),
+      expectedEntries,
+      deleteEntries: resolved.entryKey === resolved.normalizedKey ? undefined : [resolved.entryKey],
+    });
+    if (applied) {
+      return next;
+    }
+  }
+  throw new Error(
+    `Session row update conflicted after ${SESSION_ROW_PATCH_RETRY_LIMIT} SQLite retries: ${options.sessionKey}`,
+  );
+}
+
+export function readSessionUpdatedAt(params: {
+  agentId?: string;
+  sessionKey: string;
+}): number | undefined {
+  try {
+    const options = resolveSessionRowOptionsFromSessionKey(params);
+    return readSessionEntryCandidate({
+      ...options,
+      sessionKey: params.sessionKey,
+    }).entry?.updatedAt;
+  } catch {
+    return undefined;
+  }
 }
 
 function removeThreadFromDeliveryContext(context?: DeliveryContext): DeliveryContext | undefined {
@@ -98,779 +270,154 @@ function removeThreadFromDeliveryContext(context?: DeliveryContext): DeliveryCon
   return next;
 }
 
-export function readSessionUpdatedAt(params: {
-  storePath: string;
-  sessionKey: string;
-}): number | undefined {
-  try {
-    return readSessionEntry(params.storePath, params.sessionKey)?.updatedAt;
-  } catch {
-    return undefined;
-  }
-}
-
-// ============================================================================
-// Session Store Pruning, Capping & File Rotation
-// ============================================================================
-
-export type SessionMaintenanceApplyReport = {
-  mode: ResolvedSessionMaintenanceConfig["mode"];
-  beforeCount: number;
-  afterCount: number;
-  pruned: number;
-  capped: number;
-  diskBudget: SessionDiskBudgetSweepResult | null;
-};
-
-export {
-  capEntryCount,
-  getActiveSessionMaintenanceWarning,
-  pruneStaleEntries,
-  resolveMaintenanceConfig,
-};
-export type { ResolvedSessionMaintenanceConfig, SessionMaintenanceWarning };
-
-type SaveSessionStoreOptions = {
-  /** Skip pruning, capping, and rotation (e.g. during one-time migrations). */
-  skipMaintenance?: boolean;
-  /** Internal hot paths can hand writer-owned stores to the cache after persistence. */
-  takeCacheOwnership?: boolean;
-  /** Active session key for warn-only maintenance. */
-  activeSessionKey?: string;
-  /**
-   * Session keys that are allowed to drop persisted ACP metadata during this update.
-   * All other updates preserve existing `entry.acp` blocks when callers replace the
-   * whole session entry without carrying ACP state forward.
-   */
-  allowDropAcpMetaSessionKeys?: string[];
-  /** Optional callback for warn-only maintenance. */
-  onWarn?: (warning: SessionMaintenanceWarning) => void | Promise<void>;
-  /** Optional callback with maintenance stats after a save. */
-  onMaintenanceApplied?: (report: SessionMaintenanceApplyReport) => void | Promise<void>;
-  /** Optional overrides used by maintenance commands. */
-  maintenanceOverride?: Partial<ResolvedSessionMaintenanceConfig>;
-  /** Fully resolved maintenance settings when the caller already has config loaded. */
-  maintenanceConfig?: ResolvedSessionMaintenanceConfig;
-};
-
-type SessionEntryWorkflowOptions = {
+export async function recordSessionMetaFromInbound(params: {
   agentId?: string;
   env?: NodeJS.ProcessEnv;
-  storePath?: string;
-};
-
-function cloneSessionEntry(entry: SessionEntry): SessionEntry {
-  return cloneSessionStoreRecord({ entry }).entry;
-}
-
-function resolveSessionWorkflowStorePath(
-  options: SessionEntryWorkflowOptions & { sessionKey?: string },
-): string {
-  if (options.storePath) {
-    return options.storePath;
-  }
-  const agentId = options.agentId ?? resolveAgentIdFromSessionKey(options.sessionKey);
-  return resolveStorePath(getRuntimeConfig().session?.store, {
-    agentId,
-    env: options.env,
-  });
-}
-
-export function getSessionEntry(
-  options: SessionEntryWorkflowOptions & { sessionKey: string },
-): SessionEntry | undefined {
-  const entry = readSessionEntry(resolveSessionWorkflowStorePath(options), options.sessionKey) as
-    | SessionEntry
-    | undefined;
-  return entry ? cloneSessionEntry(entry) : undefined;
-}
-
-export function listSessionEntries(
-  options: SessionEntryWorkflowOptions = {},
-): Array<{ sessionKey: string; entry: SessionEntry }> {
-  return readSessionEntries(resolveSessionWorkflowStorePath(options)).map(
-    ([sessionKey, entry]) => ({
-      sessionKey,
-      entry: cloneSessionEntry(entry as SessionEntry),
-    }),
-  );
-}
-
-function updateSessionStoreWriteCaches(params: {
-  storePath: string;
-  store: Record<string, SessionEntry>;
-  serialized: string;
-  takeOwnership?: boolean;
-}): void {
-  const fileStat = getFileStatSnapshot(params.storePath);
-  setSerializedSessionStore(params.storePath, params.serialized, fileStat?.sizeBytes);
-  if (!isSessionStoreCacheEnabled()) {
-    dropSessionStoreObjectCache(params.storePath);
-    dropSessionStoreSnapshotCache(params.storePath);
-    return;
-  }
-  writeSessionStoreCache({
-    storePath: params.storePath,
-    store: params.store,
-    mtimeMs: fileStat?.mtimeMs,
-    sizeBytes: fileStat?.sizeBytes,
-    serialized: params.serialized,
-    takeOwnership: params.takeOwnership,
-  });
-  dropSessionStoreSnapshotCache(params.storePath);
-}
-
-function loadMutableSessionStoreForWriter(storePath: string): Record<string, SessionEntry> {
-  if (isSessionStoreCacheEnabled()) {
-    const currentFileStat = getFileStatSnapshot(storePath);
-    const cached = takeMutableSessionStoreCache({
-      storePath,
-      mtimeMs: currentFileStat?.mtimeMs,
-      sizeBytes: currentFileStat?.sizeBytes,
-    });
-    if (cached) {
-      return cached;
-    }
-  }
-  return loadSessionStore(storePath, { skipCache: true, clone: false });
-}
-
-function resolveMutableSessionStoreKey(
-  store: Record<string, SessionEntry>,
-  sessionKey: string,
-): string | undefined {
-  const trimmed = sessionKey.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  if (Object.prototype.hasOwnProperty.call(store, trimmed)) {
-    return trimmed;
-  }
-  const normalized = normalizeStoreSessionKey(trimmed);
-  if (Object.prototype.hasOwnProperty.call(store, normalized)) {
-    return normalized;
-  }
-  return Object.keys(store).find((key) => normalizeStoreSessionKey(key) === normalized);
-}
-
-function collectAcpMetadataSnapshot(
-  store: Record<string, SessionEntry>,
-): Map<string, NonNullable<SessionEntry["acp"]>> {
-  const snapshot = new Map<string, NonNullable<SessionEntry["acp"]>>();
-  for (const [sessionKey, entry] of Object.entries(store)) {
-    if (entry?.acp) {
-      snapshot.set(sessionKey, entry.acp);
-    }
-  }
-  return snapshot;
-}
-
-function preserveExistingAcpMetadata(params: {
-  previousAcpByKey: Map<string, NonNullable<SessionEntry["acp"]>>;
-  nextStore: Record<string, SessionEntry>;
-  allowDropSessionKeys?: string[];
-}): void {
-  const allowDrop = new Set(
-    (params.allowDropSessionKeys ?? []).map((key) => normalizeStoreSessionKey(key)),
-  );
-  for (const [previousKey, previousAcp] of params.previousAcpByKey.entries()) {
-    const normalizedKey = normalizeStoreSessionKey(previousKey);
-    if (allowDrop.has(normalizedKey)) {
-      continue;
-    }
-    const nextKey = resolveMutableSessionStoreKey(params.nextStore, previousKey);
-    if (!nextKey) {
-      continue;
-    }
-    const nextEntry = params.nextStore[nextKey];
-    if (!nextEntry || nextEntry.acp) {
-      continue;
-    }
-    params.nextStore[nextKey] = {
-      ...nextEntry,
-      acp: previousAcp,
-    };
-  }
-}
-
-async function saveSessionStoreUnlocked(
-  storePath: string,
-  store: Record<string, SessionEntry>,
-  opts?: SaveSessionStoreOptions,
-): Promise<void> {
-  normalizeSessionStore(store);
-
-  if (!opts?.skipMaintenance) {
-    // Resolve maintenance config once (avoids repeated getRuntimeConfig() calls).
-    const maintenance = opts?.maintenanceConfig
-      ? { ...opts.maintenanceConfig, ...opts?.maintenanceOverride }
-      : { ...resolveMaintenanceConfig(), ...opts?.maintenanceOverride };
-    const shouldWarnOnly = maintenance.mode === "warn";
-    const beforeCount = Object.keys(store).length;
-    const forceMaintenance = opts?.maintenanceOverride !== undefined;
-    const shouldRunEntryMaintenance = shouldRunSessionEntryMaintenance({
-      entryCount: beforeCount,
-      maxEntries: maintenance.maxEntries,
-      force: forceMaintenance,
-    });
-
-    if (shouldWarnOnly) {
-      const activeSessionKey = opts?.activeSessionKey?.trim();
-      if (activeSessionKey && shouldRunEntryMaintenance) {
-        const warning = getActiveSessionMaintenanceWarning({
-          store,
-          activeSessionKey,
-          pruneAfterMs: maintenance.pruneAfterMs,
-          maxEntries: maintenance.maxEntries,
-        });
-        if (warning) {
-          log.warn("session maintenance would evict active session; skipping enforcement", {
-            activeSessionKey: warning.activeSessionKey,
-            wouldPrune: warning.wouldPrune,
-            wouldCap: warning.wouldCap,
-            pruneAfterMs: warning.pruneAfterMs,
-            maxEntries: warning.maxEntries,
-          });
-          await opts?.onWarn?.(warning);
-        }
-      }
-      const diskBudget = await enforceSessionDiskBudget({
-        store,
-        storePath,
-        activeSessionKey: opts?.activeSessionKey,
-        maintenance,
-        warnOnly: true,
-        log,
-      });
-      await opts?.onMaintenanceApplied?.({
-        mode: maintenance.mode,
-        beforeCount,
-        afterCount: Object.keys(store).length,
-        pruned: 0,
-        capped: 0,
-        diskBudget,
-      });
-    } else {
-      const preserveSessionKeys = collectSessionMaintenancePreserveKeys([opts?.activeSessionKey]);
-      // Prune stale entries and cap total count before serializing.
-      const removedSessionFiles = new Map<string, string | undefined>();
-      const pruned = pruneStaleEntries(store, maintenance.pruneAfterMs, {
-        onPruned: ({ entry }) => {
-          rememberRemovedSessionFile(removedSessionFiles, entry);
-        },
-        preserveKeys: preserveSessionKeys,
-      });
-      const countAfterPrune = Object.keys(store).length;
-      const shouldRunCapMaintenance =
-        forceMaintenance ||
-        shouldRunSessionEntryMaintenance({
-          entryCount: countAfterPrune,
-          maxEntries: maintenance.maxEntries,
-        });
-      const capped = shouldRunCapMaintenance
-        ? capEntryCount(store, maintenance.maxEntries, {
-            onCapped: ({ entry }) => {
-              rememberRemovedSessionFile(removedSessionFiles, entry);
-            },
-            preserveKeys: preserveSessionKeys,
-          })
-        : 0;
-      const archivedDirs = new Set<string>();
-      const referencedSessionIds = new Set(
-        Object.values(store)
-          .map((entry) => entry?.sessionId)
-          .filter((id): id is string => Boolean(id)),
-      );
-      const archivedForDeletedSessions = await archiveRemovedSessionTranscripts({
-        removedSessionFiles,
-        referencedSessionIds,
-        storePath,
-        reason: "deleted",
-        restrictToStoreDir: true,
-      });
-      if (removedSessionFiles.size > 0) {
-        const { removeRemovedSessionTrajectoryArtifacts } = await loadTrajectoryCleanupRuntime();
-        await removeRemovedSessionTrajectoryArtifacts({
-          removedSessionFiles,
-          referencedSessionIds,
-          storePath,
-          restrictToStoreDir: true,
-        });
-      }
-      for (const archivedDir of archivedForDeletedSessions) {
-        archivedDirs.add(archivedDir);
-      }
-      if (archivedDirs.size > 0 || maintenance.resetArchiveRetentionMs != null) {
-        const { cleanupArchivedSessionTranscripts } = await loadSessionArchiveRuntime();
-        const targetDirs =
-          archivedDirs.size > 0 ? [...archivedDirs] : [path.dirname(path.resolve(storePath))];
-        await cleanupArchivedSessionTranscripts({
-          directories: targetDirs,
-          olderThanMs: maintenance.pruneAfterMs,
-          reason: "deleted",
-        });
-        if (maintenance.resetArchiveRetentionMs != null) {
-          await cleanupArchivedSessionTranscripts({
-            directories: targetDirs,
-            olderThanMs: maintenance.resetArchiveRetentionMs,
-            reason: "reset",
-          });
-        }
-      }
-
-      const diskBudget = await enforceSessionDiskBudget({
-        store,
-        storePath,
-        activeSessionKey: opts?.activeSessionKey,
-        preserveKeys: preserveSessionKeys,
-        maintenance,
-        warnOnly: false,
-        log,
-      });
-      await opts?.onMaintenanceApplied?.({
-        mode: maintenance.mode,
-        beforeCount,
-        afterCount: Object.keys(store).length,
-        pruned,
-        capped,
-        diskBudget,
-      });
-    }
-  }
-
-  await fs.promises.mkdir(path.dirname(storePath), { recursive: true });
-  const json = JSON.stringify(store, null, 2);
-  if (getSerializedSessionStore(storePath) === json) {
-    updateSessionStoreWriteCaches({
-      storePath,
-      store,
-      serialized: json,
-      takeOwnership: opts?.takeCacheOwnership,
-    });
-    return;
-  }
-
-  // Windows: keep retry semantics because rename can fail while readers hold locks.
-  if (process.platform === "win32") {
-    for (let i = 0; i < 5; i++) {
-      try {
-        await writeSessionStoreAtomic({
-          storePath,
-          store,
-          serialized: json,
-          takeOwnership: opts?.takeCacheOwnership,
-        });
-        return;
-      } catch (err) {
-        const code = getErrorCode(err);
-        if (code === "ENOENT") {
-          return;
-        }
-        if (i < 4) {
-          await new Promise((r) => setTimeout(r, 50 * (i + 1)));
-          continue;
-        }
-        // Final attempt failed - skip this save. The writer queue ensures
-        // the next save will retry with fresh data. Log for diagnostics.
-        log.warn(`atomic write failed after 5 attempts: ${storePath}`);
-      }
-    }
-    return;
-  }
-
-  try {
-    await writeSessionStoreAtomic({
-      storePath,
-      store,
-      serialized: json,
-      takeOwnership: opts?.takeCacheOwnership,
-    });
-  } catch (err) {
-    const code = getErrorCode(err);
-
-    if (code === "ENOENT") {
-      // In tests the temp session-store directory may be deleted while writes are in-flight.
-      // Best-effort: try a direct write (recreating the parent dir), otherwise ignore.
-      try {
-        await writeSessionStoreAtomic({
-          storePath,
-          store,
-          serialized: json,
-          takeOwnership: opts?.takeCacheOwnership,
-        });
-      } catch (err2) {
-        const code2 = getErrorCode(err2);
-        if (code2 === "ENOENT") {
-          return;
-        }
-        throw err2;
-      }
-      return;
-    }
-
-    throw err;
-  }
-}
-
-export async function saveSessionStore(
-  storePath: string,
-  store: Record<string, SessionEntry>,
-  opts?: SaveSessionStoreOptions,
-): Promise<void> {
-  await runExclusiveSessionStoreWrite(storePath, async () => {
-    await saveSessionStoreUnlocked(storePath, store, opts);
-  });
-}
-
-export async function updateSessionStore<T>(
-  storePath: string,
-  mutator: (store: Record<string, SessionEntry>) => Promise<T> | T,
-  opts?: SaveSessionStoreOptions,
-): Promise<T> {
-  return await runExclusiveSessionStoreWrite(storePath, async () => {
-    const store = loadMutableSessionStoreForWriter(storePath);
-    const previousAcpByKey = collectAcpMetadataSnapshot(store);
-    const result = await mutator(store);
-    preserveExistingAcpMetadata({
-      previousAcpByKey,
-      nextStore: store,
-      allowDropSessionKeys: opts?.allowDropAcpMetaSessionKeys,
-    });
-    await saveSessionStoreUnlocked(storePath, store, opts);
-    return result;
-  });
-}
-
-export async function runQuotaSuspensionMaintenance(params: {
-  storePath: string;
-  now?: number;
-  ttlMs?: number;
-  log?: boolean;
-}): Promise<QuotaSuspensionMaintenanceResult> {
-  if (!fs.existsSync(params.storePath)) {
-    return { resumed: [], cleared: 0 };
-  }
-  return await updateSessionStore(
-    params.storePath,
-    (store) =>
-      pruneQuotaSuspensions({
-        store,
-        now: params.now ?? Date.now(),
-        ttlMs: params.ttlMs,
-        log: params.log,
-      }),
-    { skipMaintenance: true },
-  );
-}
-
-function getErrorCode(error: unknown): string | null {
-  if (!error || typeof error !== "object" || !("code" in error)) {
-    return null;
-  }
-  return String((error as { code?: unknown }).code);
-}
-
-function rememberRemovedSessionFile(
-  removedSessionFiles: Map<string, string | undefined>,
-  entry: SessionEntry,
-): void {
-  if (!removedSessionFiles.has(entry.sessionId) || entry.sessionFile) {
-    removedSessionFiles.set(entry.sessionId, entry.sessionFile);
-  }
-}
-
-export async function archiveRemovedSessionTranscripts(params: {
-  removedSessionFiles: Iterable<[string, string | undefined]>;
-  referencedSessionIds: ReadonlySet<string>;
-  storePath: string;
-  reason: "deleted" | "reset";
-  restrictToStoreDir?: boolean;
-}): Promise<Set<string>> {
-  const { archiveSessionTranscripts } = await loadSessionArchiveRuntime();
-  const archivedDirs = new Set<string>();
-  for (const [sessionId, sessionFile] of params.removedSessionFiles) {
-    if (params.referencedSessionIds.has(sessionId)) {
-      continue;
-    }
-    const archived = archiveSessionTranscripts({
-      sessionId,
-      storePath: params.storePath,
-      sessionFile,
-      reason: params.reason,
-      restrictToStoreDir: params.restrictToStoreDir,
-    });
-    for (const archivedPath of archived) {
-      archivedDirs.add(path.dirname(archivedPath));
-    }
-  }
-  return archivedDirs;
-}
-
-async function writeSessionStoreAtomic(params: {
-  storePath: string;
-  store: Record<string, SessionEntry>;
-  serialized: string;
-  takeOwnership?: boolean;
-}): Promise<void> {
-  // Stage the temp as `sessions.json.<pid>.<uuid>.tmp` (not the generic
-  // `.fs-safe-replace.*`) so a temp orphaned by a crash between write and rename
-  // is identifiable as a session-store temp and reclaimable by cleanup (#56827).
-  await writeTextAtomic(params.storePath, params.serialized, {
-    durable: false,
-    mode: 0o600,
-    tempPrefix: path.basename(params.storePath),
-  });
-  updateSessionStoreWriteCaches({
-    storePath: params.storePath,
-    store: params.store,
-    serialized: params.serialized,
-    takeOwnership: params.takeOwnership,
-  });
-}
-
-async function persistResolvedSessionEntry(params: {
-  storePath: string;
-  store: Record<string, SessionEntry>;
-  resolved: ReturnType<typeof resolveSessionStoreEntry>;
-  next: SessionEntry;
-}): Promise<SessionEntry> {
-  params.store[params.resolved.normalizedKey] = params.next;
-  for (const legacyKey of params.resolved.legacyKeys) {
-    delete params.store[legacyKey];
-  }
-  await saveSessionStoreUnlocked(params.storePath, params.store, {
-    activeSessionKey: params.resolved.normalizedKey,
-  });
-  return params.next;
-}
-
-export async function updateSessionStoreEntry(params: {
-  storePath: string;
-  sessionKey: string;
-  update: (entry: SessionEntry) => Promise<Partial<SessionEntry> | null>;
-}): Promise<SessionEntry | null> {
-  const { storePath, sessionKey, update } = params;
-  return await runExclusiveSessionStoreWrite(storePath, async () => {
-    const store = loadMutableSessionStoreForWriter(storePath);
-    const resolved = resolveSessionStoreEntry({ store, sessionKey });
-    const existing = resolved.existing;
-    if (!existing) {
-      return null;
-    }
-    const patch = await update(existing);
-    if (!patch) {
-      return existing;
-    }
-    const next = mergeSessionEntry(existing, patch);
-    return await persistResolvedSessionEntry({
-      storePath,
-      store,
-      resolved,
-      next,
-    });
-  });
-}
-
-export async function patchSessionEntry(
-  params: SessionEntryWorkflowOptions & {
-    sessionKey: string;
-    fallbackEntry?: SessionEntry;
-    preserveActivity?: boolean;
-    replaceEntry?: boolean;
-    update: (
-      entry: SessionEntry,
-    ) => Promise<Partial<SessionEntry> | null> | Partial<SessionEntry> | null;
-  },
-): Promise<SessionEntry | null> {
-  const storePath = resolveSessionWorkflowStorePath(params);
-  return await runExclusiveSessionStoreWrite(storePath, async () => {
-    const store = loadMutableSessionStoreForWriter(storePath);
-    const resolved = resolveSessionStoreEntry({ store, sessionKey: params.sessionKey });
-    const existing = resolved.existing ?? params.fallbackEntry;
-    if (!existing) {
-      return null;
-    }
-    const patch = await params.update(cloneSessionEntry(existing));
-    if (!patch) {
-      return existing;
-    }
-    const next = params.replaceEntry
-      ? cloneSessionEntry(patch as SessionEntry)
-      : params.preserveActivity
-        ? mergeSessionEntryPreserveActivity(existing, patch)
-        : mergeSessionEntry(existing, patch);
-    return await persistResolvedSessionEntry({
-      storePath,
-      store,
-      resolved,
-      next,
-    });
-  });
-}
-
-export async function upsertSessionEntry(
-  params: SessionEntryWorkflowOptions & {
-    sessionKey: string;
-    entry: SessionEntry;
-    allowDropAcpMeta?: boolean;
-  },
-): Promise<void> {
-  const storePath = resolveSessionWorkflowStorePath(params);
-  await runExclusiveSessionStoreWrite(storePath, async () => {
-    const store = loadMutableSessionStoreForWriter(storePath);
-    const resolved = resolveSessionStoreEntry({ store, sessionKey: params.sessionKey });
-    const next = cloneSessionEntry(params.entry);
-    if (!params.allowDropAcpMeta && resolved.existing?.acp && !next.acp) {
-      next.acp = resolved.existing.acp;
-    }
-    await persistResolvedSessionEntry({
-      storePath,
-      store,
-      resolved,
-      next,
-    });
-  });
-}
-
-export async function recordSessionMetaFromInbound(params: {
-  storePath: string;
   sessionKey: string;
   ctx: MsgContext;
   groupResolution?: import("./types.js").GroupKeyResolution | null;
   createIfMissing?: boolean;
 }): Promise<SessionEntry | null> {
-  const { storePath, sessionKey, ctx } = params;
+  const { sessionKey, ctx } = params;
   const createIfMissing = params.createIfMissing ?? true;
-  return await updateSessionStore(
-    storePath,
-    (store) => {
-      const resolved = resolveSessionStoreEntry({ store, sessionKey });
-      const existing = resolved.existing;
+  const rowOptions = resolveSessionRowOptionsFromSessionKey({
+    agentId: params.agentId,
+    env: params.env,
+    sessionKey,
+  });
+  const normalizedKey = normalizeSessionRowKey(sessionKey);
+  return await patchSessionEntry({
+    ...rowOptions,
+    sessionKey,
+    ...(createIfMissing ? { fallbackEntry: mergeSessionEntry(undefined, {}) } : {}),
+    update: (existing) => {
       const patch = deriveSessionMetaPatch({
         ctx,
-        sessionKey: resolved.normalizedKey,
+        sessionKey: normalizedKey,
         existing,
         groupResolution: params.groupResolution,
       });
       if (!patch) {
-        if (existing && resolved.legacyKeys.length > 0) {
-          store[resolved.normalizedKey] = existing;
-          for (const legacyKey of resolved.legacyKeys) {
-            delete store[legacyKey];
-          }
-        }
-        return existing ?? null;
-      }
-      if (!existing && !createIfMissing) {
         return null;
       }
-      const next = existing
-        ? // Inbound metadata updates must not refresh activity timestamps;
-          // idle reset evaluation relies on updatedAt from actual session turns.
-          mergeSessionEntryPreserveActivity(existing, patch)
-        : mergeSessionEntry(existing, patch);
-      store[resolved.normalizedKey] = next;
-      for (const legacyKey of resolved.legacyKeys) {
-        delete store[legacyKey];
-      }
-      return next;
+      return {
+        patch,
+        mergePolicy: "preserve-activity",
+        conversationIdentities: [
+          conversationIdentityFromMsgContext({
+            ctx,
+            groupResolution: params.groupResolution,
+          }),
+        ].filter((entry) => entry !== null),
+      };
     },
-    { activeSessionKey: normalizeStoreSessionKey(sessionKey) },
-  );
+  });
+}
+
+export function clearSessionStoreCacheForTest(): void {
+  // SQLite-backed session rows do not keep the legacy JSON store cache.
 }
 
 export async function updateLastRoute(params: {
-  storePath: string;
+  agentId?: string;
+  env?: NodeJS.ProcessEnv;
   sessionKey: string;
-  channel?: SessionEntry["lastChannel"];
+  channel?: SessionEntry["channel"];
   to?: string;
   accountId?: string;
   threadId?: string | number;
-  route?: SessionEntry["route"];
+  route?: import("../../plugin-sdk/channel-route.js").ChannelRouteRef;
   deliveryContext?: DeliveryContext;
   ctx?: MsgContext;
   groupResolution?: import("./types.js").GroupKeyResolution | null;
   createIfMissing?: boolean;
 }): Promise<SessionEntry | null> {
-  const { storePath, sessionKey, channel, to, accountId, threadId, ctx } = params;
+  const { sessionKey, channel, to, accountId, threadId, ctx } = params;
   const createIfMissing = params.createIfMissing ?? true;
-  return await runExclusiveSessionStoreWrite(storePath, async () => {
-    const store = loadMutableSessionStoreForWriter(storePath);
-    const resolved = resolveSessionStoreEntry({ store, sessionKey });
-    const existing = resolved.existing;
-    if (!existing && !createIfMissing) {
-      return null;
-    }
-    const explicitContext = normalizeDeliveryContext(params.deliveryContext);
-    const inlineContext = normalizeDeliveryContext({
-      channel,
-      to,
-      accountId,
-      threadId,
-    });
-    const routeContext = deliveryContextFromChannelRoute(params.route);
-    const mergedInput = mergeDeliveryContext(
-      routeContext,
-      mergeDeliveryContext(explicitContext, inlineContext),
-    );
-    const explicitDeliveryContext = params.deliveryContext;
-    const explicitThreadFromDeliveryContext =
-      explicitDeliveryContext != null &&
-      Object.prototype.hasOwnProperty.call(explicitDeliveryContext, "threadId")
-        ? explicitDeliveryContext.threadId
-        : undefined;
-    const explicitThreadValue =
-      explicitThreadFromDeliveryContext ??
-      (threadId != null && threadId !== "" ? threadId : undefined);
-    const explicitRouteProvided = Boolean(
-      routeContext?.channel ||
-      routeContext?.to ||
-      explicitContext?.channel ||
-      explicitContext?.to ||
-      inlineContext?.channel ||
-      inlineContext?.to,
-    );
-    const clearThreadFromFallback = explicitRouteProvided && explicitThreadValue == null;
-    const fallbackContext = clearThreadFromFallback
-      ? removeThreadFromDeliveryContext(deliveryContextFromSession(existing))
-      : deliveryContextFromSession(existing);
-    const merged = mergeDeliveryContext(mergedInput, fallbackContext);
-    const normalized = normalizeSessionDeliveryFields({
-      route: params.route,
-      deliveryContext: {
-        channel: merged?.channel,
-        to: merged?.to,
-        accountId: merged?.accountId,
-        threadId: merged?.threadId,
-      },
-    });
-    const metaPatch = ctx
-      ? deriveSessionMetaPatch({
-          ctx,
-          sessionKey: resolved.normalizedKey,
-          existing,
-          groupResolution: params.groupResolution,
-        })
-      : null;
-    const basePatch: Partial<SessionEntry> = {
-      route: normalized.route,
-      deliveryContext: normalized.deliveryContext,
-      lastChannel: normalized.lastChannel,
-      lastTo: normalized.lastTo,
-      lastAccountId: normalized.lastAccountId,
-      lastThreadId: normalized.lastThreadId,
-    };
-    // Route updates must not refresh activity timestamps; idle/daily reset
-    // evaluation relies on updatedAt from actual session turns (#49515).
-    const next = mergeSessionEntryPreserveActivity(
-      existing,
-      metaPatch ? { ...basePatch, ...metaPatch } : basePatch,
-    );
-    return await persistResolvedSessionEntry({
-      storePath,
-      store,
-      resolved,
-      next,
-    });
+  const rowOptions = resolveSessionRowOptionsFromSessionKey({
+    agentId: params.agentId,
+    sessionKey,
+    env: params.env,
+  });
+  const normalizedKey = normalizeSessionRowKey(sessionKey);
+  const routeContext = deliveryContextFromChannelRoute(params.route);
+  const explicitContext = normalizeDeliveryContext(params.deliveryContext);
+  const inlineContext = normalizeDeliveryContext({
+    channel,
+    to,
+    accountId,
+    threadId,
+  });
+  const mergedInput = mergeDeliveryContext(
+    routeContext,
+    mergeDeliveryContext(explicitContext, inlineContext),
+  );
+  const explicitDeliveryContext = params.deliveryContext;
+  const explicitThreadFromDeliveryContext =
+    explicitDeliveryContext != null &&
+    Object.prototype.hasOwnProperty.call(explicitDeliveryContext, "threadId")
+      ? explicitDeliveryContext.threadId
+      : undefined;
+  const explicitThreadValue =
+    explicitThreadFromDeliveryContext ??
+    (threadId != null && threadId !== "" ? threadId : undefined);
+  const explicitRouteProvided = Boolean(
+    routeContext?.channel ||
+    routeContext?.to ||
+    explicitContext?.channel ||
+    explicitContext?.to ||
+    inlineContext?.channel ||
+    inlineContext?.to,
+  );
+  const clearThreadFromFallback = explicitRouteProvided && explicitThreadValue == null;
+  return await patchSessionEntry({
+    ...rowOptions,
+    sessionKey,
+    ...(createIfMissing ? { fallbackEntry: mergeSessionEntry(undefined, {}) } : {}),
+    update: (existing) => {
+      const fallbackContext = clearThreadFromFallback
+        ? removeThreadFromDeliveryContext(deliveryContextFromSession(existing))
+        : deliveryContextFromSession(existing);
+      const merged = mergeDeliveryContext(mergedInput, fallbackContext);
+      const normalized = normalizeSessionDeliveryFields({
+        route: params.route,
+        deliveryContext: {
+          channel: merged?.channel,
+          to: merged?.to,
+          accountId: merged?.accountId,
+          threadId: merged?.threadId,
+        },
+      });
+      const metaPatch = ctx
+        ? deriveSessionMetaPatch({
+            ctx,
+            sessionKey: normalizedKey,
+            existing,
+            groupResolution: params.groupResolution,
+          })
+        : null;
+      const basePatch: Partial<SessionEntry> = {
+        route: normalized.route,
+        channel: normalized.deliveryContext?.channel,
+        deliveryContext: normalized.deliveryContext,
+        lastChannel: normalized.lastChannel,
+        lastTo: normalized.lastTo,
+        lastAccountId: normalized.lastAccountId,
+        lastThreadId: normalized.lastThreadId,
+      };
+      return {
+        patch: metaPatch ? { ...basePatch, ...metaPatch } : basePatch,
+        mergePolicy: "preserve-activity",
+        conversationIdentities: ctx
+          ? [
+              conversationIdentityFromMsgContext({
+                ctx,
+                deliveryContext: normalized.deliveryContext,
+                groupResolution: params.groupResolution,
+              }),
+            ].filter((entry) => entry !== null)
+          : undefined,
+      };
+    },
   });
 }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type { Message } from "grammy/types";
 import { formatLocationText } from "openclaw/plugin-sdk/channel-inbound";
+import { createPluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
 import type { MsgContext } from "openclaw/plugin-sdk/reply-runtime";
 import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import { appendRegularFileSync, replaceFileAtomicSync } from "openclaw/plugin-sdk/security-runtime";
@@ -13,7 +14,6 @@ import {
   getTelegramTextParts,
   normalizeForwardedContext,
 } from "./bot/helpers.js";
-import { getOptionalTelegramRuntime } from "./runtime.js";
 
 export type TelegramReplyChainEntry = NonNullable<MsgContext["ReplyChain"]>[number];
 
@@ -529,6 +529,11 @@ function resolvePersistentScopeKey(scope: string): string {
   return createHash("sha256").update(scope).digest("hex").slice(0, 24);
 }
 
+export function resolveTelegramMessageCacheScopeKey(scopeSeed: string): string {
+  const trimmed = scopeSeed.trim();
+  return trimmed ? `telegram-message-cache:${trimmed}` : "telegram-message-cache:default";
+}
+
 export function resolveTelegramMessageCachePersistentScopeKey(scope: string): string {
   return resolvePersistentScopeKey(scope);
 }
@@ -547,16 +552,42 @@ export function listTelegramLegacyMessageCacheEntries(params: {
   }));
 }
 
-function resolveDefaultPersistentStore(): TelegramMessageCachePersistentStore | undefined {
-  const runtime = getOptionalTelegramRuntime();
-  if (!runtime) {
-    return undefined;
+function createMessageCacheSyncStore(env?: NodeJS.ProcessEnv) {
+  return createPluginStateSyncKeyedStore<PersistedTelegramMessageCacheValue>("telegram", {
+    namespace: TELEGRAM_MESSAGE_CACHE_PERSISTENT_NAMESPACE,
+    maxEntries: TELEGRAM_MESSAGE_CACHE_PERSISTENT_MAX_MESSAGES,
+    ...(env ? { env } : {}),
+  });
+}
+
+export function importTelegramMessageCacheEntries(
+  scopeKey: string,
+  entries: unknown,
+  options?: { env?: NodeJS.ProcessEnv },
+): number {
+  if (!Array.isArray(entries)) {
+    return 0;
   }
+  const store = createMessageCacheSyncStore(options?.env);
+  let imported = 0;
+  for (const entry of entries) {
+    for (const parsed of parsePersistedEntry(entry)) {
+      store.register(`${scopeKey}:${parsed.key}`, toPersistedCacheValue(parsed.node));
+      imported += 1;
+    }
+  }
+  return imported;
+}
+
+function resolveDefaultPersistentStore(): TelegramMessageCachePersistentStore | undefined {
   try {
-    return runtime.state.openKeyedStore<PersistedTelegramMessageCacheValue>({
-      namespace: TELEGRAM_MESSAGE_CACHE_PERSISTENT_NAMESPACE,
-      maxEntries: TELEGRAM_MESSAGE_CACHE_PERSISTENT_MAX_MESSAGES,
-    });
+    const store = createMessageCacheSyncStore();
+    return {
+      register: async (key, value) => {
+        store.register(key, value);
+      },
+      entries: async () => store.entries(),
+    };
   } catch (error) {
     logVerbose(`telegram: failed to open message cache plugin state: ${String(error)}`);
     return undefined;
@@ -699,6 +730,7 @@ export function createTelegramMessageCache(params?: {
   maxMessages?: number;
   legacyPersistedPath?: string;
   persistedPath?: string;
+  persistedScopeKey?: string;
   persistentStore?: TelegramMessageCachePersistentStore;
   bucketKey?: string;
 }): TelegramMessageCache {
@@ -708,7 +740,8 @@ export function createTelegramMessageCache(params?: {
     (persistentStore ? TELEGRAM_MESSAGE_CACHE_PERSISTENT_MAX_MESSAGES : DEFAULT_MAX_MESSAGES);
   const legacyPersistedPath = params?.legacyPersistedPath ?? params?.persistedPath;
   const scopeKey = persistentStore
-    ? resolvePersistentScopeKey(legacyPersistedPath ?? params?.bucketKey ?? "default")
+    ? (params?.persistedScopeKey ??
+      resolvePersistentScopeKey(legacyPersistedPath ?? params?.bucketKey ?? "default"))
     : undefined;
   const bucketKey =
     params?.bucketKey ??

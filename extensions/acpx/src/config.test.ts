@@ -15,8 +15,13 @@ function expectedMcpServerArgs(params: { sourceEntry: string; distEntry: string 
   return ["--import", TSX_IMPORT, path.resolve(params.sourceEntry)];
 }
 
+function expectedMcpServerArgs(params: { distEntry: string; sourceEntry: string }): string[] {
+  const distEntry = path.resolve(params.distEntry);
+  return fs.existsSync(distEntry) ? [distEntry] : expectedSourceMcpServerArgs(params.sourceEntry);
+}
+
 describe("embedded acpx plugin config", () => {
-  it("resolves workspace stateDir and cwd by default", () => {
+  it("resolves workspace cwd by default", () => {
     const workspaceDir = path.resolve("/tmp/openclaw-acpx");
     const resolved = resolveAcpxPluginConfig({
       rawConfig: undefined,
@@ -24,7 +29,6 @@ describe("embedded acpx plugin config", () => {
     });
 
     expect(resolved.cwd).toBe(workspaceDir);
-    expect(resolved.stateDir).toBe(path.join(workspaceDir, "state"));
     expect(resolved.permissionMode).toBe("approve-reads");
     expect(resolved.nonInteractivePermissions).toBe("fail");
     expect(resolved.timeoutSeconds).toBe(120);
@@ -211,10 +215,6 @@ describe("embedded acpx plugin config", () => {
       additionalProperties: false,
       properties: {
         cwd: {
-          type: "string",
-          minLength: 1,
-        },
-        stateDir: {
           type: "string",
           minLength: 1,
         },

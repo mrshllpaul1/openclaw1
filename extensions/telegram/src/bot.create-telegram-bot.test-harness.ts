@@ -2,22 +2,23 @@ import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createPluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
 import type { MockFn } from "openclaw/plugin-sdk/plugin-test-runtime";
 import type { GetReplyOptions, MsgContext } from "openclaw/plugin-sdk/reply-runtime";
+import type { SessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
 import { beforeEach, vi } from "vitest";
 import type { TelegramBotDeps } from "./bot-deps.js";
+import {
+  resetTelegramMessageCacheBucketsForTest,
+  TELEGRAM_MESSAGE_CACHE_PERSISTENT_NAMESPACE,
+  type PersistedTelegramMessageCacheValue,
+} from "./message-cache.js";
 
 type AnyMock = ReturnType<typeof vi.fn>;
 type AnyAsyncMock = ReturnType<typeof vi.fn>;
 type GetRuntimeConfigFn =
   typeof import("openclaw/plugin-sdk/runtime-config-snapshot").getRuntimeConfig;
-type LoadSessionStoreFn =
-  typeof import("openclaw/plugin-sdk/session-store-runtime").loadSessionStore;
-type ResolveStorePathFn =
-  typeof import("openclaw/plugin-sdk/session-store-runtime").resolveStorePath;
-type ReadSessionUpdatedAtFn =
-  typeof import("openclaw/plugin-sdk/session-store-runtime").readSessionUpdatedAt;
-type SessionStore = ReturnType<LoadSessionStoreFn>;
+type SessionStore = Record<string, SessionEntry>;
 type TelegramBotRuntimeForTest = NonNullable<
   Parameters<typeof import("./bot.js").setTelegramBotRuntimeForTest>[0]
 >;
@@ -32,6 +33,12 @@ type ReplyPayloadLike = {
   mediaUrl?: string;
   mediaUrls?: string[];
   replyToId?: string;
+};
+type PersistentDedupeRowForTest = {
+  scopeKey: string;
+  namespace: string;
+  key: string;
+  seenAt: number;
 };
 
 const { sessionStorePath } = vi.hoisted(() => {
@@ -61,29 +68,43 @@ vi.mock("openclaw/plugin-sdk/web-media", () => ({
 
 const {
   getRuntimeConfig,
-  loadSessionStoreMock,
-  readSessionUpdatedAtMock,
-  recordInboundSessionMock,
-  resolveStorePathMock,
+  getSessionEntryMock,
+  listSessionEntriesMock,
+  patchSessionEntryMock,
   sessionStoreEntries,
 } = vi.hoisted(
   (): {
     getRuntimeConfig: MockFn<GetRuntimeConfigFn>;
-    loadSessionStoreMock: MockFn<LoadSessionStoreFn>;
-    readSessionUpdatedAtMock: MockFn<ReadSessionUpdatedAtFn>;
-    recordInboundSessionMock: MockFn<NonNullable<TelegramBotDeps["recordInboundSession"]>>;
-    resolveStorePathMock: MockFn<ResolveStorePathFn>;
+    getSessionEntryMock: MockFn<TelegramBotDeps["getSessionEntry"]>;
+    listSessionEntriesMock: MockFn<TelegramBotDeps["listSessionEntries"]>;
+    patchSessionEntryMock: MockFn<TelegramBotDeps["patchSessionEntry"]>;
     sessionStoreEntries: { value: SessionStore };
   } => ({
     getRuntimeConfig: vi.fn<GetRuntimeConfigFn>(() => ({})),
-    loadSessionStoreMock: vi.fn<LoadSessionStoreFn>(
-      (_storePath, _opts) => sessionStoreEntries.value,
+    getSessionEntryMock: vi.fn<TelegramBotDeps["getSessionEntry"]>(
+      ({ sessionKey }) => sessionStoreEntries.value[sessionKey],
     ),
-    resolveStorePathMock: vi.fn<ResolveStorePathFn>(
-      (storePath?: string) => storePath ?? sessionStorePath,
+    listSessionEntriesMock: vi.fn<TelegramBotDeps["listSessionEntries"]>(() =>
+      Object.entries(sessionStoreEntries.value).map(([sessionKey, entry]) => ({
+        sessionKey,
+        entry,
+      })),
     ),
-    readSessionUpdatedAtMock: vi.fn<ReadSessionUpdatedAtFn>(() => undefined),
-    recordInboundSessionMock: vi.fn(async () => undefined),
+    patchSessionEntryMock: vi.fn<TelegramBotDeps["patchSessionEntry"]>(
+      async ({ sessionKey, fallbackEntry, update }) => {
+        const existing = sessionStoreEntries.value[sessionKey] ?? fallbackEntry;
+        if (!existing) {
+          return null;
+        }
+        const patch = await update(existing);
+        if (!patch) {
+          return existing;
+        }
+        const next = { ...existing, ...patch };
+        sessionStoreEntries.value[sessionKey] = next;
+        return next;
+      },
+    ),
     sessionStoreEntries: { value: {} as SessionStore },
   }),
 );
@@ -92,8 +113,12 @@ export function getLoadConfigMock(): AnyMock {
   return getRuntimeConfig;
 }
 
-export function getLoadSessionStoreMock(): AnyMock {
-  return loadSessionStoreMock;
+export function getSessionEntryMockForTest(): AnyMock {
+  return getSessionEntryMock;
+}
+
+export function getSessionStoreEntriesForTest(): SessionStore {
+  return structuredClone(sessionStoreEntries.value);
 }
 
 export function setSessionStoreEntriesForTest(entries: SessionStore) {
@@ -390,10 +415,12 @@ export const telegramBotRuntimeForTest: TelegramBotRuntimeForTest = {
 };
 export const telegramBotDepsForTest: TelegramBotDeps = {
   getRuntimeConfig,
-  loadSessionStore: loadSessionStoreMock as TelegramBotDeps["loadSessionStore"],
-  resolveStorePath: resolveStorePathMock,
-  readSessionUpdatedAt: readSessionUpdatedAtMock,
-  recordInboundSession: recordInboundSessionMock as TelegramBotDeps["recordInboundSession"],
+  getSessionEntry: getSessionEntryMock,
+  resolveStorePath: (storePath?: string) => storePath ?? sessionStorePath,
+  listSessionEntries: listSessionEntriesMock,
+  patchSessionEntry: patchSessionEntryMock,
+  readSessionUpdatedAt: () => undefined,
+  recordInboundSession: vi.fn() as TelegramBotDeps["recordInboundSession"],
   recordChannelActivity: vi.fn() as TelegramBotDeps["recordChannelActivity"],
   resolveInboundLastRouteSessionKey: ({ route, sessionKey }) =>
     route.lastRoutePolicy === "main" ? route.mainSessionKey : sessionKey,
@@ -487,6 +514,19 @@ export function makeForumGroupMessageCtx(params?: {
   });
 }
 
+const telegramMessageCacheStoreForTest =
+  createPluginStateSyncKeyedStore<PersistedTelegramMessageCacheValue>("telegram", {
+    namespace: TELEGRAM_MESSAGE_CACHE_PERSISTENT_NAMESPACE,
+    maxEntries: 1000,
+  });
+const persistentDedupeStoreForTest = createPluginStateSyncKeyedStore<PersistentDedupeRowForTest>(
+  "persistent-dedupe",
+  {
+    namespace: "entries",
+    maxEntries: 200_000,
+  },
+);
+
 function clearTelegramDispatchDedupeFilesForTest(): void {
   const dir = path.dirname(sessionStorePath);
   if (!existsSync(dir)) {
@@ -506,14 +546,32 @@ beforeEach(() => {
   sessionStoreEntries.value = {};
   rmSync(`${sessionStorePath}.telegram-messages.json`, { force: true });
   clearTelegramDispatchDedupeFilesForTest();
-  loadSessionStoreMock.mockReset();
-  loadSessionStoreMock.mockImplementation(() => sessionStoreEntries.value);
-  resolveStorePathMock.mockReset();
-  resolveStorePathMock.mockImplementation((storePath?: string) => storePath ?? sessionStorePath);
-  readSessionUpdatedAtMock.mockReset();
-  readSessionUpdatedAtMock.mockReturnValue(undefined);
-  recordInboundSessionMock.mockReset();
-  recordInboundSessionMock.mockResolvedValue(undefined);
+  resetTelegramMessageCacheBucketsForTest();
+  telegramMessageCacheStoreForTest.clear();
+  persistentDedupeStoreForTest.clear();
+  getSessionEntryMock.mockReset();
+  getSessionEntryMock.mockImplementation(({ sessionKey }) => sessionStoreEntries.value[sessionKey]);
+  listSessionEntriesMock.mockReset();
+  listSessionEntriesMock.mockImplementation(() =>
+    Object.entries(sessionStoreEntries.value).map(([sessionKey, entry]) => ({
+      sessionKey,
+      entry,
+    })),
+  );
+  patchSessionEntryMock.mockReset();
+  patchSessionEntryMock.mockImplementation(async ({ sessionKey, fallbackEntry, update }) => {
+    const existing = sessionStoreEntries.value[sessionKey] ?? fallbackEntry;
+    if (!existing) {
+      return null;
+    }
+    const patch = await update(existing);
+    if (!patch) {
+      return existing;
+    }
+    const next = { ...existing, ...patch };
+    sessionStoreEntries.value[sessionKey] = next;
+    return next;
+  });
   loadWebMedia.mockReset();
   readChannelAllowFromStore.mockReset();
   readChannelAllowFromStore.mockResolvedValue([]);

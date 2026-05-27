@@ -9,11 +9,10 @@ import {
 } from "./subagent-announce-capture.js";
 import {
   callGateway,
+  getSessionEntry,
   getRuntimeConfig,
-  readSessionEntry,
   readSessionMessagesAsync,
   resolveAgentIdFromSessionKey,
-  resolveStorePath,
 } from "./subagent-announce.runtime.js";
 import { assistantCallsSessionsYield, isSessionsYieldToolResult } from "./subagent-yield-output.js";
 import { extractAssistantText, sanitizeTextContent } from "./tools/session-message-text.js";
@@ -24,19 +23,13 @@ const FAST_TEST_RETRY_INTERVAL_MS = 8;
 type SubagentAnnounceOutputDeps = {
   callGateway: typeof callGateway;
   getRuntimeConfig: typeof getRuntimeConfig;
-  readSessionEntry: typeof readSessionEntry;
   readSessionMessagesAsync: typeof readSessionMessagesAsync;
-  resolveAgentIdFromSessionKey: typeof resolveAgentIdFromSessionKey;
-  resolveStorePath: typeof resolveStorePath;
 };
 
 const defaultSubagentAnnounceOutputDeps: SubagentAnnounceOutputDeps = {
   callGateway,
   getRuntimeConfig,
-  readSessionEntry,
   readSessionMessagesAsync,
-  resolveAgentIdFromSessionKey,
-  resolveStorePath,
 };
 
 let subagentAnnounceOutputDeps: SubagentAnnounceOutputDeps = defaultSubagentAnnounceOutputDeps;
@@ -199,17 +192,21 @@ export async function readSubagentOutput(
 ): Promise<string | undefined> {
   let messages: unknown[] | undefined;
   if (options?.sessionFile) {
-    const transcriptMessages = await subagentAnnounceOutputDeps.readSessionMessagesAsync(
-      sessionKey,
-      undefined,
-      options.sessionFile,
-      {
-        mode: "recent",
-        maxMessages: 100,
-        maxBytes: 1024 * 1024,
-      },
-    );
-    messages = transcriptMessages;
+    const agentId = resolveAgentIdFromSessionKey(sessionKey);
+    const entry = getSessionEntry({ agentId, sessionKey });
+    messages = entry?.sessionId
+      ? await subagentAnnounceOutputDeps.readSessionMessagesAsync(
+          {
+            agentId,
+            sessionId: entry.sessionId,
+          },
+          {
+            mode: "recent",
+            maxMessages: 100,
+            maxBytes: 1024 * 1024,
+          },
+        )
+      : [];
   }
   const history =
     messages === undefined
@@ -519,10 +516,8 @@ export async function buildCompactAnnounceStatsLine(params: {
   startedAt?: number;
   endedAt?: number;
 }) {
-  const cfg = subagentAnnounceOutputDeps.getRuntimeConfig();
-  const agentId = subagentAnnounceOutputDeps.resolveAgentIdFromSessionKey(params.sessionKey);
-  const storePath = subagentAnnounceOutputDeps.resolveStorePath(cfg.session?.store, { agentId });
-  let entry = subagentAnnounceOutputDeps.readSessionEntry(storePath, params.sessionKey);
+  const agentId = resolveAgentIdFromSessionKey(params.sessionKey);
+  let entry = getSessionEntry({ agentId, sessionKey: params.sessionKey });
   const tokenWaitAttempts = isFastTestMode() ? 1 : 3;
   for (let attempt = 0; attempt < tokenWaitAttempts; attempt += 1) {
     const hasTokenData =
@@ -535,7 +530,7 @@ export async function buildCompactAnnounceStatsLine(params: {
     if (!isFastTestMode()) {
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
-    entry = subagentAnnounceOutputDeps.readSessionEntry(storePath, params.sessionKey);
+    entry = getSessionEntry({ agentId, sessionKey: params.sessionKey });
   }
 
   const input = typeof entry?.inputTokens === "number" ? entry.inputTokens : 0;

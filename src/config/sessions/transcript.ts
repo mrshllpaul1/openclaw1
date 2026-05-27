@@ -1,69 +1,33 @@
-import fs from "node:fs";
-import path from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SessionManager } from "@earendil-works/pi-coding-agent";
+import nodePath from "node:path";
 import { redactTranscriptMessage } from "../../agents/transcript-redact.js";
+import type { PersistableSessionMessage } from "../../agents/transcript/session-transcript-types.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import {
+  DEFAULT_AGENT_ID,
+  normalizeAgentId,
+  resolveAgentIdFromSessionKey,
+} from "../../routing/session-key.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
 import { extractAssistantVisibleText } from "../../shared/chat-message-content.js";
+import { resolveOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.js";
 import type { OpenClawConfig } from "../types.openclaw.js";
-import {
-  resolveDefaultSessionStorePath,
-  resolveSessionFilePath,
-  resolveSessionFilePathOptions,
-  resolveSessionTranscriptPath,
-} from "./paths.js";
-import { resolveAndPersistSessionFile } from "./session-file.js";
-import { loadSessionStore, resolveSessionStoreEntry } from "./store.js";
-import { parseSessionThreadInfo } from "./thread-info.js";
+import { resolveAndPersistSessionTranscriptScope } from "./session-scope.js";
+import { getSessionEntry, normalizeSessionRowKey } from "./store.js";
 import { appendSessionTranscriptMessage } from "./transcript-append.js";
 import { resolveMirroredTranscriptText } from "./transcript-mirror.js";
-import { streamSessionTranscriptLinesReverse } from "./transcript-stream.js";
 import {
-  runWithOwnedSessionTranscriptWriteLock,
-  runWithOwnedSessionTranscriptWritePublication,
-} from "./transcript-write-context.js";
+  hasSqliteSessionTranscriptEvents,
+  loadSqliteSessionTranscriptEvents,
+} from "./transcript-store.sqlite.js";
 import type { SessionEntry } from "./types.js";
 
-let piCodingAgentModulePromise: Promise<typeof import("@earendil-works/pi-coding-agent")> | null =
-  null;
-
-async function loadPiCodingAgentModule(): Promise<
-  typeof import("@earendil-works/pi-coding-agent")
-> {
-  piCodingAgentModulePromise ??= import("@earendil-works/pi-coding-agent");
-  return await piCodingAgentModulePromise;
-}
-
-async function ensureSessionHeader(params: {
-  sessionFile: string;
-  sessionId: string;
-}): Promise<void> {
-  if (fs.existsSync(params.sessionFile)) {
-    return;
-  }
-  const { CURRENT_SESSION_VERSION } = await loadPiCodingAgentModule();
-  await fs.promises.mkdir(path.dirname(params.sessionFile), { recursive: true });
-  const header = {
-    type: "session",
-    version: CURRENT_SESSION_VERSION,
-    id: params.sessionId,
-    timestamp: new Date().toISOString(),
-    cwd: process.cwd(),
-  };
-  await fs.promises.writeFile(params.sessionFile, `${JSON.stringify(header)}\n`, {
-    encoding: "utf-8",
-    mode: 0o600,
-  });
-}
-
 export type SessionTranscriptAppendResult =
-  | { ok: true; sessionFile: string; messageId: string }
+  | { ok: true; messageId: string; sessionFile?: string }
   | { ok: false; reason: string };
 
-export type SessionTranscriptUpdateMode = "inline" | "file-only" | "none";
+export type SessionTranscriptUpdateMode = "inline" | "signal-only" | "none";
 
-export type SessionTranscriptAssistantMessage = Parameters<SessionManager["appendMessage"]>[0] & {
+export type SessionTranscriptAssistantMessage = PersistableSessionMessage & {
   role: "assistant";
 };
 
@@ -76,11 +40,104 @@ type AssistantTranscriptText = {
 export type LatestAssistantTranscriptText = AssistantTranscriptText;
 export type TailAssistantTranscriptText = AssistantTranscriptText;
 
-function parseAssistantTranscriptText(
-  line: string,
+type TranscriptQueryScope = {
+  agentId?: string;
+  sessionId?: string;
+};
+
+type TranscriptSessionStoreTarget = {
+  agentId: string;
+  path?: string;
+};
+
+function parseCanonicalSessionStorePath(
+  storePath: string,
+): { agentId: string; stateDir: string } | undefined {
+  const resolved = nodePath.resolve(storePath);
+  if (nodePath.basename(resolved) !== "sessions.json") {
+    return undefined;
+  }
+  const sessionsDir = nodePath.dirname(resolved);
+  if (nodePath.basename(sessionsDir) !== "sessions") {
+    return undefined;
+  }
+  const agentDir = nodePath.dirname(sessionsDir);
+  const agentsDir = nodePath.dirname(agentDir);
+  if (nodePath.basename(agentsDir) !== "agents") {
+    return undefined;
+  }
+  const agentId = nodePath.basename(agentDir);
+  if (!agentId) {
+    return undefined;
+  }
+  return {
+    agentId: normalizeAgentId(agentId),
+    stateDir: nodePath.dirname(agentsDir),
+  };
+}
+
+function resolveTranscriptSessionStoreTarget(params: {
+  agentId: string;
+  storePath?: string;
+}): TranscriptSessionStoreTarget {
+  const agentId = normalizeAgentId(params.agentId);
+  const storePath = params.storePath?.trim();
+  if (!storePath || storePath === "(sqlite)") {
+    return { agentId };
+  }
+  const parsed = parseCanonicalSessionStorePath(storePath);
+  if (parsed) {
+    return {
+      agentId: parsed.agentId,
+      path: resolveOpenClawAgentSqlitePath({
+        agentId: parsed.agentId,
+        env: {
+          ...process.env,
+          OPENCLAW_STATE_DIR: parsed.stateDir,
+        },
+      }),
+    };
+  }
+  if (nodePath.extname(storePath) === ".json") {
+    return { agentId };
+  }
+  return {
+    agentId,
+    path: storePath,
+  };
+}
+
+function hasTranscriptQueryScope(scope?: TranscriptQueryScope | string): scope is {
+  agentId: string;
+  sessionId: string;
+} {
+  return typeof scope !== "string" && Boolean(scope?.agentId?.trim() && scope.sessionId?.trim());
+}
+
+function loadScopedSqliteTranscriptEvents(
+  scope?: TranscriptQueryScope | string,
+): unknown[] | undefined {
+  if (!hasTranscriptQueryScope(scope)) {
+    return undefined;
+  }
+  try {
+    if (!hasSqliteSessionTranscriptEvents(scope)) {
+      return undefined;
+    }
+    return loadSqliteSessionTranscriptEvents(scope).map((entry) => entry.event);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseAssistantTranscriptEventText(
+  event: unknown,
   options?: { excludeTranscriptOnlyOpenClawAssistant?: boolean },
 ): AssistantTranscriptText | undefined {
-  const parsed = JSON.parse(line) as {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return undefined;
+  }
+  const parsed = event as {
     id?: unknown;
     message?: unknown;
   };
@@ -119,97 +176,86 @@ function isTranscriptOnlyOpenClawAssistantMessage(message: {
   );
 }
 
-export async function resolveSessionTranscriptFile(params: {
+function isTranscriptMessageEvent(event: unknown): boolean {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    return false;
+  }
+  const parsed = event as { message?: unknown; type?: unknown };
+  return parsed.type === "message" && Boolean(parsed.message) && typeof parsed.message === "object";
+}
+
+export async function resolveSessionTranscriptTarget(params: {
   sessionId: string;
   sessionKey: string;
   sessionEntry: SessionEntry | undefined;
-  sessionStore?: Record<string, SessionEntry>;
-  storePath?: string;
   agentId: string;
   threadId?: string | number;
-}): Promise<{ sessionFile: string; sessionEntry: SessionEntry | undefined }> {
-  const sessionPathOpts = resolveSessionFilePathOptions({
-    agentId: params.agentId,
-    storePath: params.storePath,
-  });
-  let sessionFile = resolveSessionFilePath(params.sessionId, params.sessionEntry, sessionPathOpts);
+}): Promise<{ agentId: string; sessionId: string; sessionEntry: SessionEntry | undefined }> {
   let sessionEntry = params.sessionEntry;
 
-  if (params.sessionStore && params.storePath) {
-    const threadIdFromSessionKey = parseSessionThreadInfo(params.sessionKey).threadId;
-    const fallbackSessionFile = !sessionEntry?.sessionFile
-      ? resolveSessionTranscriptPath(
-          params.sessionId,
-          params.agentId,
-          params.threadId ?? threadIdFromSessionKey,
-        )
-      : undefined;
-    const resolvedSessionFile = await resolveAndPersistSessionFile({
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-      sessionStore: params.sessionStore,
-      storePath: params.storePath,
-      sessionEntry,
-      agentId: sessionPathOpts?.agentId,
-      sessionsDir: sessionPathOpts?.sessionsDir,
-      fallbackSessionFile,
-    });
-    sessionFile = resolvedSessionFile.sessionFile;
-    sessionEntry = resolvedSessionFile.sessionEntry;
-  }
+  const resolvedTranscript = await resolveAndPersistSessionTranscriptScope({
+    sessionId: params.sessionId,
+    sessionKey: params.sessionKey,
+    sessionEntry,
+    agentId: params.agentId,
+  });
+  sessionEntry = resolvedTranscript.sessionEntry;
 
   return {
-    sessionFile,
+    agentId: resolvedTranscript.agentId,
+    sessionId: resolvedTranscript.sessionId,
     sessionEntry,
   };
 }
 
-export async function readLatestAssistantTextFromSessionTranscript(
-  sessionFile: string | undefined,
-): Promise<LatestAssistantTranscriptText | undefined> {
-  if (!sessionFile?.trim()) {
-    return undefined;
-  }
+export async function resolveSessionTranscriptFile(params: {
+  sessionId: string;
+  sessionKey: string;
+  sessionEntry: SessionEntry | undefined;
+  agentId: string;
+  threadId?: string | number;
+  sessionStore?: Record<string, SessionEntry>;
+  storePath?: string;
+}): Promise<{ agentId: string; sessionId: string; sessionEntry: SessionEntry | undefined }> {
+  return await resolveSessionTranscriptTarget(params);
+}
 
-  for await (const line of streamSessionTranscriptLinesReverse(sessionFile)) {
-    try {
-      const assistantText = parseAssistantTranscriptText(line, {
+export async function readLatestAssistantTextFromSessionTranscript(
+  scope: TranscriptQueryScope | string,
+): Promise<LatestAssistantTranscriptText | undefined> {
+  const scopedEvents = loadScopedSqliteTranscriptEvents(scope);
+  if (scopedEvents) {
+    for (const event of scopedEvents.toReversed()) {
+      const assistantText = parseAssistantTranscriptEventText(event, {
         excludeTranscriptOnlyOpenClawAssistant: true,
       });
       if (assistantText) {
         return assistantText;
       }
-    } catch {
-      continue;
     }
+    return undefined;
   }
+
   return undefined;
 }
 
 export async function readTailAssistantTextFromSessionTranscript(
-  sessionFile: string | undefined,
+  scope: TranscriptQueryScope | string,
 ): Promise<TailAssistantTranscriptText | undefined> {
-  if (!sessionFile?.trim()) {
+  const scopedEvents = loadScopedSqliteTranscriptEvents(scope);
+  if (scopedEvents) {
+    for (const event of scopedEvents.toReversed()) {
+      const assistantText = parseAssistantTranscriptEventText(event);
+      if (assistantText) {
+        return assistantText;
+      }
+      if (isTranscriptMessageEvent(event)) {
+        return undefined;
+      }
+    }
     return undefined;
   }
 
-  for await (const line of streamSessionTranscriptLinesReverse(sessionFile)) {
-    try {
-      const parsed = JSON.parse(line) as { message?: unknown };
-      // Skip non-message entries (e.g. `openclaw.cache-ttl` custom events) so
-      // a metadata line emitted after the canonical assistant turn doesn't
-      // make the tail reader fall through to "no assistant tail" and cause
-      // persistTextTurnTranscript to append a duplicate. Stop at any real
-      // message entry — a user turn means a new turn has started and a
-      // matching reply is a legitimate repeat, not a gap-fill duplicate.
-      if (!parsed.message || typeof parsed.message !== "object") {
-        continue;
-      }
-      return parseAssistantTranscriptText(line);
-    } catch {
-      continue;
-    }
-  }
   return undefined;
 }
 
@@ -219,8 +265,6 @@ export async function appendAssistantMessageToSessionTranscript(params: {
   text?: string;
   mediaUrls?: string[];
   idempotencyKey?: string;
-  /** Optional override for store path (mostly for tests). */
-  storePath?: string;
   updateMode?: SessionTranscriptUpdateMode;
   config?: OpenClawConfig;
 }): Promise<SessionTranscriptAppendResult> {
@@ -240,7 +284,6 @@ export async function appendAssistantMessageToSessionTranscript(params: {
   return appendExactAssistantMessageToSessionTranscript({
     agentId: params.agentId,
     sessionKey,
-    storePath: params.storePath,
     idempotencyKey: params.idempotencyKey,
     updateMode: params.updateMode,
     config: params.config,
@@ -273,9 +316,9 @@ export async function appendAssistantMessageToSessionTranscript(params: {
 export async function appendExactAssistantMessageToSessionTranscript(params: {
   agentId?: string;
   sessionKey: string;
+  storePath?: string;
   message: SessionTranscriptAssistantMessage;
   idempotencyKey?: string;
-  storePath?: string;
   updateMode?: SessionTranscriptUpdateMode;
   config?: OpenClawConfig;
 }): Promise<SessionTranscriptAppendResult> {
@@ -287,26 +330,28 @@ export async function appendExactAssistantMessageToSessionTranscript(params: {
     return { ok: false, reason: "message role must be assistant" };
   }
 
-  const storePath = params.storePath ?? resolveDefaultSessionStorePath(params.agentId);
-  const store = loadSessionStore(storePath, { skipCache: true });
-  const resolved = resolveSessionStoreEntry({ store, sessionKey });
-  const entry = resolved.existing;
+  const agentId = normalizeAgentId(
+    params.agentId ?? resolveAgentIdFromSessionKey(sessionKey) ?? DEFAULT_AGENT_ID,
+  );
+  const normalizedKey = normalizeSessionRowKey(sessionKey);
+  const target = resolveTranscriptSessionStoreTarget({ agentId, storePath: params.storePath });
+  const entry = getSessionEntry({
+    agentId: target.agentId,
+    ...(target.path ? { path: target.path } : {}),
+    sessionKey: normalizedKey,
+  });
   if (!entry?.sessionId) {
     return { ok: false, reason: `unknown sessionKey: ${sessionKey}` };
   }
 
-  let sessionFile: string;
   try {
-    const resolvedSessionFile = await resolveAndPersistSessionFile({
+    await resolveAndPersistSessionTranscriptScope({
       sessionId: entry.sessionId,
-      sessionKey: resolved.normalizedKey,
-      sessionStore: store,
-      storePath,
+      sessionKey: normalizedKey,
       sessionEntry: entry,
-      agentId: params.agentId,
-      sessionsDir: path.dirname(storePath),
+      agentId: target.agentId,
+      ...(target.path ? { path: target.path } : {}),
     });
-    sessionFile = resolvedSessionFile.sessionFile;
   } catch (err) {
     return {
       ok: false,
@@ -314,60 +359,59 @@ export async function appendExactAssistantMessageToSessionTranscript(params: {
     };
   }
 
-  return await runWithOwnedSessionTranscriptWriteLock(
-    { sessionFile, sessionKey: resolved.normalizedKey },
-    async () => {
-      const explicitIdempotencyKey =
-        params.idempotencyKey ??
-        ((params.message as { idempotencyKey?: unknown }).idempotencyKey as string | undefined);
-      const latestEquivalentAssistantId = isRedundantDeliveryMirror(params.message)
-        ? await findLatestEquivalentAssistantMessageId(sessionFile, params.message, params.config)
-        : undefined;
-      if (latestEquivalentAssistantId) {
-        return { ok: true, sessionFile, messageId: latestEquivalentAssistantId };
-      }
-      const message = {
-        ...params.message,
-        ...(explicitIdempotencyKey ? { idempotencyKey: explicitIdempotencyKey } : {}),
-      } as Parameters<SessionManager["appendMessage"]>[0];
-      const {
-        messageId,
-        message: appendedMessage,
-        appended,
-      } = await runWithOwnedSessionTranscriptWritePublication(
-        { sessionFile, sessionKey: resolved.normalizedKey },
-        async () => {
-          await ensureSessionHeader({ sessionFile, sessionId: entry.sessionId });
-          return await appendSessionTranscriptMessage({
-            transcriptPath: sessionFile,
-            message,
-            ...(explicitIdempotencyKey ? { idempotencyLookup: "scan" } : {}),
-            config: params.config,
-          });
-        },
-      );
-      if (!appended) {
-        return { ok: true, sessionFile, messageId };
-      }
+  const explicitIdempotencyKey =
+    params.idempotencyKey ??
+    ((params.message as { idempotencyKey?: unknown }).idempotencyKey as string | undefined);
+  const message = {
+    ...params.message,
+    ...(explicitIdempotencyKey ? { idempotencyKey: explicitIdempotencyKey } : {}),
+  };
+  const dedupeLatestAssistantText = isRedundantDeliveryMirror(params.message)
+    ? extractAssistantMessageText(
+        redactTranscriptMessage(
+          message,
+          params.config,
+        ) as unknown as SessionTranscriptAssistantMessage,
+      )
+    : null;
+  const appended = await appendSessionTranscriptMessage({
+    agentId: target.agentId,
+    ...(target.path ? { path: target.path } : {}),
+    ...(dedupeLatestAssistantText ? { dedupeLatestAssistantText } : {}),
+    ...(explicitIdempotencyKey ? { idempotencyLookup: "scan" } : {}),
+    message,
+    sessionId: entry.sessionId,
+    config: params.config,
+  });
+  if (!appended) {
+    return { ok: false, reason: "message skipped" };
+  }
+  const { messageId, message: appendedMessage } = appended;
+  if (!appended.appended) {
+    return { ok: true, messageId };
+  }
 
-      switch (params.updateMode ?? "inline") {
-        case "inline":
-          emitSessionTranscriptUpdate({
-            sessionFile,
-            sessionKey,
-            message: appendedMessage,
-            messageId,
-          });
-          break;
-        case "file-only":
-          emitSessionTranscriptUpdate({ sessionFile, sessionKey });
-          break;
-        case "none":
-          break;
-      }
-      return { ok: true, sessionFile, messageId };
-    },
-  );
+  switch (params.updateMode ?? "inline") {
+    case "inline":
+      emitSessionTranscriptUpdate({
+        agentId: target.agentId,
+        sessionId: entry.sessionId,
+        sessionKey,
+        message: appendedMessage,
+        messageId,
+      });
+      break;
+    case "signal-only":
+      emitSessionTranscriptUpdate({
+        agentId: target.agentId,
+        sessionId: entry.sessionId,
+        sessionKey,
+      });
+      break;
+    case "none":
+      break;
+  }
+  return { ok: true, messageId };
 }
 
 function isRedundantDeliveryMirror(message: SessionTranscriptAssistantMessage): boolean {
@@ -391,47 +435,4 @@ function extractAssistantMessageText(message: SessionTranscriptAssistantMessage)
     .map((part) => part.text.trim());
 
   return parts.length > 0 ? parts.join("\n").trim() : null;
-}
-
-async function findLatestEquivalentAssistantMessageId(
-  transcriptPath: string,
-  message: SessionTranscriptAssistantMessage,
-  config?: OpenClawConfig,
-): Promise<string | undefined> {
-  const expectedText = extractAssistantMessageText(
-    redactTranscriptMessage(message, config) as unknown as SessionTranscriptAssistantMessage,
-  );
-  if (!expectedText) {
-    return undefined;
-  }
-
-  for await (const line of streamSessionTranscriptLinesReverse(transcriptPath)) {
-    try {
-      const parsed = JSON.parse(line) as {
-        id?: unknown;
-        message?: SessionTranscriptAssistantMessage;
-      };
-      const candidate = parsed.message;
-      if (!candidate || candidate.role !== "assistant") {
-        continue;
-      }
-      const candidateText = extractAssistantMessageText(
-        redactTranscriptMessage(
-          candidate as AgentMessage,
-          config,
-        ) as unknown as SessionTranscriptAssistantMessage,
-      );
-      if (candidateText !== expectedText) {
-        return undefined;
-      }
-      if (typeof parsed.id === "string" && parsed.id) {
-        return parsed.id;
-      }
-      return undefined;
-    } catch {
-      continue;
-    }
-  }
-
-  return undefined;
 }

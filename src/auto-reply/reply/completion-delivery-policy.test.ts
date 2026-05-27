@@ -1,12 +1,45 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import type { DeliveryContext } from "../../utils/delivery-context.types.js";
 import {
   completionRequiresMessageToolDelivery,
   resolveCompletionChatType,
   shouldRouteCompletionThroughRequesterSession,
 } from "./completion-delivery-policy.js";
 
+type ResolveCompletionChatTypeCase = {
+  name: string;
+  requesterSessionKey: string;
+  requesterSessionOrigin?: DeliveryContext;
+  expected: string;
+};
+
 describe("completion delivery policy", () => {
-  it.each([
+  beforeAll(() => {
+    resolveCompletionChatType({ requesterSessionKey: "agent:main:whatsapp:warmup@g.us" });
+    resolveCompletionChatType({
+      requesterSessionKey: "agent:main:discord:guild-warmup:channel-warmup",
+    });
+  });
+
+  it.each<ResolveCompletionChatTypeCase>([
+    {
+      name: "typed group origin",
+      requesterSessionKey: "agent:main:telegram:group:-100123",
+      requesterSessionOrigin: { channel: "telegram", to: "-100123", chatType: "group" },
+      expected: "group",
+    },
+    {
+      name: "typed channel origin",
+      requesterSessionKey: "agent:main:slack:channel:C123",
+      requesterSessionOrigin: { channel: "slack", to: "channel:C123", chatType: "channel" },
+      expected: "channel",
+    },
+    {
+      name: "typed direct origin",
+      requesterSessionKey: "agent:main:discord:dm:U123",
+      requesterSessionOrigin: { channel: "discord", to: "user:U123", chatType: "direct" },
+      expected: "direct",
+    },
     {
       name: "canonical group key",
       requesterSessionKey: "agent:main:telegram:group:-100123",
@@ -32,17 +65,28 @@ describe("completion delivery policy", () => {
       requesterSessionKey: "agent:main:whatsapp:123@g.us",
       expected: "group",
     },
-  ])("infers $name", ({ requesterSessionKey, expected }) => {
-    expect(resolveCompletionChatType({ requesterSessionKey })).toBe(expected);
+  ])("infers $name", ({ requesterSessionKey, requesterSessionOrigin, expected }) => {
+    expect(resolveCompletionChatType({ requesterSessionKey, requesterSessionOrigin })).toBe(
+      expected,
+    );
   });
 
-  it("prefers explicit session chat type over key inference", () => {
+  it("prefers explicit session chat type over typed origin", () => {
     expect(
       resolveCompletionChatType({
         requesterSessionKey: "agent:main:slack:channel:C123",
         requesterEntry: { chatType: "direct" },
       }),
     ).toBe("direct");
+  });
+
+  it("prefers typed delivery-context chat type over target prefix", () => {
+    expect(
+      resolveCompletionChatType({
+        requesterSessionKey: "agent:main:opaque:legacy-key",
+        requesterSessionOrigin: { channel: "notifychat", to: "123", chatType: "group" },
+      }),
+    ).toBe("group");
   });
 
   it.each([
@@ -65,13 +109,15 @@ describe("completion delivery policy", () => {
     expect(
       completionRequiresMessageToolDelivery({
         cfg: {},
-        requesterSessionKey: "agent:main:whatsapp:123@g.us",
+        requesterSessionKey: "agent:main:whatsapp:group:123@g.us",
+        requesterSessionOrigin: { channel: "whatsapp", to: "123@g.us", chatType: "group" },
       }),
     ).toBe(false);
     expect(
       completionRequiresMessageToolDelivery({
         cfg: {},
-        requesterSessionKey: "agent:main:discord:guild-123:channel-456",
+        requesterSessionKey: "agent:main:discord:guild:123:channel:456",
+        requesterSessionOrigin: { channel: "discord", to: "channel:456", chatType: "channel" },
       }),
     ).toBe(false);
   });
@@ -81,6 +127,7 @@ describe("completion delivery policy", () => {
       completionRequiresMessageToolDelivery({
         cfg: { messages: { groupChat: { visibleReplies: "automatic" } } },
         requesterSessionKey: "agent:main:slack:channel:C123",
+        requesterSessionOrigin: { channel: "slack", to: "channel:C123", chatType: "channel" },
       }),
     ).toBe(false);
     expect(
@@ -96,21 +143,47 @@ describe("completion delivery policy", () => {
       completionRequiresMessageToolDelivery({
         cfg: {},
         requesterSessionKey: "agent:main:discord:dm:U123",
+        requesterSessionOrigin: { channel: "discord", to: "user:U123", chatType: "direct" },
       }),
     ).toBe(false);
     expect(
       completionRequiresMessageToolDelivery({
         cfg: { messages: { visibleReplies: "message_tool" } },
         requesterSessionKey: "agent:main:discord:dm:U123",
+        requesterSessionOrigin: { channel: "discord", to: "user:U123", chatType: "direct" },
       }),
     ).toBe(true);
   });
 
   it("routes group and channel task completions through the requester session", () => {
-    expect(shouldRouteCompletionThroughRequesterSession("agent:main:whatsapp:123@g.us")).toBe(true);
     expect(
-      shouldRouteCompletionThroughRequesterSession("agent:main:discord:guild-123:channel-456"),
+      shouldRouteCompletionThroughRequesterSession({
+        requesterSessionKey: "agent:main:whatsapp:group:123@g.us",
+        requesterSessionOrigin: { channel: "whatsapp", to: "123@g.us", chatType: "group" },
+      }),
     ).toBe(true);
-    expect(shouldRouteCompletionThroughRequesterSession("agent:main:discord:dm:U123")).toBe(false);
+    expect(
+      shouldRouteCompletionThroughRequesterSession({
+        requesterSessionKey: "agent:main:discord:guild:123:channel:456",
+        requesterSessionOrigin: { channel: "discord", to: "channel:456", chatType: "channel" },
+      }),
+    ).toBe(true);
+    expect(
+      shouldRouteCompletionThroughRequesterSession({
+        requesterSessionKey: "agent:main:discord:guild-123:channel-456",
+      }),
+    ).toBe(true);
+    expect(
+      shouldRouteCompletionThroughRequesterSession({
+        requesterSessionKey: "agent:main:discord:dm:U123",
+        requesterSessionOrigin: { channel: "discord", to: "user:U123", chatType: "direct" },
+      }),
+    ).toBe(false);
+    expect(
+      shouldRouteCompletionThroughRequesterSession({
+        requesterSessionKey: "agent:main:opaque:legacy-key",
+        requesterSessionOrigin: { channel: "notifychat", to: "123", chatType: "channel" },
+      }),
+    ).toBe(true);
   });
 });

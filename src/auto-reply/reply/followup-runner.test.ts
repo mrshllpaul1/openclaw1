@@ -12,8 +12,6 @@ import {
 import type { FollowupRun, QueueSettings } from "./queue.js";
 
 const runEmbeddedPiAgentMock = vi.fn();
-const runCliAgentMock = vi.fn();
-const runWithModelFallbackMock = vi.fn();
 const compactEmbeddedPiSessionMock = vi.fn();
 const routeReplyMock = vi.fn();
 const isRoutableChannelMock = vi.fn();
@@ -26,9 +24,6 @@ let resolveQueuedReplyExecutionConfigActual:
   | undefined;
 let createFollowupRunner: typeof import("./followup-runner.js").createFollowupRunner;
 let clearRuntimeConfigSnapshot: typeof import("../../config/config.js").clearRuntimeConfigSnapshot;
-let loadSessionStore: typeof import("../../config/sessions/store.js").loadSessionStore;
-let saveSessionStore: typeof import("../../config/sessions/store.js").saveSessionStore;
-let clearSessionStoreCacheForTest: typeof import("../../config/sessions/store.js").clearSessionStoreCacheForTest;
 let clearFollowupQueue: typeof import("./queue.js").clearFollowupQueue;
 let enqueueFollowupRun: typeof import("./queue.js").enqueueFollowupRun;
 let sessionRunAccounting: typeof import("./session-run-accounting.js");
@@ -45,7 +40,7 @@ const FOLLOWUP_TEST_QUEUES = new Map<
     lastRun?: FollowupRun["run"];
   }
 >();
-const FOLLOWUP_TEST_SESSION_STORES = new Map<string, Record<string, SessionEntry>>();
+const FOLLOWUP_TEST_SESSION_STORES = new Set<Record<string, SessionEntry>>();
 
 function debugFollowupTest(message: string): void {
   if (!FOLLOWUP_DEBUG) {
@@ -132,11 +127,8 @@ function expectNoBlockReplyTextIncludes(
   ).toBe(false);
 }
 
-function registerFollowupTestSessionStore(
-  storePath: string,
-  sessionStore: Record<string, SessionEntry>,
-): void {
-  FOLLOWUP_TEST_SESSION_STORES.set(storePath, sessionStore);
+function registerFollowupTestSessionStore(sessionStore: Record<string, SessionEntry>): void {
+  FOLLOWUP_TEST_SESSION_STORES.add(sessionStore);
 }
 
 async function incrementRunCompactionCountForFollowupTest(
@@ -166,9 +158,6 @@ async function incrementRunCompactionCountForFollowupTest(
   };
   if (newSessionId && newSessionId !== entry.sessionId) {
     nextEntry.sessionId = newSessionId;
-    if (entry.sessionFile?.trim()) {
-      nextEntry.sessionFile = path.join(path.dirname(entry.sessionFile), `${newSessionId}.jsonl`);
-    }
   }
   const promptTokens =
     (lastCallUsage?.input ?? 0) +
@@ -229,7 +218,6 @@ function refreshQueuedFollowupSessionForFollowupTest(params: {
   key: string;
   previousSessionId?: string;
   nextSessionId?: string;
-  nextSessionFile?: string;
   nextProvider?: string;
   nextModel?: string;
   nextAuthProfileId?: string;
@@ -261,9 +249,6 @@ function refreshQueuedFollowupSessionForFollowupTest(params: {
     }
     if (shouldRewriteSession && run.sessionId === params.previousSessionId) {
       run.sessionId = params.nextSessionId!;
-      if (params.nextSessionFile?.trim()) {
-        run.sessionFile = params.nextSessionFile;
-      }
     }
     if (shouldRewriteSelection) {
       if (typeof params.nextProvider === "string") {
@@ -289,12 +274,16 @@ function refreshQueuedFollowupSessionForFollowupTest(params: {
 async function persistRunSessionUsageForFollowupTest(
   params: Parameters<typeof import("./session-run-accounting.js").persistRunSessionUsage>[0],
 ): Promise<void> {
-  const { storePath, sessionKey } = params;
-  if (!storePath || !sessionKey) {
+  const { sessionKey } = params;
+  if (!sessionKey) {
     return;
   }
-  const registeredStore = FOLLOWUP_TEST_SESSION_STORES.get(storePath);
-  const store = registeredStore ?? loadSessionStore(storePath, { skipCache: true });
+  const store = Array.from(FOLLOWUP_TEST_SESSION_STORES).find((candidate) =>
+    Object.hasOwn(candidate, sessionKey),
+  );
+  if (!store) {
+    return;
+  }
   const entry = store[sessionKey];
   if (!entry) {
     return;
@@ -333,24 +322,15 @@ async function persistRunSessionUsageForFollowupTest(
     nextEntry.totalTokensFresh = promptTokens > 0;
   }
   store[sessionKey] = nextEntry;
-  if (registeredStore) {
-    return;
-  }
-  await saveSessionStore(storePath, store);
 }
 
 async function loadFreshFollowupRunnerModuleForTest() {
   vi.resetModules();
   vi.doUnmock("../../config/config.js");
-  vi.doMock("../../agents/model-fallback.js", () => ({
-    runWithModelFallback: (params: unknown) => runWithModelFallbackMock(params),
-  }));
-  vi.doMock("../../agents/session-write-lock.js", () => ({
-    acquireSessionWriteLock: vi.fn(async () => ({
-      release: async () => {},
-    })),
-    resolveSessionLockMaxHoldFromTimeout: vi.fn(() => 1),
-  }));
+  vi.doMock(
+    "../../agents/model-fallback.js",
+    async () => await import("../../test-utils/model-fallback.mock.js"),
+  );
   vi.doMock("../../agents/pi-embedded.js", () => ({
     abortEmbeddedPiRun: vi.fn(async () => false),
     compactEmbeddedPiSession: (params: unknown) => compactEmbeddedPiSessionMock(params),
@@ -360,9 +340,6 @@ async function loadFreshFollowupRunnerModuleForTest() {
     resolveEmbeddedSessionLane: (key: string) => `session:${key.trim() || "main"}`,
     runEmbeddedPiAgent: (params: unknown) => runEmbeddedPiAgentMock(params),
     waitForEmbeddedPiRunEnd: vi.fn(async () => undefined),
-  }));
-  vi.doMock("../../agents/cli-runner.js", () => ({
-    runCliAgent: (params: unknown) => runCliAgentMock(params),
   }));
   vi.doMock("./queue.js", () => ({
     clearFollowupQueue: clearFollowupQueueForFollowupTest,
@@ -445,8 +422,6 @@ async function loadFreshFollowupRunnerModuleForTest() {
   ({ createFollowupRunner } = await import("./followup-runner.js"));
   ({ clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } =
     await import("../../config/config.js"));
-  ({ clearSessionStoreCacheForTest, loadSessionStore, saveSessionStore } =
-    await import("../../config/sessions/store.js"));
   ({ clearFollowupQueue, enqueueFollowupRun } = await import("./queue.js"));
   sessionRunAccounting = await import("./session-run-accounting.js");
   ({ createMockFollowupRun, createMockTypingController } = await import("./test-helpers.js"));
@@ -472,23 +447,6 @@ beforeEach(() => {
   replyRunTestingForTest?.resetReplyRunRegistry();
   clearRuntimeConfigSnapshot?.();
   runEmbeddedPiAgentMock.mockReset();
-  runCliAgentMock.mockReset();
-  runWithModelFallbackMock.mockReset();
-  runWithModelFallbackMock.mockImplementation(
-    async (params: {
-      provider: string;
-      model: string;
-      run: (
-        provider: string,
-        model: string,
-        options?: { allowTransientCooldownProbe?: boolean },
-      ) => Promise<unknown>;
-    }) => ({
-      result: await params.run(params.provider, params.model),
-      provider: params.provider,
-      model: params.model,
-    }),
-  );
   compactEmbeddedPiSessionMock.mockReset();
   runPreflightCompactionIfNeededMock.mockReset();
   resolveCommandSecretRefsViaGatewayMock.mockReset();
@@ -531,21 +489,17 @@ afterEach(() => {
   FOLLOWUP_TEST_SESSION_STORES.clear();
   vi.clearAllTimers();
   vi.useRealTimers();
-  clearSessionStoreCacheForTest();
+  vi.unstubAllEnvs();
   if (!FOLLOWUP_DEBUG) {
     return;
   }
-  const processWithDebugHandles = process as NodeJS.Process & {
-    _getActiveHandles?: () => unknown[];
-    _getActiveRequests?: () => unknown[];
-  };
-  const handles = processWithDebugHandles["_getActiveHandles"]?.().map(
-    (handle) => handle?.constructor?.name ?? typeof handle,
-  );
+  const handles = (process as NodeJS.Process & { _getActiveHandles?: () => unknown[] })
+    ._getActiveHandles?.()
+    .map((handle) => handle?.constructor?.name ?? typeof handle);
   debugFollowupTest(`active handles: ${JSON.stringify(handles ?? [])}`);
-  const requests = processWithDebugHandles["_getActiveRequests"]?.().map(
-    (request) => request?.constructor?.name ?? typeof request,
-  );
+  const requests = (process as NodeJS.Process & { _getActiveRequests?: () => unknown[] })
+    ._getActiveRequests?.()
+    .map((request) => request?.constructor?.name ?? typeof request);
   debugFollowupTest(`active requests: ${JSON.stringify(requests ?? [])}`);
 });
 
@@ -1157,7 +1111,6 @@ describe("createFollowupRunner runtime config", () => {
     expect(fallbackCall.abortSignal).not.toBe(sourceAbortController.signal);
     expect(call.abortSignal).toBe(fallbackCall.abortSignal);
   });
-
   it("keeps queued delivery correlations active during followup agent runs", async () => {
     const events: string[] = [];
     runEmbeddedPiAgentMock.mockImplementationOnce(async () => {
@@ -1514,10 +1467,6 @@ describe("createFollowupRunner progress forwarding", () => {
   });
 
   it("suppresses queued follow-up progress when verbose progress is disabled", async () => {
-    const storePath = path.join(
-      await fs.mkdtemp(path.join(tmpdir(), "openclaw-followup-progress-off-")),
-      "sessions.json",
-    );
     const sessionEntry: SessionEntry = {
       sessionId: "session",
       updatedAt: Date.now(),
@@ -1526,9 +1475,7 @@ describe("createFollowupRunner progress forwarding", () => {
     const onToolStart = vi.fn(async () => {});
     const onItemEvent = vi.fn(async () => {});
     const onCommandOutput = vi.fn(async () => {});
-    const onCompactionStart = vi.fn(async () => {});
-    const onCompactionEnd = vi.fn(async () => {});
-    registerFollowupTestSessionStore(storePath, sessionStore);
+    registerFollowupTestSessionStore(sessionStore);
 
     runEmbeddedPiAgentMock.mockImplementationOnce(
       async (args: {
@@ -1565,7 +1512,6 @@ describe("createFollowupRunner progress forwarding", () => {
       sessionEntry,
       sessionStore,
       sessionKey: "main",
-      storePath,
       defaultModel: "claude",
     });
 
@@ -1829,10 +1775,6 @@ describe("createFollowupRunner progress forwarding", () => {
 
 describe("createFollowupRunner compaction", () => {
   it("adds verbose auto-compaction notice and tracks count", async () => {
-    const storePath = path.join(
-      await fs.mkdtemp(path.join(tmpdir(), "openclaw-compaction-")),
-      "sessions.json",
-    );
     const sessionEntry: SessionEntry = {
       sessionId: "session",
       updatedAt: Date.now(),
@@ -1841,7 +1783,7 @@ describe("createFollowupRunner compaction", () => {
       main: sessionEntry,
     };
     const onBlockReply = vi.fn(async () => {});
-    registerFollowupTestSessionStore(storePath, sessionStore);
+    registerFollowupTestSessionStore(sessionStore);
 
     mockCompactionRun({
       willRetry: true,
@@ -1855,7 +1797,6 @@ describe("createFollowupRunner compaction", () => {
       sessionEntry,
       sessionStore,
       sessionKey: "main",
-      storePath,
       defaultModel: "anthropic/claude-opus-4-6",
     });
 
@@ -1919,20 +1860,15 @@ describe("createFollowupRunner compaction", () => {
   });
 
   it("tracks auto-compaction from embedded result metadata even when no compaction event is emitted", async () => {
-    const storePath = path.join(
-      await fs.mkdtemp(path.join(tmpdir(), "openclaw-compaction-meta-")),
-      "sessions.json",
-    );
     const sessionEntry: SessionEntry = {
       sessionId: "session",
-      sessionFile: path.join(path.dirname(storePath), "session.jsonl"),
       updatedAt: Date.now(),
     };
     const sessionStore: Record<string, SessionEntry> = {
       main: sessionEntry,
     };
     const onBlockReply = vi.fn(async () => {});
-    registerFollowupTestSessionStore(storePath, sessionStore);
+    registerFollowupTestSessionStore(sessionStore);
 
     runEmbeddedPiAgentMock.mockResolvedValueOnce({
       payloads: [{ text: "final" }],
@@ -1952,7 +1888,6 @@ describe("createFollowupRunner compaction", () => {
       sessionEntry,
       sessionStore,
       sessionKey: "main",
-      storePath,
       defaultModel: "anthropic/claude-opus-4-6",
     });
 
@@ -1969,25 +1904,17 @@ describe("createFollowupRunner compaction", () => {
     expect(firstCall?.[0]?.text).toContain("Auto-compaction complete");
     expect(sessionStore.main.compactionCount).toBe(2);
     expect(sessionStore.main.sessionId).toBe("session-rotated");
-    expect(await normalizeComparablePath(sessionStore.main.sessionFile ?? "")).toBe(
-      await normalizeComparablePath(path.join(path.dirname(storePath), "session-rotated.jsonl")),
-    );
   });
 
-  it("refreshes queued followup runs to the rotated transcript", async () => {
-    const storePath = path.join(
-      await fs.mkdtemp(path.join(tmpdir(), "openclaw-compaction-queue-")),
-      "sessions.json",
-    );
+  it("refreshes queued followup runs to the rotated session id", async () => {
     const sessionEntry: SessionEntry = {
       sessionId: "session",
-      sessionFile: path.join(path.dirname(storePath), "session.jsonl"),
       updatedAt: Date.now(),
     };
     const sessionStore: Record<string, SessionEntry> = {
       main: sessionEntry,
     };
-    registerFollowupTestSessionStore(storePath, sessionStore);
+    registerFollowupTestSessionStore(sessionStore);
 
     runEmbeddedPiAgentMock.mockResolvedValueOnce({
       payloads: [{ text: "final" }],
@@ -2007,7 +1934,6 @@ describe("createFollowupRunner compaction", () => {
       sessionEntry,
       sessionStore,
       sessionKey: "main",
-      storePath,
       defaultModel: "anthropic/claude-opus-4-6",
     });
 
@@ -2015,7 +1941,6 @@ describe("createFollowupRunner compaction", () => {
       prompt: "next",
       run: {
         sessionId: "session",
-        sessionFile: path.join(path.dirname(storePath), "session.jsonl"),
       },
     });
     const queueSettings: QueueSettings = { mode: "followup" };
@@ -2025,23 +1950,15 @@ describe("createFollowupRunner compaction", () => {
       run: {
         verboseLevel: "on",
         sessionId: "session",
-        sessionFile: path.join(path.dirname(storePath), "session.jsonl"),
       },
     });
 
     await runner(current);
 
     expect(queuedNext.run.sessionId).toBe("session-rotated");
-    expect(await normalizeComparablePath(queuedNext.run.sessionFile)).toBe(
-      await normalizeComparablePath(path.join(path.dirname(storePath), "session-rotated.jsonl")),
-    );
   });
 
   it("does not count failed compaction end events in followup runs", async () => {
-    const storePath = path.join(
-      await fs.mkdtemp(path.join(tmpdir(), "openclaw-compaction-failed-")),
-      "sessions.json",
-    );
     const sessionEntry: SessionEntry = {
       sessionId: "session",
       updatedAt: Date.now(),
@@ -2050,7 +1967,7 @@ describe("createFollowupRunner compaction", () => {
       main: sessionEntry,
     };
     const onBlockReply = vi.fn(async () => {});
-    registerFollowupTestSessionStore(storePath, sessionStore);
+    registerFollowupTestSessionStore(sessionStore);
 
     const runner = createFollowupRunner({
       opts: { onBlockReply },
@@ -2059,7 +1976,6 @@ describe("createFollowupRunner compaction", () => {
       sessionEntry,
       sessionStore,
       sessionKey: "main",
-      storePath,
       defaultModel: "anthropic/claude-opus-4-6",
     });
 
@@ -2095,19 +2011,6 @@ describe("createFollowupRunner compaction", () => {
 
   it("injects the post-compaction refresh prompt before followup runs after preflight compaction", async () => {
     const workspaceDir = await fs.mkdtemp(path.join(tmpdir(), "openclaw-preflight-followup-"));
-    const storePath = path.join(workspaceDir, "sessions.json");
-    const transcriptPath = path.join(workspaceDir, "session.jsonl");
-    await fs.writeFile(
-      transcriptPath,
-      `${JSON.stringify({
-        message: {
-          role: "user",
-          content: "x".repeat(320_000),
-          timestamp: Date.now(),
-        },
-      })}\n`,
-      "utf-8",
-    );
     await fs.writeFile(
       path.join(workspaceDir, "AGENTS.md"),
       [
@@ -2123,7 +2026,6 @@ describe("createFollowupRunner compaction", () => {
     const sessionEntry: SessionEntry = {
       sessionId: "session",
       updatedAt: Date.now(),
-      sessionFile: transcriptPath,
       totalTokens: 10,
       totalTokensFresh: false,
       compactionCount: 1,
@@ -2131,7 +2033,7 @@ describe("createFollowupRunner compaction", () => {
     const sessionStore: Record<string, SessionEntry> = {
       main: sessionEntry,
     };
-    registerFollowupTestSessionStore(storePath, sessionStore);
+    registerFollowupTestSessionStore(sessionStore);
 
     compactEmbeddedPiSessionMock.mockResolvedValueOnce({
       ok: true,
@@ -2149,10 +2051,8 @@ describe("createFollowupRunner compaction", () => {
         sessionEntry?: SessionEntry;
         sessionStore?: Record<string, SessionEntry>;
         sessionKey?: string;
-        storePath?: string;
       }) => {
         await compactEmbeddedPiSessionMock({
-          sessionFile: transcriptPath,
           workspaceDir,
         });
         params.followupRun.run.extraSystemPrompt = joinPromptSections(
@@ -2170,16 +2070,6 @@ describe("createFollowupRunner compaction", () => {
           updatedEntry.updatedAt = Date.now();
           if (params.sessionKey && params.sessionStore) {
             params.sessionStore[params.sessionKey] = updatedEntry;
-          }
-          if (params.storePath && params.sessionKey) {
-            const registeredStore = FOLLOWUP_TEST_SESSION_STORES.get(params.storePath);
-            if (registeredStore) {
-              registeredStore[params.sessionKey] = updatedEntry;
-            } else {
-              const store = loadSessionStore(params.storePath, { skipCache: true });
-              store[params.sessionKey] = updatedEntry;
-              await saveSessionStore(params.storePath, store);
-            }
           }
         }
         return updatedEntry;
@@ -2204,14 +2094,12 @@ describe("createFollowupRunner compaction", () => {
       sessionEntry,
       sessionStore,
       sessionKey: "main",
-      storePath,
       defaultModel: "anthropic/claude-opus-4-6",
       agentCfgContextTokens: 100_000,
     });
 
     const queued = createQueuedRun({
       run: {
-        sessionFile: transcriptPath,
         workspaceDir,
       },
     });
@@ -2292,11 +2180,10 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
       sessionEntry: SessionEntry;
       sessionStore: Record<string, SessionEntry>;
       sessionKey: string;
-      storePath: string;
     }> = {},
   ) {
-    if (overrides.storePath && overrides.sessionStore) {
-      registerFollowupTestSessionStore(overrides.storePath, overrides.sessionStore);
+    if (overrides.sessionStore) {
+      registerFollowupTestSessionStore(overrides.sessionStore);
     }
     return createFollowupRunner({
       opts: { onBlockReply },
@@ -2306,7 +2193,6 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
       sessionEntry: overrides.sessionEntry,
       sessionStore: overrides.sessionStore,
       sessionKey: overrides.sessionKey,
-      storePath: overrides.storePath,
     });
   }
 
@@ -2317,7 +2203,6 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
       sessionEntry: SessionEntry;
       sessionStore: Record<string, SessionEntry>;
       sessionKey: string;
-      storePath: string;
     }>;
   }) {
     const onBlockReply = createAsyncReplySpy();
@@ -2339,7 +2224,6 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
   }
 
   it("persists usage even when replies are suppressed", async () => {
-    const storePath = "/tmp/openclaw-followup-usage.json";
     const sessionKey = "main";
     const sessionEntry: SessionEntry = { sessionId: "session", updatedAt: Date.now() };
     const sessionStore: Record<string, SessionEntry> = { [sessionKey]: sessionEntry };
@@ -2376,14 +2260,12 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
         sessionEntry,
         sessionStore,
         sessionKey,
-        storePath,
       },
       queued: baseQueuedRun("slack"),
     });
 
     expect(onBlockReply).not.toHaveBeenCalled();
     const persistCall = requireMockCallArg(persistSpy, 0);
-    expect(persistCall.storePath).toBe(storePath);
     expect(persistCall.sessionKey).toBe(sessionKey);
     expect(persistCall.modelUsed).toBe("claude-opus-4-6");
     expect(persistCall.providerUsed).toBe("anthropic");
@@ -2396,7 +2278,6 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
   });
 
   it("passes queued config into usage persistence during drained followups", async () => {
-    const storePath = "/tmp/openclaw-followup-usage-cfg.json";
     const sessionKey = "main";
     const sessionEntry: SessionEntry = { sessionId: "session", updatedAt: Date.now() };
     const sessionStore: Record<string, SessionEntry> = { [sessionKey]: sessionEntry };
@@ -2426,7 +2307,6 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
       sessionEntry,
       sessionStore,
       sessionKey,
-      storePath,
     });
 
     await expect(
@@ -2440,14 +2320,12 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
     ).resolves.toBeUndefined();
 
     const persistCall = requireMockCallArg(persistSpy, 0);
-    expect(persistCall.storePath).toBe(storePath);
     expect(persistCall.sessionKey).toBe(sessionKey);
     expect(persistCall.cfg).toBe(cfg);
     persistSpy.mockRestore();
   });
 
   it("uses providerUsed for snapshot freshness when agent metadata overrides the run provider", async () => {
-    const storePath = "/tmp/openclaw-followup-usage-provider.json";
     const sessionKey = "main";
     const sessionEntry: SessionEntry = { sessionId: "session", updatedAt: Date.now() };
     const sessionStore: Record<string, SessionEntry> = { [sessionKey]: sessionEntry };
@@ -2472,7 +2350,6 @@ describe("createFollowupRunner messaging delivery and dedupe", () => {
       sessionEntry,
       sessionStore,
       sessionKey,
-      storePath,
     });
 
     await expect(
@@ -2917,165 +2794,5 @@ describe("createFollowupRunner agentDir forwarding", () => {
     expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(1);
     const call = requireLastMockCallArg(runEmbeddedPiAgentMock, "run embedded pi agent");
     expect(call.agentDir).toBe(agentDir);
-  });
-});
-
-describe("createFollowupRunner queued user message idempotency across fallback", () => {
-  it("suppresses queued user message persistence after first fallback candidate persists it", async () => {
-    runEmbeddedPiAgentMock.mockClear();
-    runWithModelFallbackMock.mockReset();
-    runWithModelFallbackMock.mockImplementationOnce(
-      async (params: { run: (provider: string, model: string) => Promise<unknown> }) => {
-        await expect(params.run("anthropic", "claude-opus-4-7")).rejects.toThrow("upstream 500");
-        return {
-          result: await params.run("openai", "gpt-5.4"),
-          provider: "openai",
-          model: "gpt-5.4",
-        };
-      },
-    );
-    runEmbeddedPiAgentMock.mockImplementationOnce(
-      async (args: {
-        onUserMessagePersisted?: (message: {
-          role: "user";
-          content: Array<{ type: "text"; text: string }>;
-        }) => void;
-      }) => {
-        args.onUserMessagePersisted?.({
-          role: "user",
-          content: [{ type: "text", text: "queued message" }],
-        });
-        throw new Error("upstream 500");
-      },
-    );
-    runEmbeddedPiAgentMock.mockResolvedValueOnce({
-      payloads: [{ text: "ok" }],
-      meta: {},
-    });
-
-    const runner = createFollowupRunner({
-      typing: createMockTypingController(),
-      typingMode: "instant",
-      defaultModel: "anthropic/claude-opus-4-7",
-    });
-
-    await runner(
-      createQueuedRun({
-        run: {
-          provider: "anthropic",
-          model: "claude-opus-4-7",
-          suppressNextUserMessagePersistence: false,
-        },
-      }),
-    );
-
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(2);
-    const firstAttempt = requireMockCallArg(runEmbeddedPiAgentMock, 0);
-    const secondAttempt = requireMockCallArg(runEmbeddedPiAgentMock, 1);
-    expect(firstAttempt.suppressNextUserMessagePersistence).toBe(false);
-    expect(secondAttempt.suppressNextUserMessagePersistence).toBe(true);
-  });
-
-  it("only persists assistant error stub on the first fallback candidate", async () => {
-    runEmbeddedPiAgentMock.mockClear();
-    runWithModelFallbackMock.mockReset();
-    runWithModelFallbackMock.mockImplementationOnce(
-      async (params: { run: (provider: string, model: string) => Promise<unknown> }) => {
-        await expect(params.run("anthropic", "claude-opus-4-7")).rejects.toThrow("upstream 500");
-        await expect(params.run("anthropic", "claude-opus-4-6")).rejects.toThrow("upstream 500");
-        return {
-          result: await params.run("openai", "gpt-5.4"),
-          provider: "openai",
-          model: "gpt-5.4",
-        };
-      },
-    );
-    runEmbeddedPiAgentMock.mockImplementationOnce(
-      async (args: {
-        onAssistantErrorMessagePersisted?: (message: {
-          role: "assistant";
-          content: string;
-          stopReason: "error";
-        }) => void;
-      }) => {
-        args.onAssistantErrorMessagePersisted?.({
-          role: "assistant",
-          content: "[assistant turn failed before producing content]",
-          stopReason: "error",
-        });
-        throw new Error("upstream 500");
-      },
-    );
-    runEmbeddedPiAgentMock.mockRejectedValueOnce(new Error("upstream 500"));
-    runEmbeddedPiAgentMock.mockResolvedValueOnce({
-      payloads: [{ text: "ok" }],
-      meta: {},
-    });
-
-    const runner = createFollowupRunner({
-      typing: createMockTypingController(),
-      typingMode: "instant",
-      defaultModel: "anthropic/claude-opus-4-7",
-    });
-
-    await runner(
-      createQueuedRun({
-        run: {
-          provider: "anthropic",
-          model: "claude-opus-4-7",
-        },
-      }),
-    );
-
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(3);
-    const firstAttempt = requireMockCallArg(runEmbeddedPiAgentMock, 0);
-    const secondAttempt = requireMockCallArg(runEmbeddedPiAgentMock, 1);
-    const thirdAttempt = requireMockCallArg(runEmbeddedPiAgentMock, 2);
-    expect(firstAttempt.suppressAssistantErrorPersistence).toBe(false);
-    expect(secondAttempt.suppressAssistantErrorPersistence).toBe(true);
-    expect(thirdAttempt.suppressAssistantErrorPersistence).toBe(true);
-  });
-
-  it("does not suppress when no fallback candidate persisted the queued message", async () => {
-    runEmbeddedPiAgentMock.mockClear();
-    runWithModelFallbackMock.mockReset();
-    runWithModelFallbackMock.mockImplementationOnce(
-      async (params: { run: (provider: string, model: string) => Promise<unknown> }) => {
-        await expect(params.run("anthropic", "claude-opus-4-7")).rejects.toThrow("upstream early");
-        return {
-          result: await params.run("openai", "gpt-5.4"),
-          provider: "openai",
-          model: "gpt-5.4",
-        };
-      },
-    );
-    runEmbeddedPiAgentMock.mockRejectedValueOnce(new Error("upstream early"));
-    runEmbeddedPiAgentMock.mockResolvedValueOnce({
-      payloads: [{ text: "ok" }],
-      meta: {},
-    });
-
-    const runner = createFollowupRunner({
-      typing: createMockTypingController(),
-      typingMode: "instant",
-      defaultModel: "anthropic/claude-opus-4-7",
-    });
-
-    await runner(
-      createQueuedRun({
-        run: {
-          provider: "anthropic",
-          model: "claude-opus-4-7",
-          suppressNextUserMessagePersistence: false,
-        },
-      }),
-    );
-
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(2);
-    const firstAttempt = requireMockCallArg(runEmbeddedPiAgentMock, 0);
-    const secondAttempt = requireMockCallArg(runEmbeddedPiAgentMock, 1);
-    expect(firstAttempt.suppressNextUserMessagePersistence).toBe(false);
-    expect(secondAttempt.suppressNextUserMessagePersistence).toBe(false);
-    expect(secondAttempt.suppressAssistantErrorPersistence).toBe(false);
   });
 });

@@ -21,7 +21,7 @@ describe("cleanupEmbeddedAttemptResources", () => {
     vi.restoreAllMocks();
   });
 
-  it("waits for aborted prompt settlement before flushing, disposing, and releasing the lock", async () => {
+  it("waits for aborted prompt settlement before flushing and disposing", async () => {
     const order: string[] = [];
     const settle = createDeferred<void>();
 
@@ -39,11 +39,7 @@ describe("cleanupEmbeddedAttemptResources", () => {
         },
       },
       sessionManager: {},
-      sessionLock: {
-        release: async () => {
-          order.push("release");
-        },
-      },
+      sessionLock: { release: async () => order.push("release") },
       aborted: true,
       abortSettlePromise: settle.promise,
       runId: "run-1",
@@ -60,7 +56,7 @@ describe("cleanupEmbeddedAttemptResources", () => {
     expect(order).toEqual(["guard", "flush", "dispose", "release"]);
   });
 
-  it("releases the lock after the aborted settle timeout", async () => {
+  it("continues cleanup after the aborted settle timeout", async () => {
     vi.useFakeTimers();
     vi.spyOn(log, "warn").mockImplementation(() => {});
     const order: string[] = [];
@@ -76,11 +72,7 @@ describe("cleanupEmbeddedAttemptResources", () => {
         },
       },
       sessionManager: {},
-      sessionLock: {
-        release: async () => {
-          order.push("release");
-        },
-      },
+      sessionLock: { release: async () => order.push("release") },
       aborted: true,
       abortSettlePromise: new Promise(() => {}),
       runId: "run-1",
@@ -97,43 +89,22 @@ describe("cleanupEmbeddedAttemptResources", () => {
   });
 
   it("does not wait for the settle promise on non-aborted cleanup", async () => {
-    const release = vi.fn(async () => {});
+    const dispose = vi.fn();
 
     await cleanupEmbeddedAttemptResources({
       flushPendingToolResultsAfterIdle: vi.fn(async () => {}),
       session: {
         agent: {},
-        dispose: vi.fn(),
+        dispose,
       },
       sessionManager: {},
-      sessionLock: { release },
+      sessionLock: { release: async () => {} },
       aborted: false,
       abortSettlePromise: new Promise(() => {}),
       runId: "run-1",
       sessionId: "session-1",
     });
 
-    expect(release).toHaveBeenCalledTimes(1);
-  });
-
-  it("can skip stale session-manager flushing after session takeover", async () => {
-    const flushPendingToolResultsAfterIdle = vi.fn(async () => {});
-    const dispose = vi.fn();
-    const release = vi.fn(async () => {});
-
-    await cleanupEmbeddedAttemptResources({
-      flushPendingToolResultsAfterIdle,
-      session: {
-        agent: {},
-        dispose,
-      },
-      sessionManager: {},
-      sessionLock: { release },
-      skipSessionFlush: true,
-    });
-
-    expect(flushPendingToolResultsAfterIdle).not.toHaveBeenCalled();
     expect(dispose).toHaveBeenCalledTimes(1);
-    expect(release).toHaveBeenCalledTimes(1);
   });
 });

@@ -518,3 +518,5 @@ export function closeTaskFlowRegistrySqliteStore() {
   cachedDatabase.db.close();
   cachedDatabase = null;
 }
+
+export const closeTaskFlowRegistryDatabase = closeTaskFlowRegistrySqliteStore;

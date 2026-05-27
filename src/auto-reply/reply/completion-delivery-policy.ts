@@ -8,7 +8,6 @@ export type CompletionChatType = ChatType | "unknown";
 
 export type CompletionDeliverySessionEntry = {
   chatType?: string | null;
-  origin?: { chatType?: string | null } | null;
 };
 
 export function resolveCompletionChatType(params: {
@@ -18,13 +17,19 @@ export function resolveCompletionChatType(params: {
   directOrigin?: DeliveryContext;
   requesterSessionOrigin?: DeliveryContext;
 }): CompletionChatType {
-  const explicit = normalizeChatType(
-    params.requesterEntry?.chatType ?? params.requesterEntry?.origin?.chatType ?? undefined,
-  );
+  const explicit = normalizeChatType(params.requesterEntry?.chatType ?? undefined);
   if (explicit) {
     return explicit;
   }
 
+  const directOriginChatType = normalizeChatType(params.directOrigin?.chatType);
+  if (directOriginChatType) {
+    return directOriginChatType;
+  }
+  const requesterOriginChatType = normalizeChatType(params.requesterSessionOrigin?.chatType);
+  if (requesterOriginChatType) {
+    return requesterOriginChatType;
+  }
   for (const key of [params.targetRequesterSessionKey, params.requesterSessionKey]) {
     const derived = deriveSessionChatTypeFromKey(key);
     if (derived !== "unknown") {
@@ -57,10 +62,14 @@ export function completionRequiresMessageToolDelivery(params: {
   );
 }
 
-export function shouldRouteCompletionThroughRequesterSession(
-  sessionKey: string | undefined | null,
-): boolean {
-  const chatType = deriveSessionChatTypeFromKey(sessionKey);
+export function shouldRouteCompletionThroughRequesterSession(params: {
+  requesterSessionKey?: string | null;
+  targetRequesterSessionKey?: string | null;
+  requesterEntry?: CompletionDeliverySessionEntry;
+  directOrigin?: DeliveryContext;
+  requesterSessionOrigin?: DeliveryContext;
+}): boolean {
+  const chatType = resolveCompletionChatType(params);
   return chatType === "group" || chatType === "channel";
 }
 
@@ -70,6 +79,9 @@ function inferCompletionChatTypeFromTarget(to: string | undefined): CompletionCh
     return "unknown";
   }
   if (normalized.startsWith("group:")) {
+    return "group";
+  }
+  if (normalized.endsWith("@g.us")) {
     return "group";
   }
   if (normalized.startsWith("channel:") || normalized.startsWith("thread:")) {

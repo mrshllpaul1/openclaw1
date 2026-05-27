@@ -8,14 +8,36 @@ import {
   createNoisyPngBuffer as createNoisyPngFixtureBuffer,
   createSolidPngBuffer,
 } from "../../test/helpers/image-fixtures.js";
+import { upsertSessionEntry } from "../config/sessions/store.js";
+import { replaceSqliteSessionTranscriptEvents } from "../config/sessions/transcript-store.sqlite.js";
+import {
+  executeSqliteQuerySync,
+  executeSqliteQueryTakeFirstSync,
+  getNodeSqliteKysely,
+} from "../infra/kysely-sync.js";
 import { createPinnedLookup } from "../infra/net/ssrf.js";
-import { setMediaStoreNetworkDepsForTest } from "../media/store.js";
+import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
+import {
+  readMediaBuffer,
+  resolveMediaBufferPath,
+  saveMediaBuffer,
+  setMediaStoreNetworkDepsForTest,
+} from "../media/store.js";
+import { DEFAULT_AGENT_ID, resolveAgentIdFromSessionKey } from "../routing/session-key.js";
+import { closeOpenClawAgentDatabasesForTest } from "../state/openclaw-agent-db.js";
+import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
+import {
+  closeOpenClawStateDatabaseForTest,
+  openOpenClawStateDatabase,
+} from "../state/openclaw-state-db.js";
 
 const authorizeGatewayHttpRequestOrReplyMock = vi.fn();
 const resolveOpenAiCompatibleHttpOperatorScopesMock = vi.fn();
 const resolveOpenAiCompatibleHttpSenderIsOwnerMock = vi.fn();
 const loadSessionEntryMock = vi.fn();
 const readSessionMessagesMock = vi.fn();
+const expectedManagedOriginalsDir = () =>
+  path.join(resolvePreferredOpenClawTmpDir(), "media", "outgoing", "originals");
 
 vi.mock("./http-utils.js", () => ({
   authorizeGatewayHttpRequestOrReply: authorizeGatewayHttpRequestOrReplyMock,
@@ -35,6 +57,7 @@ const {
   createManagedOutgoingImageBlocks,
   handleManagedOutgoingImageHttpRequest,
   resolveManagedImageAttachmentLimits,
+  writeManagedImageRecord,
 } = await import("./managed-image-attachments.js");
 
 type RequestResult = {
@@ -97,9 +120,25 @@ async function createFixture(
   const attachmentId = options?.attachmentId ?? "11111111-1111-4111-8111-111111111111";
   const sessionKey = options?.sessionKey ?? "agent:main:main";
   const filename = options?.filename ?? `${attachmentId}-cat-full.png`;
-  const originalPath = path.join(stateDir, "files", filename);
-  await fs.mkdir(path.dirname(originalPath), { recursive: true });
-  await fs.writeFile(originalPath, Buffer.from("original-image"));
+  const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = stateDir;
+  let savedOriginal: Awaited<ReturnType<typeof saveMediaBuffer>>;
+  try {
+    savedOriginal = await saveMediaBuffer(
+      Buffer.from("original-image"),
+      "image/png",
+      "outgoing/originals",
+      undefined,
+      filename,
+    );
+  } finally {
+    if (previousStateDir == null) {
+      delete process.env.OPENCLAW_STATE_DIR;
+    } else {
+      process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    }
+  }
+  const originalPath = savedOriginal.path;
   const record: Record<string, unknown> = {
     attachmentId,
     sessionKey,
@@ -107,22 +146,103 @@ async function createFixture(
     createdAt: new Date().toISOString(),
     alt: "Cat",
     original: {
-      path: originalPath,
+      mediaId: savedOriginal.id,
+      mediaSubdir: "outgoing/originals",
       contentType: "image/png",
       width: 1024,
       height: 768,
-      sizeBytes: 14,
+      sizeBytes: savedOriginal.size,
       filename: "cat.png",
     },
   };
-  const recordsDir = path.join(stateDir, "media", "outgoing", "records");
-  await fs.mkdir(recordsDir, { recursive: true });
-  await fs.writeFile(
-    path.join(recordsDir, `${attachmentId}.json`),
-    JSON.stringify(record, null, 2),
-    "utf-8",
+  await writeManagedImageRecord(record as Parameters<typeof writeManagedImageRecord>[0], stateDir);
+  upsertSessionEntry({
+    agentId: resolveAgentIdFromSessionKey(sessionKey) ?? DEFAULT_AGENT_ID,
+    env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+    sessionKey,
+    entry: { sessionId: "sess-main", updatedAt: Date.now() },
+  });
+  return { attachmentId, mediaId: savedOriginal.id, sessionKey, originalPath };
+}
+
+type ManagedImageTestDatabase = Pick<OpenClawStateKyselyDatabase, "managed_outgoing_image_records">;
+
+function readManagedImageRecordFromSqlite(
+  stateDir: string,
+  attachmentId: string,
+): Record<string, unknown> {
+  const database = openOpenClawStateDatabase({
+    env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+  });
+  const db = getNodeSqliteKysely<ManagedImageTestDatabase>(database.db);
+  const row = executeSqliteQueryTakeFirstSync(
+    database.db,
+    db
+      .selectFrom("managed_outgoing_image_records")
+      .select([
+        "attachment_id",
+        "session_key",
+        "message_id",
+        "created_at",
+        "updated_at",
+        "retention_class",
+        "alt",
+        "original_media_id",
+        "original_media_subdir",
+        "original_content_type",
+        "original_width",
+        "original_height",
+        "original_size_bytes",
+        "original_filename",
+      ])
+      .where("attachment_id", "=", attachmentId),
   );
-  return { attachmentId, sessionKey, originalPath };
+  if (!row) {
+    throw new Error(`Expected managed image record ${attachmentId}`);
+  }
+  return {
+    attachmentId: row.attachment_id,
+    sessionKey: row.session_key,
+    messageId: row.message_id,
+    createdAt: row.created_at,
+    ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
+    ...(row.retention_class ? { retentionClass: row.retention_class } : {}),
+    alt: row.alt,
+    original: {
+      mediaId: row.original_media_id,
+      mediaSubdir: row.original_media_subdir,
+      contentType: row.original_content_type,
+      width: row.original_width,
+      height: row.original_height,
+      sizeBytes: row.original_size_bytes,
+      filename: row.original_filename,
+    },
+  };
+}
+
+async function resolveManagedImageRecordOriginalPath(record: {
+  original: { mediaId: string; mediaSubdir: string };
+  stateDir?: string;
+}): Promise<string> {
+  return await resolveMediaBufferPath(
+    record.original.mediaId,
+    record.original.mediaSubdir,
+    record.stateDir ? { env: { ...process.env, OPENCLAW_STATE_DIR: record.stateDir } } : undefined,
+  );
+}
+
+function corruptManagedImageRecordJson(stateDir: string, attachmentId: string): void {
+  const database = openOpenClawStateDatabase({
+    env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+  });
+  const db = getNodeSqliteKysely<ManagedImageTestDatabase>(database.db);
+  executeSqliteQuerySync(
+    database.db,
+    db
+      .updateTable("managed_outgoing_image_records")
+      .set({ record_json: '{"attachmentId":"wrong","original":{"mediaId":"wrong.png"}}' })
+      .where("attachment_id", "=", attachmentId),
+  );
 }
 
 async function requestManagedImage(params: {
@@ -134,7 +254,7 @@ async function requestManagedImage(params: {
   authResponse?: Record<string, unknown>;
   headers?: Record<string, string>;
   transcriptMessages?: Record<string, unknown>[];
-  sessionEntry?: { sessionId: string; sessionFile?: string };
+  sessionEntry?: { sessionId: string };
 }) {
   authorizeGatewayHttpRequestOrReplyMock.mockImplementation(async ({ res }) => {
     if (params.denyAuth) {
@@ -155,8 +275,9 @@ async function requestManagedImage(params: {
     );
   });
   loadSessionEntryMock.mockReturnValue({
-    storePath: path.join(params.stateDir, "gateway-sessions.json"),
-    entry: params.sessionEntry ?? { sessionId: "sess-1", sessionFile: "session.jsonl" },
+    entry: params.sessionEntry ?? {
+      sessionId: "sess-1",
+    },
   });
   readSessionMessagesMock.mockReturnValue(
     params.transcriptMessages ?? [
@@ -173,15 +294,43 @@ async function requestManagedImage(params: {
       },
     ],
   );
+  const encodedSessionKey = params.pathName.split("/").at(-3);
+  if (encodedSessionKey) {
+    try {
+      const sessionKey = decodeURIComponent(encodedSessionKey);
+      upsertSessionEntry({
+        agentId: resolveAgentIdFromSessionKey(sessionKey) ?? DEFAULT_AGENT_ID,
+        env: { ...process.env, OPENCLAW_STATE_DIR: params.stateDir },
+        sessionKey,
+        entry: {
+          sessionId: params.sessionEntry?.sessionId ?? "sess-1",
+          updatedAt: Date.now(),
+        },
+      });
+    } catch {
+      // Malformed encoded session-key tests should reach the HTTP handler.
+    }
+  }
 
   const auth = { mode: "test" } as never;
   const server = http.createServer(async (req, res) => {
-    const handled = await handleManagedOutgoingImageHttpRequest(req, res, {
-      auth,
-      trustedProxies: ["127.0.0.1/32"],
-      allowRealIpFallback: false,
-      stateDir: params.stateDir,
-    });
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = params.stateDir;
+    let handled = false;
+    try {
+      handled = await handleManagedOutgoingImageHttpRequest(req, res, {
+        auth,
+        trustedProxies: ["127.0.0.1/32"],
+        allowRealIpFallback: false,
+        stateDir: params.stateDir,
+      });
+    } finally {
+      if (previousStateDir == null) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+    }
     if (!handled) {
       res.statusCode = 404;
       res.end("unhandled");
@@ -240,6 +389,8 @@ describe("handleManagedOutgoingImageHttpRequest", () => {
   });
 
   afterEach(async () => {
+    closeOpenClawAgentDatabasesForTest();
+    closeOpenClawStateDatabaseForTest();
     setMediaStoreNetworkDepsForTest();
     await fs.rm(stateDir, { recursive: true, force: true });
   });
@@ -257,6 +408,54 @@ describe("handleManagedOutgoingImageHttpRequest", () => {
     expect(result.headers["content-type"]).toBe("image/png");
     expect(result.headers["content-disposition"]).toContain("inline");
     expect(result.body.toString("utf-8")).toBe("original-image");
+  });
+
+  it("serves from typed SQLite columns, not the debug JSON copy", async () => {
+    const { attachmentId, sessionKey } = await createFixture(stateDir);
+    corruptManagedImageRecordJson(stateDir, attachmentId);
+
+    const { result } = await requestManagedImage({
+      stateDir,
+      pathName: `/api/chat/media/outgoing/${encodeURIComponent(sessionKey)}/${attachmentId}/full`,
+      authResponse: { authMethod: "token" },
+    });
+
+    expect(result.statusCode).toBe(200);
+    expect(result.headers["content-type"]).toBe("image/png");
+    expect(result.body.toString("utf-8")).toBe("original-image");
+  });
+
+  it("serves managed image records for the owning session", async () => {
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    let blocks: Awaited<ReturnType<typeof createManagedOutgoingImageBlocks>>;
+    try {
+      blocks = await createManagedOutgoingImageBlocks({
+        sessionKey: "agent:main:main",
+        mediaUrls: [`data:image/png;base64,${TINY_PNG_BASE64}`],
+        stateDir,
+        messageId: "msg-1",
+      });
+    } finally {
+      if (previousStateDir == null) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+    }
+    const pathName = String(blocks[0]?.url);
+    const attachmentId = pathName.split("/").at(-2) ?? "";
+    expect(attachmentId).toBeTruthy();
+
+    const { result } = await requestManagedImage({
+      stateDir,
+      pathName,
+      authResponse: { authMethod: "token" },
+      headers: { "x-openclaw-requester-session-key": "agent:main:main" },
+    });
+
+    expect(result.statusCode).toBe(200);
+    expect(result.headers["content-type"]).toBe("image/png");
   });
 
   it("rejects unauthenticated requests before serving bytes", async () => {
@@ -339,9 +538,13 @@ describe("handleManagedOutgoingImageHttpRequest", () => {
 
   it("reuses the session attachment index across requests until the transcript changes", async () => {
     const { attachmentId, sessionKey } = await createFixture(stateDir);
-    const sessionFile = path.join(stateDir, "sessions", "sess-main.jsonl");
-    await fs.mkdir(path.dirname(sessionFile), { recursive: true });
-    await fs.writeFile(sessionFile, '{"message":{}}\n', "utf-8");
+    replaceSqliteSessionTranscriptEvents({
+      agentId: "main",
+      sessionId: "sess-main",
+      events: [{ message: {} }],
+      env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+      now: () => 1,
+    });
 
     const transcriptMessages = [
       {
@@ -361,14 +564,14 @@ describe("handleManagedOutgoingImageHttpRequest", () => {
       stateDir,
       pathName,
       authResponse: { authMethod: "token" },
-      sessionEntry: { sessionId: "sess-main", sessionFile },
+      sessionEntry: { sessionId: "sess-main" },
       transcriptMessages,
     });
     const second = await requestManagedImage({
       stateDir,
       pathName,
       authResponse: { authMethod: "token" },
-      sessionEntry: { sessionId: "sess-main", sessionFile },
+      sessionEntry: { sessionId: "sess-main" },
       transcriptMessages,
     });
 
@@ -376,13 +579,19 @@ describe("handleManagedOutgoingImageHttpRequest", () => {
     expect(second.result.statusCode).toBe(200);
     expect(readSessionMessagesMock).toHaveBeenCalledTimes(1);
 
-    await fs.writeFile(sessionFile, '{"message":{}}\n{"message":{"content":"updated"}}\n', "utf-8");
+    replaceSqliteSessionTranscriptEvents({
+      agentId: "main",
+      sessionId: "sess-main",
+      events: [{ message: {} }, { message: { content: "updated" } }],
+      env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+      now: () => 2,
+    });
 
     const third = await requestManagedImage({
       stateDir,
       pathName,
       authResponse: { authMethod: "token" },
-      sessionEntry: { sessionId: "sess-main", sessionFile },
+      sessionEntry: { sessionId: "sess-main" },
       transcriptMessages,
     });
 
@@ -400,6 +609,7 @@ describe("createManagedOutgoingImageBlocks", () => {
   });
 
   afterEach(async () => {
+    closeOpenClawStateDatabaseForTest();
     setMediaStoreNetworkDepsForTest();
     await fs.rm(stateDir, { recursive: true, force: true });
   });
@@ -420,14 +630,22 @@ describe("createManagedOutgoingImageBlocks", () => {
     expect(block.url).toBe(block.openUrl);
     expect(String(block.url)).toMatch(/\/full$/);
 
-    const recordsDir = path.join(stateDir, "media", "outgoing", "records");
-    const [recordName] = await fs.readdir(recordsDir);
-    const record = JSON.parse(await fs.readFile(path.join(recordsDir, recordName), "utf-8")) as {
-      original: { path: string };
+    const attachmentId = String(blocks[0]?.url).split("/").at(-2) ?? "";
+    const record = readManagedImageRecordFromSqlite(stateDir, attachmentId) as {
+      original: { mediaId: string; mediaSubdir: string };
     };
-    expect(record.original.path).toContain(
+    const originalPath = await resolveManagedImageRecordOriginalPath({ ...record, stateDir });
+    expect(originalPath).toContain(
       `${path.sep}media${path.sep}outgoing${path.sep}originals${path.sep}`,
     );
+
+    const { result } = await requestManagedImage({
+      stateDir,
+      pathName: new URL(String(block.url), "http://127.0.0.1").pathname,
+      authResponse: { authMethod: "token" },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.headers["content-type"]).toBe("image/png");
   });
 
   it("rejects oversized image data urls before decoding the payload", async () => {
@@ -471,16 +689,14 @@ describe("createManagedOutgoingImageBlocks", () => {
       expect(block.url).toBe(block.openUrl);
       expect(JSON.stringify(block)).not.toContain(sourcePath);
 
-      const attachmentId = requireAttachmentIdFromUrl(block.url);
-      const record = JSON.parse(
-        await fs.readFile(
-          path.join(stateDir, "media", "outgoing", "records", `${attachmentId}.json`),
-          "utf-8",
-        ),
-      ) as { original: { filename: string; path: string } };
+      const attachmentId = requireAttachmentIdFromUrl(blocks[0]?.url);
+      const record = readManagedImageRecordFromSqlite(stateDir, attachmentId) as {
+        original: { filename: string; mediaId: string; mediaSubdir: string };
+      };
+      const originalPath = await resolveManagedImageRecordOriginalPath({ ...record, stateDir });
       expect(record.original.filename).toMatch(/\.png$/);
-      expect(record.original.path).not.toBe(sourcePath);
-      expect(record.original.path).toContain(path.join(stateDir, "media", "outgoing", "originals"));
+      expect(originalPath).not.toBe(sourcePath);
+      expect(originalPath).toContain(expectedManagedOriginalsDir());
     } finally {
       if (previousStateDir == null) {
         delete process.env.OPENCLAW_STATE_DIR;
@@ -529,17 +745,15 @@ describe("createManagedOutgoingImageBlocks", () => {
       expect(JSON.stringify(block)).not.toContain("127.0.0.1");
       expect(JSON.stringify(block)).not.toContain("sig=secret");
 
-      const attachmentId = requireAttachmentIdFromUrl(block.url);
-      const record = JSON.parse(
-        await fs.readFile(
-          path.join(stateDir, "media", "outgoing", "records", `${attachmentId}.json`),
-          "utf-8",
-        ),
-      ) as { original: { path: string } };
-      expect(record.original.path).toContain(path.join(stateDir, "media", "outgoing", "originals"));
+      const attachmentId = requireAttachmentIdFromUrl(blocks[0]?.url);
+      const record = readManagedImageRecordFromSqlite(stateDir, attachmentId) as {
+        original: { mediaId: string; mediaSubdir: string };
+      };
+      const originalPath = await resolveManagedImageRecordOriginalPath(record);
+      expect(originalPath).toContain(expectedManagedOriginalsDir());
       expect(JSON.stringify(record)).not.toContain("127.0.0.1");
       expect(JSON.stringify(record)).not.toContain("sig=secret");
-      expect(await fs.readFile(record.original.path)).toEqual(imageBuffer);
+      expect(await fs.readFile(originalPath)).toEqual(imageBuffer);
     } finally {
       setMediaStoreNetworkDepsForTest();
       await new Promise<void>((resolve, reject) =>
@@ -573,16 +787,14 @@ describe("createManagedOutgoingImageBlocks", () => {
 
       const attachmentId = requireAttachmentIdFromUrl(blocks[0]?.url);
 
-      const record = JSON.parse(
-        await fs.readFile(
-          path.join(stateDir, "media", "outgoing", "records", `${attachmentId}.json`),
-          "utf-8",
-        ),
-      ) as { original: { path: string } };
+      const record = readManagedImageRecordFromSqlite(stateDir, attachmentId) as {
+        original: { mediaId: string; mediaSubdir: string };
+      };
 
-      expect(record.original.path).toContain(path.join(stateDir, "media", "outgoing", "originals"));
-      expect(record.original.path).not.toContain(externalConfigDir);
-      await expect(fs.access(record.original.path)).resolves.toBeUndefined();
+      const originalPath = await resolveManagedImageRecordOriginalPath(record);
+      expect(originalPath).toContain(expectedManagedOriginalsDir());
+      expect(originalPath).not.toContain(externalConfigDir);
+      await expect(fs.access(originalPath)).resolves.toBeUndefined();
     } finally {
       await fs.rm(externalConfigDir, { recursive: true, force: true });
       if (previousStateDir == null) {
@@ -768,7 +980,7 @@ describe("createManagedOutgoingImageBlocks", () => {
       stateDir,
       localRoots: [stateDir],
     });
-    expect(blocks).toStrictEqual([]);
+    expect(blocks).toEqual([]);
     const originalsDir = path.join(stateDir, "media", "outgoing", "originals");
     let originals: string[] | null = null;
     try {
@@ -776,7 +988,7 @@ describe("createManagedOutgoingImageBlocks", () => {
     } catch (error) {
       expect((error as NodeJS.ErrnoException).code).toBe("ENOENT");
     }
-    expect(originals ?? []).toStrictEqual([]);
+    expect(originals ?? []).toEqual([]);
   });
 
   it("skips oversized downloaded non-image sources instead of failing finalization", async () => {
@@ -790,7 +1002,7 @@ describe("createManagedOutgoingImageBlocks", () => {
       localRoots: [stateDir],
       limits: { maxBytes: 1024 },
     });
-    expect(blocks).toStrictEqual([]);
+    expect(blocks).toEqual([]);
     const originalsDir = path.join(stateDir, "media", "outgoing", "originals");
     let originals: string[] | null = null;
     try {
@@ -798,7 +1010,7 @@ describe("createManagedOutgoingImageBlocks", () => {
     } catch (error) {
       expect((error as NodeJS.ErrnoException).code).toBe("ENOENT");
     }
-    expect(originals ?? []).toStrictEqual([]);
+    expect(originals ?? []).toEqual([]);
   });
 
   it("does not reap older transient records while creating a new managed image", async () => {
@@ -860,6 +1072,7 @@ describe("attachManagedOutgoingImagesToMessage", () => {
   });
 
   afterEach(async () => {
+    closeOpenClawStateDatabaseForTest();
     await fs.rm(stateDir, { recursive: true, force: true });
   });
 
@@ -876,9 +1089,8 @@ describe("attachManagedOutgoingImagesToMessage", () => {
       stateDir,
     });
 
-    const recordsDir = path.join(stateDir, "media", "outgoing", "records");
-    const [recordName] = await fs.readdir(recordsDir);
-    const record = JSON.parse(await fs.readFile(path.join(recordsDir, recordName), "utf-8")) as {
+    const attachmentId = String(blocks[0]?.url).split("/").at(-2) ?? "";
+    const record = readManagedImageRecordFromSqlite(stateDir, attachmentId) as {
       messageId: string | null;
       retentionClass?: string;
       updatedAt?: string;
@@ -898,15 +1110,12 @@ describe("cleanupManagedOutgoingImageRecords", () => {
   });
 
   afterEach(async () => {
+    closeOpenClawStateDatabaseForTest();
     await fs.rm(stateDir, { recursive: true, force: true });
   });
 
   it("cleans up dereferenced records and original files", async () => {
     const fixture = await createFixture(stateDir);
-    loadSessionEntryMock.mockReturnValue({
-      storePath: path.join(stateDir, "gateway-sessions.json"),
-      entry: { sessionId: "sess-main", sessionFile: "/tmp/sess-main.jsonl" },
-    });
     readSessionMessagesMock.mockReturnValue([]);
 
     const result = await cleanupManagedOutgoingImageRecords({ stateDir });
@@ -915,14 +1124,15 @@ describe("cleanupManagedOutgoingImageRecords", () => {
     expect(result.deletedFileCount).toBe(1);
     expect(result.retainedCount).toBe(0);
     await expectPathMissing(fixture.originalPath);
+    await expect(
+      readMediaBuffer(fixture.mediaId, "outgoing/originals", undefined, {
+        env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+      }),
+    ).rejects.toThrow(/does not resolve to a file/u);
   });
 
   it("retains committed records that are still referenced by a full-image block", async () => {
     const fixture = await createFixture(stateDir);
-    loadSessionEntryMock.mockReturnValue({
-      storePath: path.join(stateDir, "gateway-sessions.json"),
-      entry: { sessionId: "sess-main", sessionFile: "/tmp/sess-main.jsonl" },
-    });
     readSessionMessagesMock.mockReturnValue([
       {
         __openclaw: { id: "msg-1" },
@@ -952,10 +1162,6 @@ describe("cleanupManagedOutgoingImageRecords", () => {
     const secondFixture = await createFixture(stateDir, {
       attachmentId: "22222222-2222-4222-8222-222222222222",
       filename: "att-2.png",
-    });
-    loadSessionEntryMock.mockReturnValue({
-      storePath: path.join(stateDir, "gateway-sessions.json"),
-      entry: { sessionId: "sess-main", sessionFile: "/tmp/sess-main.jsonl" },
     });
     readSessionMessagesMock.mockReturnValue([
       {
@@ -994,10 +1200,8 @@ describe("cleanupManagedOutgoingImageRecords", () => {
     });
 
     loadSessionEntryMock.mockImplementation((sessionKey: string) => ({
-      storePath: path.join(stateDir, "gateway-sessions.json"),
       entry: {
         sessionId: sessionKey === retainedFixture.sessionKey ? "sess-other" : "sess-main",
-        sessionFile: "/tmp/session.jsonl",
       },
     }));
     readSessionMessagesMock.mockReturnValue([]);

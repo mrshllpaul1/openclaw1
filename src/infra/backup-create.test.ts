@@ -2,9 +2,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import * as tar from "tar";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { backupVerifyCommand } from "../commands/backup-verify.js";
 import type { RuntimeEnv } from "../runtime.js";
+import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
+import {
+  closeOpenClawStateDatabaseForTest,
+  openOpenClawStateDatabase,
+} from "../state/openclaw-state-db.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import {
   testApi as backupCreateInternals,
@@ -13,6 +18,8 @@ import {
   formatBackupCreateSummary,
   type BackupCreateResult,
 } from "./backup-create.js";
+import { executeSqliteQuerySync, getNodeSqliteKysely } from "./kysely-sync.js";
+import { requireNodeSqlite } from "./node-sqlite.js";
 
 function makeResult(overrides: Partial<BackupCreateResult> = {}): BackupCreateResult {
   return {
@@ -29,6 +36,11 @@ function makeResult(overrides: Partial<BackupCreateResult> = {}): BackupCreateRe
     ...overrides,
   };
 }
+
+type BackupCreateTestDatabase = Pick<
+  OpenClawStateKyselyDatabase,
+  "diagnostic_events" | "backup_runs" | "delivery_queue_entries"
+>;
 
 async function listArchiveEntries(archivePath: string): Promise<string[]> {
   const entries: string[] = [];
@@ -61,6 +73,34 @@ async function listArchiveEntryDetails(
   });
   return entries;
 }
+
+async function extractArchiveToTemp(archivePath: string): Promise<string> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-backup-test-extract-"));
+  await tar.x({
+    file: archivePath,
+    gzip: true,
+    cwd: tempDir,
+  });
+  return tempDir;
+}
+
+function countDeliveryQueueRows(sqlitePath: string): number {
+  const sqlite = requireNodeSqlite();
+  const db = new sqlite.DatabaseSync(sqlitePath, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT COUNT(*) AS count FROM delivery_queue_entries").get() as
+      | { count?: number | bigint }
+      | undefined;
+    const count = row?.count ?? 0;
+    return typeof count === "bigint" ? Number(count) : count;
+  } finally {
+    db.close();
+  }
+}
+
+afterEach(() => {
+  closeOpenClawStateDatabaseForTest();
+});
 
 describe("formatBackupCreateSummary", () => {
   const backupArchiveLine = "Backup archive: /tmp/openclaw-backup.tar.gz";
@@ -401,6 +441,17 @@ describe("createBackupArchive", () => {
           "utf8",
         );
         await fs.mkdir(outputDir, { recursive: true });
+        const database = openOpenClawStateDatabase();
+        const db = getNodeSqliteKysely<BackupCreateTestDatabase>(database.db);
+        executeSqliteQuerySync(
+          database.db,
+          db.insertInto("diagnostic_events").values({
+            scope: "backup-test",
+            event_key: "seed",
+            payload_json: "{}",
+            created_at: 1,
+          }),
+        );
 
         const result = await createBackupArchive({
           output: outputDir,
@@ -417,10 +468,87 @@ describe("createBackupArchive", () => {
           entry.includes("/state/extensions/demo/node_modules/"),
         );
         expect(pluginNodeModuleEntries).toStrictEqual([]);
+        expect(entries.some((entry) => entry.endsWith("/state/state/openclaw.sqlite"))).toBe(true);
+
+        const backupRuns = executeSqliteQuerySync(
+          database.db,
+          db.selectFrom("backup_runs").selectAll(),
+        ).rows;
+        expect(backupRuns).toHaveLength(1);
+        expect(backupRuns[0]?.archive_path).toBe(result.archivePath);
+        expect(backupRuns[0]?.status).toBe("completed");
+        const manifest = JSON.parse(backupRuns[0]?.manifest_json ?? "{}") as {
+          databaseSnapshots?: Array<{
+            role?: string;
+            archivePath?: string;
+            integrity?: string;
+          }>;
+        };
+        expect(manifest.databaseSnapshots).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              role: "global",
+              integrity: "ok",
+              archivePath: expect.stringContaining("/state/state/openclaw.sqlite"),
+            }),
+          ]),
+        );
 
         const runtime: RuntimeEnv = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
         const verification = await backupVerifyCommand(runtime, { archive: result.archivePath });
         expect(verification.ok).toBe(true);
+      },
+    );
+  });
+
+  it("scrubs volatile delivery queue rows from SQLite snapshots", async () => {
+    await withOpenClawTestState(
+      {
+        layout: "state-only",
+        prefix: "openclaw-backup-queue-scrub-",
+        scenario: "minimal",
+      },
+      async (state) => {
+        const outputDir = state.path("backups");
+        await fs.mkdir(outputDir, { recursive: true });
+        const database = openOpenClawStateDatabase();
+        const db = getNodeSqliteKysely<BackupCreateTestDatabase>(database.db);
+        executeSqliteQuerySync(
+          database.db,
+          db.insertInto("delivery_queue_entries").values({
+            queue_name: "outbound",
+            id: "queued-send",
+            status: "pending",
+            entry_kind: "message",
+            session_key: "session-1",
+            channel: "telegram",
+            target: "chat-1",
+            account_id: null,
+            entry_json: JSON.stringify({ text: "do not replay" }),
+            enqueued_at: 1,
+            updated_at: 1,
+          }),
+        );
+
+        const result = await createBackupArchive({
+          output: outputDir,
+          includeWorkspace: false,
+          nowMs: Date.UTC(2026, 4, 11, 12, 0, 0),
+        });
+        const stateAsset = result.assets.find((asset) => asset.kind === "state");
+        expect(stateAsset).toBeDefined();
+        const extractDir = await extractArchiveToTemp(result.archivePath);
+        try {
+          const archivedStateDb = path.join(
+            extractDir,
+            stateAsset!.archivePath,
+            "state",
+            "openclaw.sqlite",
+          );
+          expect(countDeliveryQueueRows(archivedStateDb)).toBe(0);
+        } finally {
+          await fs.rm(extractDir, { recursive: true, force: true });
+        }
       },
     );
   });

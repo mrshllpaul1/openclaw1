@@ -2,8 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { clearSessionStoreCacheForTest } from "openclaw/plugin-sdk/session-store-runtime";
-import { describe, expect, it } from "vitest";
+import { upsertSessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
+import { closeOpenClawAgentDatabasesForTest } from "openclaw/plugin-sdk/sqlite-runtime";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { slackApprovalCapability, slackNativeApprovalAdapter, testing } from "./approval-native.js";
 
 function buildConfig(
@@ -25,11 +26,18 @@ function buildConfig(
   } as OpenClawConfig;
 }
 
-const STORE_PATH = path.join(os.tmpdir(), "openclaw-slack-approval-native-test.json");
+let previousStateDir: string | undefined;
+let tempStateDir = "";
 
-function writeStore(store: Record<string, unknown>) {
-  fs.writeFileSync(STORE_PATH, `${JSON.stringify(store, null, 2)}\n`, "utf8");
-  clearSessionStoreCacheForTest();
+function seedSessionEntry(
+  sessionKey: string,
+  entry: Parameters<typeof upsertSessionEntry>[0]["entry"],
+) {
+  upsertSessionEntry({
+    agentId: "main",
+    sessionKey,
+    entry,
+  });
 }
 
 function createExecApprovalRequest(
@@ -65,6 +73,23 @@ async function resolveExecOriginTarget(
 }
 
 describe("slack native approval adapter", () => {
+  beforeEach(() => {
+    previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    tempStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-slack-approval-native-"));
+    process.env.OPENCLAW_STATE_DIR = tempStateDir;
+  });
+
+  afterEach(() => {
+    closeOpenClawAgentDatabasesForTest();
+    if (previousStateDir === undefined) {
+      delete process.env.OPENCLAW_STATE_DIR;
+    } else {
+      process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    }
+    fs.rmSync(tempStateDir, { recursive: true, force: true });
+    tempStateDir = "";
+  });
+
   it("subscribes the native runtime to exec and plugin approval events", () => {
     expect(slackApprovalCapability.nativeRuntime?.eventKinds).toEqual(["exec", "plugin"]);
   });
@@ -376,18 +401,20 @@ describe("slack native approval adapter", () => {
   });
 
   it("does not route plugin session fallback across Slack accounts", async () => {
-    writeStore({
-      "agent:main:slack:channel:c999": {
-        sessionId: "sess",
-        updatedAt: Date.now(),
-        lastChannel: "slack",
-        lastAccountId: "work",
+    seedSessionEntry("agent:main:slack:channel:c999", {
+      sessionId: "sess",
+      updatedAt: Date.now(),
+      chatType: "channel",
+      channel: "slack",
+      deliveryContext: {
+        channel: "slack",
+        to: "channel:C999",
+        accountId: "work",
       },
     });
 
     const cfg = {
       ...buildConfig({ allowFrom: ["U123OWNER"] }),
-      session: { store: STORE_PATH },
       approvals: {
         plugin: {
           enabled: true,
@@ -520,10 +547,7 @@ describe("slack native approval adapter", () => {
 
   it("falls back to the session-key origin target for plugin approvals when the store is missing", async () => {
     const target = await slackNativeApprovalAdapter.native?.resolveOriginTarget?.({
-      cfg: {
-        ...buildConfig({ allowFrom: ["U123OWNER"] }),
-        session: { store: STORE_PATH },
-      },
+      cfg: buildConfig({ allowFrom: ["U123OWNER"] }),
       accountId: "default",
       approvalKind: "plugin",
       request: {

@@ -63,16 +63,105 @@ type AllowedValuesCollection = {
 };
 type JsonSchemaLike = Record<string, unknown>;
 
+function cloneMemorySearchWithoutLegacyStorePath(value: unknown): Record<string, unknown> | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const store = isRecord(value.store) ? value.store : null;
+  if (!store || !Object.hasOwn(store, "path")) {
+    return null;
+  }
+  const nextStore = { ...store };
+  delete nextStore.path;
+  return {
+    ...value,
+    store: nextStore,
+  };
+}
+
+function stripLegacyMemorySearchStorePaths(
+  current: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  let next: Record<string, unknown> | undefined;
+  const root = () => {
+    next ??= { ...current };
+    return next;
+  };
+
+  const topLevelMemorySearch = cloneMemorySearchWithoutLegacyStorePath(current.memorySearch);
+  if (topLevelMemorySearch) {
+    root().memorySearch = topLevelMemorySearch;
+  }
+
+  const currentAgents = isRecord((next ?? current).agents)
+    ? ((next ?? current).agents as Record<string, unknown>)
+    : null;
+  const defaults = isRecord(currentAgents?.defaults) ? currentAgents.defaults : null;
+  const defaultsMemorySearch = cloneMemorySearchWithoutLegacyStorePath(
+    isRecord(defaults) ? defaults.memorySearch : undefined,
+  );
+  if (currentAgents && defaults && defaultsMemorySearch) {
+    root().agents = {
+      ...currentAgents,
+      defaults: {
+        ...defaults,
+        memorySearch: defaultsMemorySearch,
+      },
+    };
+  }
+
+  const agents = isRecord((next ?? current).agents)
+    ? ((next ?? current).agents as Record<string, unknown>)
+    : null;
+  const agentList = agents?.list;
+  if (Array.isArray(agentList)) {
+    let nextList: unknown[] | undefined;
+    agentList.forEach((agent, index) => {
+      if (!isRecord(agent)) {
+        return;
+      }
+      const memorySearch = cloneMemorySearchWithoutLegacyStorePath(agent.memorySearch);
+      if (!memorySearch) {
+        return;
+      }
+      nextList ??= [...agentList];
+      nextList[index] = {
+        ...agent,
+        memorySearch,
+      };
+    });
+    if (nextList) {
+      root().agents = {
+        ...agents,
+        list: nextList,
+      };
+    }
+  }
+
+  return next;
+}
+
 function stripDeprecatedValidationKeys(raw: unknown): unknown {
-  if (!isRecord(raw) || !isRecord(raw.commands) || !Object.hasOwn(raw.commands, "modelsWrite")) {
+  if (!isRecord(raw)) {
     return raw;
   }
-  const commands = { ...raw.commands };
-  delete commands.modelsWrite;
-  return {
-    ...raw,
-    commands,
-  };
+  let next: Record<string, unknown> | undefined;
+  if (isRecord(raw.commands) && Object.hasOwn(raw.commands, "modelsWrite")) {
+    const commands = { ...raw.commands };
+    delete commands.modelsWrite;
+    next = { ...(next ?? raw), commands };
+  }
+  if (
+    isRecord(raw.cron) &&
+    (Object.hasOwn(raw.cron, "store") || Object.hasOwn(raw.cron, "sessionRetention"))
+  ) {
+    const cron = { ...raw.cron };
+    delete cron.store;
+    delete cron.sessionRetention;
+    next = { ...(next ?? raw), cron };
+  }
+  next = stripLegacyMemorySearchStorePaths(next ?? raw) ?? next;
+  return next ?? raw;
 }
 
 function materializeBundledModelProviderOverlays(config: OpenClawConfig): OpenClawConfig {
@@ -1073,7 +1162,13 @@ function validateConfigObjectWithPluginsBase(
       }
       const pluginLabel = diag.pluginId ? `plugin ${diag.pluginId}` : "plugin";
       const message = `${pluginLabel}: ${diag.message}`;
-      if (diag.level === "error" && (explicitPath || !diag.pluginId)) {
+      const missingConfiguredPluginPath =
+        path === "plugins.load.paths" && diag.message.startsWith("plugin path not found:");
+      if (
+        diag.level === "error" &&
+        (explicitPath || !diag.pluginId) &&
+        !missingConfiguredPluginPath
+      ) {
         issues.push({ path, message });
       } else {
         warnings.push({ path, message });

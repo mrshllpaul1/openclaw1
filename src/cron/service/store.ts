@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import { normalizeCronJobIdentityFields } from "../normalize-job-identity.js";
 import { normalizeCronJobInput } from "../normalize.js";
 import { getInvalidPersistedCronJobReason } from "../persisted-shape.js";
@@ -39,7 +38,7 @@ function warnInvalidPersistedCronJob(params: {
   params.state.warnedInvalidPersistedJobKeys.add(dedupeKey);
   params.state.deps.log.warn(
     {
-      storePath: params.state.deps.storePath,
+      storeKey: params.state.deps.storeKey,
       jobId,
       jobIndex: params.index,
       reason: params.reason,
@@ -49,7 +48,7 @@ function warnInvalidPersistedCronJob(params: {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function hasUnsupportedStringPayloadKind(candidate: Record<string, unknown>): boolean {
@@ -63,13 +62,41 @@ function hasUnsupportedStringPayloadKind(candidate: Record<string, unknown>): bo
   );
 }
 
-async function getFileMtimeMs(path: string): Promise<number | null> {
-  try {
-    const stats = await fs.promises.stat(path);
-    return stats.mtimeMs;
-  } catch {
-    return null;
+function maybeDefaultMissingSessionTarget(params: {
+  state: CronServiceState;
+  hydrated: CronJob;
+}): void {
+  if (typeof params.hydrated.sessionTarget === "string") {
+    return;
   }
+  const payload = params.hydrated.payload as unknown;
+  const payloadKind =
+    payload &&
+    typeof payload === "object" &&
+    !Array.isArray(payload) &&
+    Object.hasOwn(payload, "kind")
+      ? (payload as { kind?: unknown }).kind
+      : undefined;
+  let defaulted: "main" | "isolated" | undefined;
+  if (payloadKind === "systemEvent") {
+    defaulted = "main";
+  } else if (payloadKind === "agentTurn") {
+    defaulted = "isolated";
+  }
+  if (!defaulted) {
+    return;
+  }
+  params.hydrated.sessionTarget = defaulted;
+  const jobId = typeof params.hydrated.id === "string" ? params.hydrated.id : undefined;
+  const dedupeKey = jobId ?? "<unknown>";
+  if (params.state.warnedMissingSessionTargetJobIds.has(dedupeKey)) {
+    return;
+  }
+  params.state.warnedMissingSessionTargetJobIds.add(dedupeKey);
+  params.state.deps.log.warn(
+    { storeKey: params.state.deps.storeKey, jobId, defaulted },
+    "cron: job missing sessionTarget; defaulted in memory (run openclaw doctor --fix to persist canonical shape)",
+  );
 }
 
 export async function ensureLoaded(
@@ -90,12 +117,8 @@ export async function ensureLoaded(
   for (const job of state.store?.jobs ?? []) {
     previousJobsById.set(job.id, job);
   }
-  // Force reload always re-reads the file to avoid missing cross-service
-  // edits on filesystems with coarse mtime resolution.
-
-  const fileMtimeMs = await getFileMtimeMs(state.deps.storePath);
-  const loaded = await loadCronStoreWithConfigJobs(state.deps.storePath);
-  const loadedJobs = (loaded.store.jobs ?? []) as unknown as CronJob[];
+  const loaded = await loadCronStoreWithConfigJobs(state.deps.storeKey);
+  const loadedJobs = loaded.store.jobs ?? [];
   const jobs: CronJob[] = [];
   const preservedInvalidPersistedJobs: PreservedCronConfigJob[] = [];
   for (const [index, job] of loadedJobs.entries()) {
@@ -111,7 +134,7 @@ export async function ensureLoaded(
       }
       normalized = null;
       state.deps.log.warn(
-        { storePath: state.deps.storePath, jobId: typeof raw.id === "string" ? raw.id : undefined },
+        { storeKey: state.deps.storeKey, jobId: typeof raw.id === "string" ? raw.id : undefined },
         "cron: job has invalid persisted sessionTarget; run openclaw doctor --fix to repair",
       );
     }
@@ -131,53 +154,15 @@ export async function ensureLoaded(
     if (legacyJobIdIssue) {
       const resolvedId = typeof hydrated.id === "string" ? hydrated.id : undefined;
       state.deps.log.warn(
-        { storePath: state.deps.storePath, jobId: resolvedId },
+        { storeKey: state.deps.storeKey, jobId: resolvedId },
         "cron: job used legacy jobId field; normalized id in memory (run openclaw doctor --fix to persist canonical shape)",
       );
     }
-    // Persisted legacy jobs may predate the required `enabled` field.
-    // Keep runtime behavior backward-compatible without rewriting the store.
     if (typeof hydrated.enabled !== "boolean") {
       hydrated.enabled = true;
     }
+    maybeDefaultMissingSessionTarget({ state, hydrated });
     invalidateStaleNextRunOnScheduleChange({ previousJobsById, hydrated });
-    // Same shape: persisted jobs missing `sessionTarget` crash downstream
-    // on any code path that dereferences `.startsWith` (e.g.
-    // `runIsolatedAgentJob` in `src/gateway/server-cron.ts`). Mirror the
-    // defaulter applied at create time: systemEvent payloads -> "main",
-    // agentTurn -> "isolated". Use `Object.hasOwn` rather than `in` so a
-    // poisoned prototype cannot feed a crafted `kind` into the defaulter.
-    if (typeof hydrated.sessionTarget !== "string") {
-      const payload = hydrated.payload as unknown;
-      const payloadKind =
-        payload &&
-        typeof payload === "object" &&
-        !Array.isArray(payload) &&
-        Object.hasOwn(payload, "kind")
-          ? (payload as { kind?: unknown }).kind
-          : undefined;
-      let defaulted: "main" | "isolated" | undefined;
-      if (payloadKind === "systemEvent") {
-        defaulted = "main";
-      } else if (payloadKind === "agentTurn") {
-        defaulted = "isolated";
-      }
-      if (defaulted) {
-        hydrated.sessionTarget = defaulted;
-        // `ensureLoaded` is called with `forceReload: true` on every tick;
-        // warn once per jobId per process to avoid log spam on repeated
-        // loads of the same still-broken store file.
-        const jobId = typeof hydrated.id === "string" ? hydrated.id : undefined;
-        const dedupeKey = jobId ?? "<unknown>";
-        if (!state.warnedMissingSessionTargetJobIds.has(dedupeKey)) {
-          state.warnedMissingSessionTargetJobIds.add(dedupeKey);
-          state.deps.log.warn(
-            { storePath: state.deps.storePath, jobId, defaulted },
-            "cron: job missing sessionTarget; defaulted in memory (edit jobs.json to persist canonical shape)",
-          );
-        }
-      }
-    }
   }
   state.store = {
     version: 1,
@@ -185,7 +170,6 @@ export async function ensureLoaded(
   };
   state.preservedInvalidPersistedJobs = preservedInvalidPersistedJobs;
   state.storeLoadedAtMs = state.deps.nowMs();
-  state.storeFileMtimeMs = fileMtimeMs;
 
   if (!opts?.skipRecompute) {
     recomputeNextRuns(state);
@@ -201,7 +185,7 @@ export function warnIfDisabled(state: CronServiceState, action: string) {
   }
   state.warnedDisabled = true;
   state.deps.log.warn(
-    { enabled: false, action, storePath: state.deps.storePath },
+    { enabled: false, action, storeKey: state.deps.storeKey },
     "cron: scheduler disabled; jobs will not run automatically",
   );
 }
@@ -213,10 +197,8 @@ export async function persist(
   if (!state.store) {
     return;
   }
-  await saveCronStore(state.deps.storePath, state.store, {
+  await saveCronStore(state.deps.storeKey, state.store, {
     ...opts,
     preservedConfigJobs: state.preservedInvalidPersistedJobs,
   });
-  // Update file mtime after save to prevent immediate reload
-  state.storeFileMtimeMs = await getFileMtimeMs(state.deps.storePath);
 }

@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
-import { resolveOAuthPath } from "../../config/paths.js";
+import fs from "node:fs";
+import path from "node:path";
 import { coerceSecretRef } from "../../config/types.secrets.js";
 import { loadJsonFile } from "../../infra/json-file.js";
 import { isRecord } from "../../shared/record-coerce.js";
 import { uniqueStrings } from "../../shared/string-normalization.js";
+import type {
+  OpenClawStateDatabase,
+  OpenClawStateDatabaseOptions,
+} from "../../state/openclaw-state-db.js";
 import { asBoolean } from "../../utils/boolean.js";
 import { normalizeProviderId } from "../provider-id.js";
 import { AUTH_STORE_VERSION, log } from "./constants.js";
@@ -19,10 +24,20 @@ import {
   normalizeAuthEmailToken,
   normalizeAuthIdentityToken,
 } from "./oauth-shared.js";
-import { resolveAuthStorePath, resolveLegacyAuthStorePath } from "./paths.js";
+import { resolveAuthProfileStoreAgentDir, resolveAuthProfileStoreKey } from "./paths.js";
+import {
+  readAuthProfileStorePayloadResult,
+  readAuthProfileStorePayloadResultFromDatabase,
+  readAuthProfileStorePayloadResultReadOnly,
+  writeAuthProfileStorePayload,
+  writeAuthProfileStorePayloadInTransaction,
+  type AuthProfilePayloadValue,
+} from "./sqlite-storage.js";
 import {
   coerceAuthProfileState,
   loadPersistedAuthProfileState,
+  loadPersistedAuthProfileStateFromDatabase,
+  loadPersistedAuthProfileStateReadOnly,
   mergeAuthProfileState,
 } from "./state.js";
 import type {
@@ -31,14 +46,24 @@ import type {
   AuthProfileSecretsStore,
   AuthProfileStore,
   OAuthCredential,
-  OAuthCredentials,
   ProfileUsageStats,
 } from "./types.js";
 
-export type LegacyAuthStore = Record<string, AuthProfileCredential>;
+export function authProfileStoreKey(
+  agentDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return resolveAuthProfileStoreKey(agentDir, env);
+}
 
-type LoadPersistedAuthProfileStoreOptions = {
+export type PersistedAuthProfileStoreEntry = {
+  store: AuthProfileStore;
+  updatedAt: number;
+};
+
+type AuthProfileStoreEntryLoadOptions = OpenClawStateDatabaseOptions & {
   allowKeychainPrompt?: boolean;
+  legacyFallback?: boolean;
   resolveLegacyOAuthSidecars?: boolean;
 };
 
@@ -47,6 +72,8 @@ type RejectedCredentialEntry = { key: string; reason: CredentialRejectReason };
 
 const AUTH_PROFILE_TYPES = new Set<AuthProfileCredential["type"]>(["api_key", "oauth", "token"]);
 const LEGACY_OAUTH_REF_PROVIDER = "openai-codex";
+const LEGACY_AUTH_PROFILE_FILENAME = "auth-profiles.json";
+const UNSAFE_LEGACY_AUTH_PROFILE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const runtimeLegacyOAuthSidecarCredentials = new WeakSet<OAuthCredential>();
 const runtimeLegacyOAuthSidecarMaterialFingerprints = new Map<string, string>();
 
@@ -136,7 +163,10 @@ function normalizeCommonCredentialFields(entry: Record<string, unknown>): Record
   return normalized;
 }
 
-function normalizeRawCredentialEntry(raw: Record<string, unknown>): Partial<AuthProfileCredential> {
+function normalizeRawCredentialEntry(
+  raw: Record<string, unknown>,
+  options?: Pick<AuthProfileStoreEntryLoadOptions, "resolveLegacyOAuthSidecars">,
+): Partial<AuthProfileCredential> {
   const entry = { ...raw } as Record<string, unknown>;
   if (!("type" in entry) && typeof entry["mode"] === "string") {
     entry["type"] = entry["mode"];
@@ -208,63 +238,23 @@ function normalizeRawCredentialEntry(raw: Record<string, unknown>): Partial<Auth
     if (expires !== undefined) {
       normalized.expires = expires;
     }
+    if (options?.resolveLegacyOAuthSidecars === false && isLegacyOAuthRef(entry.oauthRef)) {
+      normalized.oauthRef = entry.oauthRef;
+    }
     return normalized;
   }
   return entry as Partial<AuthProfileCredential>;
 }
 
-function parseCredentialEntry(
-  raw: unknown,
-  fallbackProvider?: string,
-): { ok: true; credential: AuthProfileCredential } | { ok: false; reason: CredentialRejectReason } {
-  if (!isRecord(raw)) {
-    return { ok: false, reason: "non_object" };
-  }
-  const typed = normalizeRawCredentialEntry(raw);
-  if (!AUTH_PROFILE_TYPES.has(typed.type as AuthProfileCredential["type"])) {
-    return { ok: false, reason: "invalid_type" };
-  }
-  const provider = typed.provider ?? fallbackProvider;
-  const normalizedProvider = typeof provider === "string" ? normalizeProviderId(provider) : "";
-  if (!normalizedProvider) {
-    return { ok: false, reason: "missing_provider" };
-  }
-  return {
-    ok: true,
-    credential: {
-      ...typed,
-      provider: normalizedProvider,
-    } as AuthProfileCredential,
-  };
-}
-
-function warnRejectedCredentialEntries(source: string, rejected: RejectedCredentialEntry[]): void {
-  if (rejected.length === 0) {
-    return;
-  }
-  const reasons = rejected.reduce<Partial<Record<CredentialRejectReason, number>>>(
-    (acc, current) => {
-      acc[current.reason] = (acc[current.reason] ?? 0) + 1;
-      return acc;
-    },
-    {},
-  );
-  log.warn("ignored invalid auth profile entries during store load", {
-    source,
-    dropped: rejected.length,
-    reasons,
-    keys: rejected.slice(0, 10).map((entry) => entry.key),
-  });
-}
-
 function resolveLegacyOAuthSidecarCredential(params: {
+  credential: AuthProfileCredential;
   profileId: string;
   raw: unknown;
-  credential: AuthProfileCredential;
   storeKey?: string;
-  options?: LoadPersistedAuthProfileStoreOptions;
+  options?: AuthProfileStoreEntryLoadOptions;
 }): AuthProfileCredential {
   if (
+    params.options?.resolveLegacyOAuthSidecars !== true ||
     params.credential.type !== "oauth" ||
     normalizeProviderId(params.credential.provider) !== LEGACY_OAUTH_REF_PROVIDER ||
     hasInlineOAuthTokenMaterial(params.credential) ||
@@ -273,14 +263,12 @@ function resolveLegacyOAuthSidecarCredential(params: {
   ) {
     return params.credential;
   }
-  // Read-only compatibility for #79006 sidecar OAuth profiles. Do not add
-  // new writers or OS-level Keychain creation here; doctor remains the path
-  // that migrates users back to canonical inline OAuth credentials.
   const material = loadLegacyOAuthSidecarMaterial({
     ref: params.raw.oauthRef,
     profileId: params.profileId,
     provider: params.credential.provider,
-    allowKeychainPrompt: params.options?.allowKeychainPrompt,
+    env: params.options.env,
+    allowKeychainPrompt: params.options.allowKeychainPrompt,
   });
   if (!material) {
     return params.credential;
@@ -331,31 +319,145 @@ export function matchesRuntimeLegacyOAuthSidecarMaterial(params: {
   );
 }
 
-function coerceLegacyAuthStore(raw: unknown): LegacyAuthStore | null {
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function isSafeLegacyProviderKey(key: string): boolean {
+  return key.trim().length > 0 && !UNSAFE_LEGACY_AUTH_PROFILE_KEYS.has(key);
+}
+
+function inferLegacyCredentialType(
+  record: Record<string, unknown>,
+): AuthProfileCredential["type"] | undefined {
+  const explicit = readNonEmptyString(record.type) ?? readNonEmptyString(record.mode);
+  if (explicit === "api_key" || explicit === "token" || explicit === "oauth") {
+    return explicit;
+  }
+  if (readNonEmptyString(record.key) ?? readNonEmptyString(record.apiKey)) {
+    return "api_key";
+  }
+  if (readNonEmptyString(record.token)) {
+    return "token";
+  }
+  if (
+    readNonEmptyString(record.access) &&
+    readNonEmptyString(record.refresh) &&
+    typeof record.expires === "number"
+  ) {
+    return "oauth";
+  }
+  return undefined;
+}
+
+function coerceLegacyFlatCredential(
+  providerId: string,
+  raw: unknown,
+): AuthProfileCredential | null {
   if (!isRecord(raw)) {
     return null;
   }
-  const record = raw;
-  if ("profiles" in record) {
-    return null;
+  const provider = readNonEmptyString(raw.provider) ?? providerId;
+  const type = inferLegacyCredentialType(raw);
+  const email = readNonEmptyString(raw.email);
+  if (type === "api_key") {
+    const key = readNonEmptyString(raw.key) ?? readNonEmptyString(raw.apiKey);
+    return key ? { type, provider, key, ...(email ? { email } : {}) } : null;
   }
-  const entries: LegacyAuthStore = {};
-  const rejected: RejectedCredentialEntry[] = [];
-  for (const [key, value] of Object.entries(record)) {
-    const parsed = parseCredentialEntry(value, key);
-    if (!parsed.ok) {
-      rejected.push({ key, reason: parsed.reason });
-      continue;
+  if (type === "token") {
+    const token = readNonEmptyString(raw.token);
+    return token
+      ? {
+          type,
+          provider,
+          token,
+          ...(typeof raw.expires === "number" ? { expires: raw.expires } : {}),
+          ...(email ? { email } : {}),
+        }
+      : null;
+  }
+  if (type === "oauth") {
+    const access = readNonEmptyString(raw.access);
+    const refresh = readNonEmptyString(raw.refresh);
+    if (!access || !refresh || typeof raw.expires !== "number") {
+      return null;
     }
-    entries[key] = parsed.credential;
+    return {
+      type,
+      provider,
+      access,
+      refresh,
+      expires: raw.expires,
+      ...(readNonEmptyString(raw.enterpriseUrl)
+        ? { enterpriseUrl: readNonEmptyString(raw.enterpriseUrl) }
+        : {}),
+      ...(readNonEmptyString(raw.projectId)
+        ? { projectId: readNonEmptyString(raw.projectId) }
+        : {}),
+      ...(readNonEmptyString(raw.accountId)
+        ? { accountId: readNonEmptyString(raw.accountId) }
+        : {}),
+      ...(email ? { email } : {}),
+    };
   }
-  warnRejectedCredentialEntries("auth.json", rejected);
-  return Object.keys(entries).length > 0 ? entries : null;
+  return null;
+}
+
+function parseCredentialEntry(
+  raw: unknown,
+  fallbackProvider?: string,
+  profileId = "",
+  storeKey?: string,
+  options?: AuthProfileStoreEntryLoadOptions,
+): { ok: true; credential: AuthProfileCredential } | { ok: false; reason: CredentialRejectReason } {
+  if (!raw || typeof raw !== "object") {
+    return { ok: false, reason: "non_object" };
+  }
+  const typed = normalizeRawCredentialEntry(raw as Record<string, unknown>, options);
+  if (!AUTH_PROFILE_TYPES.has(typed.type as AuthProfileCredential["type"])) {
+    return { ok: false, reason: "invalid_type" };
+  }
+  const provider = typed.provider ?? fallbackProvider;
+  if (typeof provider !== "string" || provider.trim().length === 0) {
+    return { ok: false, reason: "missing_provider" };
+  }
+  return {
+    ok: true,
+    credential: resolveLegacyOAuthSidecarCredential({
+      credential: {
+        ...typed,
+        provider: normalizeProviderId(provider),
+      } as AuthProfileCredential,
+      profileId,
+      raw,
+      storeKey,
+      options,
+    }),
+  };
+}
+
+function warnRejectedCredentialEntries(source: string, rejected: RejectedCredentialEntry[]): void {
+  if (rejected.length === 0) {
+    return;
+  }
+  const reasons = rejected.reduce<Partial<Record<CredentialRejectReason, number>>>(
+    (acc, current) => {
+      acc[current.reason] = (acc[current.reason] ?? 0) + 1;
+      return acc;
+    },
+    {},
+  );
+  log.warn("ignored invalid auth profile entries during store load", {
+    source,
+    dropped: rejected.length,
+    reasons,
+    keys: rejected.slice(0, 10).map((entry) => entry.key),
+  });
 }
 
 export function coercePersistedAuthProfileStore(
   raw: unknown,
-  options?: LoadPersistedAuthProfileStoreOptions,
+  options?: AuthProfileStoreEntryLoadOptions,
   storeKey?: string,
 ): AuthProfileStore | null {
   if (!isRecord(raw)) {
@@ -369,29 +471,44 @@ export function coercePersistedAuthProfileStore(
   const normalized: Record<string, AuthProfileCredential> = {};
   const rejected: RejectedCredentialEntry[] = [];
   for (const [key, value] of Object.entries(profiles)) {
-    const parsed = parseCredentialEntry(value);
+    const parsed = parseCredentialEntry(value, undefined, key, storeKey, options);
     if (!parsed.ok) {
       rejected.push({ key, reason: parsed.reason });
       continue;
     }
-    normalized[key] =
-      options?.resolveLegacyOAuthSidecars === true
-        ? resolveLegacyOAuthSidecarCredential({
-            profileId: key,
-            raw: value,
-            credential: parsed.credential,
-            storeKey,
-            options,
-          })
-        : parsed.credential;
+    normalized[key] = parsed.credential;
   }
-  warnRejectedCredentialEntries("auth-profiles.json", rejected);
-  const version = Number(record.version ?? AUTH_STORE_VERSION);
+  warnRejectedCredentialEntries("SQLite auth profile store", rejected);
   return {
-    version: Number.isFinite(version) && version > 0 ? version : AUTH_STORE_VERSION,
+    version:
+      typeof record.version === "number" && Number.isFinite(record.version)
+        ? record.version
+        : AUTH_STORE_VERSION,
     profiles: normalized,
     ...coerceAuthProfileState(record),
   };
+}
+
+function coerceLegacyFlatAuthProfileStore(raw: unknown): AuthProfileStore | null {
+  if (!isRecord(raw) || "profiles" in raw) {
+    return null;
+  }
+  const store: AuthProfileStore = {
+    version: AUTH_STORE_VERSION,
+    profiles: {},
+  };
+  for (const [key, value] of Object.entries(raw)) {
+    const providerId = key.trim();
+    if (!isSafeLegacyProviderKey(providerId)) {
+      continue;
+    }
+    const credential = coerceLegacyFlatCredential(providerId, value);
+    if (!credential) {
+      continue;
+    }
+    store.profiles[`${providerId}:default`] = credential;
+  }
+  return Object.keys(store.profiles).length > 0 ? store : null;
 }
 
 function mergeRecord<T>(
@@ -814,6 +931,8 @@ export function buildPersistedAuthProfileSecretsStore(
     credential: AuthProfileCredential;
   }) => boolean,
   options?: {
+    agentDir?: string;
+    env?: NodeJS.ProcessEnv;
     existingRaw?: unknown;
     runtimeLegacyOAuthSidecarProfileIds?: ReadonlySet<string>;
   },
@@ -872,8 +991,6 @@ function preserveLegacyOAuthRefsForDoctorMigration(
     if (hasInlineOAuthTokenMaterial(credential)) {
       const isRuntimeSidecarMaterial =
         options?.runtimeLegacyOAuthSidecarProfileIds?.has(profileId) === true;
-      // Untracked inline material may be a real token refresh. Only reread the
-      // sidecar then, and never use Keychain from this save-path check.
       if (
         !isRuntimeSidecarMaterial &&
         !isUnchangedLegacyOAuthSidecarMaterial({ profileId, rawProfile, credential })
@@ -926,86 +1043,185 @@ function isSameLegacyOAuthSecretMaterial(
   );
 }
 
-export function applyLegacyAuthStore(store: AuthProfileStore, legacy: LegacyAuthStore): void {
-  for (const [provider, cred] of Object.entries(legacy)) {
-    const profileId = `${provider}:default`;
-    const credentialProvider = cred.provider ?? provider;
-    if (cred.type === "api_key") {
-      store.profiles[profileId] = {
-        type: "api_key",
-        provider: credentialProvider,
-        key: cred.key,
-        ...(cred.email ? { email: cred.email } : {}),
-      };
-      continue;
-    }
-    if (cred.type === "token") {
-      store.profiles[profileId] = {
-        type: "token",
-        provider: credentialProvider,
-        token: cred.token,
-        ...(typeof cred.expires === "number" ? { expires: cred.expires } : {}),
-        ...(cred.email ? { email: cred.email } : {}),
-      };
-      continue;
-    }
-    store.profiles[profileId] = {
-      type: "oauth",
-      provider: credentialProvider,
-      access: cred.access,
-      refresh: cred.refresh,
-      expires: cred.expires,
-      ...(cred.enterpriseUrl ? { enterpriseUrl: cred.enterpriseUrl } : {}),
-      ...(cred.projectId ? { projectId: cred.projectId } : {}),
-      ...(cred.accountId ? { accountId: cred.accountId } : {}),
-      ...(cred.email ? { email: cred.email } : {}),
-    };
-  }
-}
-
-export function mergeOAuthFileIntoStore(store: AuthProfileStore): boolean {
-  const oauthPath = resolveOAuthPath();
-  const oauthRaw = loadJsonFile(oauthPath);
-  if (!oauthRaw || typeof oauthRaw !== "object") {
-    return false;
-  }
-  const oauthEntries = oauthRaw as Record<string, OAuthCredentials>;
-  let mutated = false;
-  for (const [provider, creds] of Object.entries(oauthEntries)) {
-    if (!creds || typeof creds !== "object") {
-      continue;
-    }
-    const profileId = `${provider}:default`;
-    if (store.profiles[profileId]) {
-      continue;
-    }
-    store.profiles[profileId] = {
-      type: "oauth",
-      provider,
-      ...creds,
-    };
-    mutated = true;
-  }
-  return mutated;
-}
-
-export function loadPersistedAuthProfileStore(
+export function loadPersistedAuthProfileStoreEntryFromDatabase(
+  database: OpenClawStateDatabase,
   agentDir?: string,
-  options?: LoadPersistedAuthProfileStoreOptions,
-): AuthProfileStore | null {
-  const authPath = resolveAuthStorePath(agentDir);
-  const raw = loadJsonFile(authPath);
-  const store = coercePersistedAuthProfileStore(raw, options, authPath);
+  options: Pick<OpenClawStateDatabaseOptions, "env"> = {},
+): PersistedAuthProfileStoreEntry | null {
+  const result = readAuthProfileStorePayloadResultFromDatabase(
+    database,
+    authProfileStoreKey(agentDir, options.env),
+  );
+  if (!result.exists || result.value === undefined) {
+    return null;
+  }
+  const raw = result.value;
+  const store = coercePersistedAuthProfileStore(
+    raw,
+    options,
+    authProfileStoreKey(agentDir, options.env),
+  );
   if (!store) {
     return null;
   }
   const merged = {
     ...store,
-    ...mergeAuthProfileState(coerceAuthProfileState(raw), loadPersistedAuthProfileState(agentDir)),
+    ...mergeAuthProfileState(
+      coerceAuthProfileState(raw),
+      loadPersistedAuthProfileStateFromDatabase(database, agentDir, options),
+    ),
   };
-  return merged;
+  return {
+    store: merged,
+    updatedAt: result.updatedAt,
+  };
 }
 
-export function loadLegacyAuthProfileStore(agentDir?: string): LegacyAuthStore | null {
-  return coerceLegacyAuthStore(loadJsonFile(resolveLegacyAuthStorePath(agentDir)));
+export function loadPersistedAuthProfileStoreEntry(
+  agentDir?: string,
+  options: AuthProfileStoreEntryLoadOptions = {},
+): PersistedAuthProfileStoreEntry | null {
+  const result = readAuthProfileStorePayloadResult(
+    authProfileStoreKey(agentDir, options.env),
+    options,
+  );
+  if (!result.exists || result.value === undefined) {
+    return options.legacyFallback === false
+      ? null
+      : loadLegacyAuthProfileStoreEntry(agentDir, options);
+  }
+  const raw = result.value;
+  const store = coercePersistedAuthProfileStore(
+    raw,
+    options,
+    authProfileStoreKey(agentDir, options.env),
+  );
+  if (!store) {
+    return options.legacyFallback === false
+      ? null
+      : loadLegacyAuthProfileStoreEntry(agentDir, options);
+  }
+  const merged = {
+    ...store,
+    ...mergeAuthProfileState(
+      coerceAuthProfileState(raw),
+      loadPersistedAuthProfileState(agentDir, options),
+    ),
+  };
+  return {
+    store: merged,
+    updatedAt: result.updatedAt,
+  };
+}
+
+export function loadPersistedAuthProfileStoreEntryReadOnly(
+  agentDir?: string,
+  options: AuthProfileStoreEntryLoadOptions = {},
+): PersistedAuthProfileStoreEntry | null {
+  const result = readAuthProfileStorePayloadResultReadOnly(
+    authProfileStoreKey(agentDir, options.env),
+    options,
+  );
+  if (!result.exists || result.value === undefined) {
+    return options.legacyFallback === false
+      ? null
+      : loadLegacyAuthProfileStoreEntry(agentDir, options);
+  }
+  const raw = result.value;
+  const store = coercePersistedAuthProfileStore(
+    raw,
+    options,
+    authProfileStoreKey(agentDir, options.env),
+  );
+  if (!store) {
+    return options.legacyFallback === false
+      ? null
+      : loadLegacyAuthProfileStoreEntry(agentDir, options);
+  }
+  const merged = {
+    ...store,
+    ...mergeAuthProfileState(
+      coerceAuthProfileState(raw),
+      loadPersistedAuthProfileStateReadOnly(agentDir, options),
+    ),
+  };
+  return {
+    store: merged,
+    updatedAt: result.updatedAt,
+  };
+}
+
+export function loadLegacyAuthProfileStoreEntry(
+  agentDir?: string,
+  options: AuthProfileStoreEntryLoadOptions = {},
+): PersistedAuthProfileStoreEntry | null {
+  const authPath = path.join(
+    resolveAuthProfileStoreAgentDir(agentDir, options.env),
+    LEGACY_AUTH_PROFILE_FILENAME,
+  );
+  const raw = loadJsonFile(authPath);
+  const store =
+    coercePersistedAuthProfileStore(raw, options, authProfileStoreKey(agentDir, options.env)) ??
+    coerceLegacyFlatAuthProfileStore(raw);
+  if (!store) {
+    return null;
+  }
+  let updatedAt = Date.now();
+  try {
+    updatedAt = fs.statSync(authPath).mtimeMs;
+  } catch {
+    // Missing stat is harmless: the payload already loaded successfully.
+  }
+  return {
+    store,
+    updatedAt,
+  };
+}
+
+export function loadPersistedAuthProfileStore(
+  agentDir?: string,
+  options: OpenClawStateDatabaseOptions = {},
+): AuthProfileStore | null {
+  return loadPersistedAuthProfileStoreEntry(agentDir, options)?.store ?? null;
+}
+
+export function savePersistedAuthProfileSecretsStore(
+  store: AuthProfileSecretsStore,
+  agentDir?: string,
+  options: OpenClawStateDatabaseOptions = {},
+): void {
+  const payload = buildPersistedAuthProfileSecretsStore(store, undefined, {
+    agentDir,
+    env: options.env,
+  });
+  writeAuthProfileStorePayload(
+    authProfileStoreKey(agentDir, options.env),
+    payload as unknown as AuthProfilePayloadValue,
+    options,
+  );
+}
+
+export function savePersistedAuthProfileSecretsStoreInTransaction(
+  database: OpenClawStateDatabase,
+  store: AuthProfileSecretsStore,
+  agentDir?: string,
+  updatedAt: number = Date.now(),
+  options: Pick<OpenClawStateDatabaseOptions, "env"> = {},
+): void {
+  writeAuthProfileStorePayloadInTransaction(
+    database,
+    authProfileStoreKey(agentDir, options.env),
+    store as unknown as AuthProfilePayloadValue,
+    updatedAt,
+  );
+}
+
+export function hasPersistedAuthProfileSecretsStore(
+  agentDir?: string,
+  options: OpenClawStateDatabaseOptions = {},
+): boolean {
+  return readAuthProfileStorePayloadResultReadOnly(
+    authProfileStoreKey(agentDir, options.env),
+    options,
+  ).exists;
 }

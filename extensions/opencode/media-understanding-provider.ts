@@ -1,9 +1,9 @@
-import type { ProviderStreamOptions } from "@earendil-works/pi-ai";
 import {
   describeImageWithModelPayloadTransform,
   describeImagesWithModelPayloadTransform,
   type MediaUnderstandingProvider,
 } from "openclaw/plugin-sdk/media-understanding";
+import type { ProviderStreamOptions } from "openclaw/plugin-sdk/provider-ai";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 
 export function stripOpencodeDisabledResponsesReasoningPayload(payload: unknown): void {

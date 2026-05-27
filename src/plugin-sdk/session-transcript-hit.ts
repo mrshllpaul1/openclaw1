@@ -1,15 +1,27 @@
-import path from "node:path";
-import { parseUsageCountedSessionIdFromFileName } from "../config/sessions/artifacts.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
 import { uniqueStrings } from "../shared/string-normalization.js";
 
-export { loadCombinedSessionStoreForGateway } from "../config/sessions/combined-store-gateway.js";
+export { loadCombinedSessionEntriesForGateway } from "../config/sessions/combined-session-entries-gateway.js";
 
+export type SessionTranscriptHitIdentity = {
+  stem: string;
+  liveStem?: string;
+  ownerAgentId?: string;
+  archived?: boolean;
+};
+
+const TRANSCRIPT_KEY_PREFIX = "transcript:";
+const USAGE_COUNTED_SESSION_ID_RE = /^(.+)\.jsonl\.(?:reset|deleted)\..+$/;
 const QMD_ARCHIVE_STEM_RE = /^(.+)-jsonl-(reset|deleted)-(.+)$/;
 const QMD_ARCHIVE_TIMESTAMP_RE =
   /^(\d{4}-\d{2}-\d{2})[tT](\d{2}-\d{2}-\d{2})(?:(?:\.|-)(\d{3}))?[zZ]$/;
+
+function parseUsageCountedSessionIdFromFileName(fileName: string): string | null {
+  const match = USAGE_COUNTED_SESSION_ID_RE.exec(fileName);
+  return match?.[1] ?? null;
+}
 
 function restoreQmdNormalizedArchiveTimestamp(timestamp: string): string | null {
   const match = QMD_ARCHIVE_TIMESTAMP_RE.exec(timestamp);
@@ -39,32 +51,46 @@ function normalizeQmdSessionStem(stem: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-export type SessionTranscriptHitIdentity = {
-  stem: string;
-  liveStem?: string;
-  ownerAgentId?: string;
-  archived: boolean;
-};
+function parseSessionsPath(hitPath: string): { base: string; ownerAgentId?: string } | null {
+  if (!hitPath.startsWith(TRANSCRIPT_KEY_PREFIX)) {
+    return null;
+  }
+  const parts = hitPath.slice(TRANSCRIPT_KEY_PREFIX.length).split(":");
+  const agentId = parts.shift()?.trim();
+  const sessionId = parts.join(":").trim();
+  if (!agentId || !sessionId) {
+    return null;
+  }
+  return { base: sessionId, ownerAgentId: normalizeAgentId(agentId) };
+}
 
-function parseSessionsPath(hitPath: string): { base: string; ownerAgentId?: string } {
+function parseQmdSessionsPath(hitPath: string): SessionTranscriptHitIdentity | null {
   const normalized = hitPath.replace(/\\/g, "/");
-  const fromSessionsRoot = normalized.startsWith("sessions/")
-    ? normalized.slice("sessions/".length)
-    : normalized;
-  const parts = fromSessionsRoot.split("/").filter(Boolean);
-  const base = path.posix.basename(fromSessionsRoot);
-  const ownerAgentId =
-    normalized.startsWith("sessions/") && parts.length === 2
-      ? normalizeAgentId(parts[0])
-      : undefined;
-  return { base, ownerAgentId };
+  if (!normalized.startsWith("qmd/") || !normalized.endsWith(".md")) {
+    return null;
+  }
+  const base = normalized.split("/").filter(Boolean).at(-1);
+  const mdStem = base?.slice(0, -".md".length);
+  if (!mdStem) {
+    return null;
+  }
+  const exportedArchiveStem = parseUsageCountedSessionIdFromFileName(mdStem);
+  if (exportedArchiveStem && mdStem !== `${exportedArchiveStem}.jsonl`) {
+    return { stem: exportedArchiveStem, liveStem: mdStem, archived: true };
+  }
+  const restoredArchiveName = restoreQmdNormalizedArchiveName(mdStem);
+  if (restoredArchiveName) {
+    const archivedStem = parseUsageCountedSessionIdFromFileName(restoredArchiveName);
+    if (archivedStem && restoredArchiveName !== `${archivedStem}.jsonl`) {
+      return { stem: archivedStem, liveStem: mdStem, archived: true };
+    }
+  }
+  return { stem: mdStem, archived: false };
 }
 
 /**
- * Derive transcript stem `S` from a memory search hit path for `source === "sessions"`.
- * Builtin index uses `sessions/<basename>.jsonl`; QMD exports use `<stem>.md`.
- * Archived transcripts (`.jsonl.reset.<iso>` / `.jsonl.deleted.<iso>`) resolve
- * to the same stem as the live `.jsonl` they were rotated from.
+ * Derive transcript stem `S` from a memory search hit key for `source === "sessions"`.
+ * Session memory hits use opaque SQLite-backed keys: `transcript:<agent>:<session>`.
  */
 export function extractTranscriptStemFromSessionsMemoryHit(hitPath: string): string | null {
   return extractTranscriptIdentityFromSessionsMemoryHit(hitPath)?.stem ?? null;
@@ -73,66 +99,28 @@ export function extractTranscriptStemFromSessionsMemoryHit(hitPath: string): str
 export function extractTranscriptIdentityFromSessionsMemoryHit(
   hitPath: string,
 ): SessionTranscriptHitIdentity | null {
-  const isQmdPath = hitPath.replace(/\\/g, "/").startsWith("qmd/");
-  const { base, ownerAgentId } = parseSessionsPath(hitPath);
-  const archivedStem = parseUsageCountedSessionIdFromFileName(base);
-  if (archivedStem && base !== `${archivedStem}.jsonl`) {
-    return { stem: archivedStem, ownerAgentId, archived: true };
+  const parsed = parseSessionsPath(hitPath);
+  if (parsed) {
+    return { stem: parsed.base, ownerAgentId: parsed.ownerAgentId };
   }
-  if (base.endsWith(".jsonl")) {
-    const stem = base.slice(0, -".jsonl".length);
-    return stem ? { stem, ownerAgentId, archived: false } : null;
-  }
-  if (base.endsWith(".md")) {
-    const mdStem = base.slice(0, -".md".length);
-    if (!mdStem) {
-      return null;
-    }
-    if (isQmdPath) {
-      const exportedArchiveStem = parseUsageCountedSessionIdFromFileName(mdStem);
-      if (exportedArchiveStem && mdStem !== `${exportedArchiveStem}.jsonl`) {
-        return { stem: exportedArchiveStem, liveStem: mdStem, ownerAgentId, archived: true };
-      }
-      const restoredArchiveName = restoreQmdNormalizedArchiveName(mdStem);
-      if (restoredArchiveName) {
-        const archivedStem = parseUsageCountedSessionIdFromFileName(restoredArchiveName);
-        if (archivedStem && restoredArchiveName !== `${archivedStem}.jsonl`) {
-          return { stem: archivedStem, liveStem: mdStem, ownerAgentId, archived: true };
-        }
-      }
-    }
-    return { stem: mdStem, ownerAgentId, archived: false };
-  }
-  return null;
+  return parseQmdSessionsPath(hitPath);
 }
 
 /**
- * Map transcript stem to canonical session store keys (all agents in the combined store).
+ * Map transcript stem to canonical session row keys across all agents.
  * Session tools visibility and agent-to-agent policy are enforced by the caller (e.g.
  * `createSessionVisibilityGuard`), including cross-agent cases.
  */
 export function resolveTranscriptStemToSessionKeys(params: {
-  store: Record<string, SessionEntry>;
+  entries: Record<string, SessionEntry>;
   stem: string;
   archivedOwnerAgentId?: string;
   allowQmdSlugFallback?: boolean;
 }): string[] {
-  const { store } = params;
   const matches: string[] = [];
-  const stemAsFile = params.stem.endsWith(".jsonl") ? params.stem : `${params.stem}.jsonl`;
-  const parsedStemId = parseUsageCountedSessionIdFromFileName(stemAsFile);
 
-  for (const [sessionKey, entry] of Object.entries(store)) {
-    const sessionFile = normalizeOptionalString(entry.sessionFile);
-    if (sessionFile) {
-      const base = path.basename(sessionFile);
-      const fileStem = base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
-      if (fileStem === params.stem) {
-        matches.push(sessionKey);
-        continue;
-      }
-    }
-    if (entry.sessionId === params.stem || (parsedStemId && entry.sessionId === parsedStemId)) {
+  for (const [sessionKey, entry] of Object.entries(params.entries)) {
+    if (entry.sessionId === params.stem) {
       matches.push(sessionKey);
     }
   }
@@ -142,16 +130,7 @@ export function resolveTranscriptStemToSessionKeys(params: {
   }
   const normalizedStem = normalizeQmdSessionStem(params.stem);
   if (params.allowQmdSlugFallback === true && normalizedStem) {
-    for (const [sessionKey, entry] of Object.entries(store)) {
-      const sessionFile = normalizeOptionalString(entry.sessionFile);
-      if (sessionFile) {
-        const base = path.basename(sessionFile);
-        const fileStem = base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
-        if (normalizeQmdSessionStem(fileStem) === normalizedStem) {
-          matches.push(sessionKey);
-          continue;
-        }
-      }
+    for (const [sessionKey, entry] of Object.entries(params.entries)) {
       const entrySessionId = normalizeOptionalString(entry.sessionId);
       if (entrySessionId && normalizeQmdSessionStem(entrySessionId) === normalizedStem) {
         matches.push(sessionKey);

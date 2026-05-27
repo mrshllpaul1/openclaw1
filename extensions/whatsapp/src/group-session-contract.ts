@@ -18,3 +18,5 @@ export function resolveLegacyGroupSessionKey(ctx: { From?: string }): {
     chatType: "group",
   };
 }
+
+export const resolveGroupSessionKey = resolveLegacyGroupSessionKey;

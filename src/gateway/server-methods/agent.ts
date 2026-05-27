@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import fs from "node:fs";
+import path from "node:path";
 import {
   listAgentIds,
   resolveDefaultAgentId,
@@ -14,9 +15,7 @@ import {
   resolveAgentAvatar,
   resolvePublicAgentAvatarSource,
 } from "../../agents/identity-avatar.js";
-import { AGENT_INTERNAL_EVENT_TYPE_TASK_COMPLETION } from "../../agents/internal-event-contract.js";
 import type { AgentInternalEvent } from "../../agents/internal-events.js";
-import { resolveTrustedGroupId } from "../../agents/pi-tools.policy.js";
 import { resolveProviderIdForAuth } from "../../agents/provider-auth-aliases.js";
 import {
   normalizeAgentRunTimeoutPhase,
@@ -39,19 +38,20 @@ import {
 import { agentCommandFromIngress } from "../../commands/agent.js";
 import {
   evaluateSessionFreshness,
+  getSessionEntry,
   mergeSessionEntry,
   resolveChannelResetConfig,
   resolveAgentIdFromSessionKey,
   resolveExplicitAgentSessionKey,
   resolveAgentMainSessionKey,
-  resolveSessionFilePath,
-  resolveSessionFilePathOptions,
   resolveSessionLifecycleTimestamps,
   resolveSessionResetPolicy,
   resolveSessionResetType,
   type SessionEntry,
-  updateSessionStore,
+  upsertSessionEntry,
 } from "../../config/sessions.js";
+import { readSqliteSessionRoutingInfo } from "../../config/sessions/session-entries.sqlite.js";
+import { hasSqliteSessionTranscriptEvents } from "../../config/sessions/transcript-store.sqlite.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { registerAgentRunContext } from "../../infra/agent-events.js";
 import { formatUncaughtError, readErrorName } from "../../infra/errors.js";
@@ -83,10 +83,6 @@ import {
 } from "../../sessions/input-provenance.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
 import {
-  parseRawSessionConversationRef,
-  parseThreadSessionSuffix,
-} from "../../sessions/session-key-utils.js";
-import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
 } from "../../shared/string-coerce.js";
@@ -106,8 +102,8 @@ import {
   normalizeMessageChannel,
 } from "../../utils/message-channel.js";
 import { resolveAssistantIdentity } from "../assistant-identity.js";
+import type { ChatAbortControllerEntry } from "../chat-abort.js";
 import {
-  type ChatAbortControllerEntry,
   registerChatAbortController,
   resolveAgentRunExpiresAtMs,
   updateChatRunProvider,
@@ -142,7 +138,7 @@ import {
   canonicalizeSpawnedByForAgent,
   loadGatewaySessionRow,
   loadSessionEntry,
-  migrateAndPruneGatewaySessionStoreKey,
+  parseGroupKey,
   resolveGatewayModelSupportsImages,
   resolveSessionModelRef,
 } from "../session-utils.js";
@@ -168,11 +164,8 @@ type AgentSendSessionLifecycleTransition = {
   cfg: OpenClawConfig;
   sessionKey: string;
   sessionId: string;
-  storePath: string;
-  sessionFile?: string;
   agentId?: string;
   previousSessionId?: string;
-  previousSessionFile?: string;
   previousEndReason?: PluginHookSessionEndReason;
 };
 
@@ -189,6 +182,17 @@ function formatAttachmentFailureForLog(err: unknown): string {
   return `${primary}\nCaused by: ${causeText}`;
 }
 
+function shouldSuppressPromptPersistenceForAgentRun(params: {
+  inputProvenance?: InputProvenance;
+  internalEvents?: AgentInternalEvent[];
+}): boolean {
+  return (
+    params.inputProvenance?.kind === "inter_session" &&
+    params.inputProvenance.sourceTool === "subagent_announce" &&
+    params.internalEvents?.some((event) => event.type === "task_completion") === true
+  );
+}
+
 function logAttachmentFailure(
   logGateway: Pick<GatewayRequestContext["logGateway"], "error">,
   label: string,
@@ -200,7 +204,7 @@ function logAttachmentFailure(
   });
 }
 
-function clientHasAdminScope(client: GatewayRequestHandlerOptions["client"]): boolean {
+function resolveSenderIsOwnerFromClient(client: GatewayRequestHandlerOptions["client"]): boolean {
   const scopes = Array.isArray(client?.connect?.scopes) ? client.connect.scopes : [];
   return scopes.includes(ADMIN_SCOPE);
 }
@@ -208,11 +212,11 @@ function clientHasAdminScope(client: GatewayRequestHandlerOptions["client"]): bo
 function resolveAllowModelOverrideFromClient(
   client: GatewayRequestHandlerOptions["client"],
 ): boolean {
-  return clientHasAdminScope(client) || client?.internal?.allowModelOverride === true;
+  return resolveSenderIsOwnerFromClient(client) || client?.internal?.allowModelOverride === true;
 }
 
 function resolveCanResetSessionFromClient(client: GatewayRequestHandlerOptions["client"]): boolean {
-  return clientHasAdminScope(client);
+  return resolveSenderIsOwnerFromClient(client);
 }
 
 function resolveCanUseInternalRuntimeHandoff(
@@ -232,8 +236,6 @@ function emitAgentSendSessionLifecycleTransition(
       cfg: transition.cfg,
       sessionKey: transition.sessionKey,
       sessionId: transition.previousSessionId,
-      storePath: transition.storePath,
-      sessionFile: transition.previousSessionFile,
       agentId: transition.agentId,
       reason: transition.previousEndReason ?? "unknown",
       nextSessionId: transition.sessionId,
@@ -245,8 +247,6 @@ function emitAgentSendSessionLifecycleTransition(
     sessionKey: transition.sessionKey,
     sessionId: transition.sessionId,
     resumedFrom: transition.previousSessionId,
-    storePath: transition.storePath,
-    sessionFile: transition.sessionFile,
     agentId: transition.agentId,
   });
 }
@@ -337,29 +337,37 @@ function normalizeTrustedGroupMetadata(value?: {
   };
 }
 
-function resolveSessionKeyGroupId(sessionKey: string): string | undefined {
-  const { baseSessionKey } = parseThreadSessionSuffix(sessionKey);
-  const conversation = parseRawSessionConversationRef(baseSessionKey ?? sessionKey);
-  if (!conversation || (conversation.kind !== "group" && conversation.kind !== "channel")) {
-    return undefined;
-  }
-  return conversation.rawId;
+function groupIdsEqual(left?: string, right?: string): boolean {
+  return Boolean(left && right && left.toLowerCase() === right.toLowerCase());
 }
 
 function resolveTrustedGroupMetadata(params: {
-  sessionKey: string;
-  spawnedBy?: string;
+  typedGroupId?: string;
   stored: TrustedGroupMetadata;
   inherited?: TrustedGroupMetadata;
 }): TrustedGroupMetadata {
+  const inheritedMatchesTyped =
+    params.inherited?.groupId &&
+    (!params.typedGroupId || groupIdsEqual(params.inherited.groupId, params.typedGroupId));
+  const trustedGroupId = params.typedGroupId ?? params.inherited?.groupId;
+  const storedMatchesTrusted =
+    params.stored.groupId && trustedGroupId && groupIdsEqual(params.stored.groupId, trustedGroupId);
+  const groupId = storedMatchesTrusted
+    ? params.stored.groupId
+    : inheritedMatchesTyped
+      ? params.inherited?.groupId
+      : trustedGroupId;
+  if (!groupId) {
+    return {};
+  }
   return {
-    groupId:
-      params.stored.groupId ??
-      params.inherited?.groupId ??
-      resolveSessionKeyGroupId(params.sessionKey) ??
-      (params.spawnedBy ? resolveSessionKeyGroupId(params.spawnedBy) : undefined),
-    groupChannel: params.stored.groupChannel ?? params.inherited?.groupChannel,
-    groupSpace: params.stored.groupSpace ?? params.inherited?.groupSpace,
+    groupId,
+    groupChannel:
+      (storedMatchesTrusted ? params.stored.groupChannel : undefined) ??
+      (inheritedMatchesTyped ? params.inherited?.groupChannel : undefined),
+    groupSpace:
+      (storedMatchesTrusted ? params.stored.groupSpace : undefined) ??
+      (inheritedMatchesTyped ? params.inherited?.groupSpace : undefined),
   };
 }
 
@@ -371,7 +379,7 @@ function requestGroupMatchesTrusted(params: {
   if (!requestGroupId) {
     return true;
   }
-  return Boolean(params.trustedGroupId && requestGroupId === params.trustedGroupId);
+  return groupIdsEqual(requestGroupId, params.trustedGroupId);
 }
 
 function emitSessionsChanged(
@@ -401,7 +409,6 @@ function emitSessionsChanged(
             groupChannel: sessionRow.groupChannel,
             space: sessionRow.space,
             chatType: sessionRow.chatType,
-            origin: sessionRow.origin,
             spawnedBy: sessionRow.spawnedBy,
             spawnedWorkspaceDir: sessionRow.spawnedWorkspaceDir,
             forkedFromParent: sessionRow.forkedFromParent,
@@ -413,6 +420,10 @@ function emitSessionsChanged(
             deliveryContext: sessionRow.deliveryContext,
             parentSessionKey: sessionRow.parentSessionKey,
             childSessions: sessionRow.childSessions,
+            lastChannel: sessionRow.lastChannel,
+            lastTo: sessionRow.lastTo,
+            lastAccountId: sessionRow.lastAccountId,
+            lastThreadId: sessionRow.lastThreadId,
             thinkingLevel: sessionRow.thinkingLevel,
             fastMode: sessionRow.fastMode,
             verboseLevel: sessionRow.verboseLevel,
@@ -424,10 +435,6 @@ function emitSessionsChanged(
             abortedLastRun: sessionRow.abortedLastRun,
             inputTokens: sessionRow.inputTokens,
             outputTokens: sessionRow.outputTokens,
-            lastChannel: sessionRow.lastChannel,
-            lastTo: sessionRow.lastTo,
-            lastAccountId: sessionRow.lastAccountId,
-            lastThreadId: sessionRow.lastThreadId,
             totalTokens: sessionRow.totalTokens,
             totalTokensFresh: sessionRow.totalTokensFresh,
             contextTokens: sessionRow.contextTokens,
@@ -503,68 +510,6 @@ function readGatewayDedupeEntry(params: {
   return undefined;
 }
 
-function isAcceptedAgentDedupePayload(payload: unknown): payload is {
-  acceptedAt?: unknown;
-  dedupeKeys?: unknown;
-  expiresAtMs?: unknown;
-  ownerConnId?: unknown;
-  ownerDeviceId?: unknown;
-  runId?: unknown;
-  sessionKey?: unknown;
-  status: "accepted";
-} {
-  return (
-    typeof payload === "object" &&
-    payload !== null &&
-    (payload as { status?: unknown }).status === "accepted"
-  );
-}
-
-function isPreRegistrationAbortedAgentDedupePayload(payload: unknown): payload is {
-  runId?: unknown;
-  sessionKey?: unknown;
-  status: "timeout";
-  stopReason?: unknown;
-} {
-  const stopReason = (payload as { stopReason?: unknown } | null)?.stopReason;
-  return (
-    typeof payload === "object" &&
-    payload !== null &&
-    (payload as { status?: unknown }).status === "timeout" &&
-    (stopReason === "rpc" || stopReason === "stop")
-  );
-}
-
-function isPreRegistrationAbortedAgentDedupeEntryForSession(params: {
-  entry: ReturnType<typeof readGatewayDedupeEntry> | undefined;
-  runId: string;
-  sessionKey?: string;
-  alternateSessionKeys?: Array<string | undefined>;
-}): boolean {
-  if (!params.entry?.ok || !isPreRegistrationAbortedAgentDedupePayload(params.entry.payload)) {
-    return false;
-  }
-  const payload = params.entry.payload;
-  const payloadRunId = typeof payload.runId === "string" ? payload.runId.trim() : "";
-  if (payloadRunId && payloadRunId !== params.runId) {
-    return false;
-  }
-  const payloadSessionKey =
-    typeof payload.sessionKey === "string" && payload.sessionKey.trim()
-      ? payload.sessionKey.trim()
-      : undefined;
-  const expectedSessionKeys = new Set(
-    [params.sessionKey, ...(params.alternateSessionKeys ?? [])].filter((value): value is string =>
-      Boolean(value?.trim()),
-    ),
-  );
-  return (
-    !payloadSessionKey ||
-    expectedSessionKeys.size === 0 ||
-    expectedSessionKeys.has(payloadSessionKey)
-  );
-}
-
 function setGatewayDedupeEntries(params: {
   dedupe: GatewayRequestContext["dedupe"];
   keys: readonly string[];
@@ -638,7 +583,6 @@ function resolveGatewayAgentAbortStopReason(signal: AbortSignal): "rpc" | "timeo
 function resolveAbortedAgentStopReason(entry?: ChatAbortControllerEntry): string {
   return entry?.abortStopReason?.trim() || "rpc";
 }
-
 function deleteGatewayDedupeEntries(params: {
   dedupe: GatewayRequestContext["dedupe"];
   keys: readonly string[];
@@ -651,6 +595,7 @@ function deleteGatewayDedupeEntries(params: {
 function dispatchAgentRunFromGateway(params: {
   ingressOpts: Parameters<typeof agentCommandFromIngress>[0];
   runId: string;
+  idempotencyKey: string;
   dedupeKeys: readonly string[];
   /**
    * Controller whose signal is wired into `ingressOpts.abortSignal`. Used on
@@ -690,7 +635,6 @@ function dispatchAgentRunFromGateway(params: {
   void agentCommandFromIngress(params.ingressOpts, defaultRuntime, params.context.deps)
     .then((result) => {
       const aborted = result?.meta?.aborted === true;
-      const timeoutAttribution = readAgentRunTimeoutAttribution(result?.meta);
       if (shouldTrackTask) {
         tryFinalizeTrackedAgentTask({
           runId: params.runId,
@@ -703,12 +647,6 @@ function dispatchAgentRunFromGateway(params: {
         status: aborted ? ("timeout" as const) : ("ok" as const),
         summary: aborted ? "aborted" : "completed",
         ...(aborted ? { stopReason: result?.meta?.stopReason ?? "rpc" } : {}),
-        ...(aborted && timeoutAttribution.timeoutPhase
-          ? { timeoutPhase: timeoutAttribution.timeoutPhase }
-          : {}),
-        ...(aborted && timeoutAttribution.providerStarted !== undefined
-          ? { providerStarted: timeoutAttribution.providerStarted }
-          : {}),
         result,
       };
       setGatewayDedupeEntries({
@@ -766,28 +704,87 @@ function dispatchAgentRunFromGateway(params: {
     });
 }
 
-function shouldSuppressAgentPromptPersistence(params: {
-  inputProvenance?: InputProvenance;
-  internalEvents?: AgentInternalEvent[];
-}): boolean {
-  if (
-    params.inputProvenance?.kind !== "inter_session" ||
-    params.inputProvenance.sourceTool !== "subagent_announce"
-  ) {
-    return false;
-  }
-  return (
-    params.internalEvents?.some(
-      (event) =>
-        event.type === AGENT_INTERNAL_EVENT_TYPE_TASK_COMPLETION && event.source === "subagent",
-    ) === true
-  );
-}
-
 function yieldAfterAgentAcceptedAck(): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, 10);
   });
+}
+
+function legacySessionTranscriptExists(params: {
+  entry: SessionEntry;
+  sessionsDir?: string;
+}): boolean {
+  const sessionId = params.entry.sessionId?.trim();
+  if (!sessionId) {
+    return false;
+  }
+  const sessionFile = normalizeOptionalString(params.entry.sessionFile);
+  const candidates = [
+    sessionFile && path.isAbsolute(sessionFile) ? sessionFile : undefined,
+    sessionFile && params.sessionsDir && !path.isAbsolute(sessionFile)
+      ? path.resolve(params.sessionsDir, sessionFile)
+      : undefined,
+    params.sessionsDir ? path.join(params.sessionsDir, `${sessionId}.jsonl`) : undefined,
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return candidates.some((candidate) => {
+    try {
+      return fs.statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function resolveLegacySessionsDirFromDatabasePath(databasePath?: string): string | undefined {
+  const sqlitePath = normalizeOptionalString(databasePath);
+  if (!sqlitePath) {
+    return undefined;
+  }
+  const agentDir = path.dirname(path.dirname(sqlitePath));
+  if (!agentDir || path.basename(path.dirname(sqlitePath)) !== "agent") {
+    return undefined;
+  }
+  return path.join(agentDir, "sessions");
+}
+
+function failedSessionTranscriptExists(params: {
+  entry: SessionEntry;
+  agentId: string;
+  databasePath?: string;
+}): boolean {
+  const sessionId = params.entry.sessionId?.trim();
+  if (!sessionId) {
+    return false;
+  }
+  if (
+    hasSqliteSessionTranscriptEvents({
+      agentId: params.agentId,
+      path: params.databasePath,
+      sessionId,
+    })
+  ) {
+    return true;
+  }
+  return legacySessionTranscriptExists({
+    entry: params.entry,
+    sessionsDir: resolveLegacySessionsDirFromDatabasePath(params.databasePath),
+  });
+}
+
+function resetSessionRunStateForFreshSession(
+  entry: SessionEntry | undefined,
+): SessionEntry | undefined {
+  if (!entry) {
+    return undefined;
+  }
+  const next = { ...entry };
+  delete next.status;
+  delete next.startedAt;
+  delete next.endedAt;
+  delete next.runtimeMs;
+  delete next.abortedLastRun;
+  delete next.sessionFile;
+  return next;
 }
 
 export const agentHandlers: GatewayRequestHandlers = {
@@ -848,9 +845,15 @@ export const agentHandlers: GatewayRequestHandlers = {
       cleanupBundleMcpOnRunEnd?: boolean;
       label?: string;
       inputProvenance?: InputProvenance;
+      initialVfsEntries?: Array<{
+        path: string;
+        contentBase64: string;
+        metadata?: Record<string, unknown>;
+      }>;
       workspaceDir?: string;
       voiceWakeTrigger?: string;
     };
+    const senderIsOwner = resolveSenderIsOwnerFromClient(client);
     const allowModelOverride = resolveAllowModelOverrideFromClient(client);
     const canResetSession = resolveCanResetSessionFromClient(client);
     const canUseInternalRuntimeHandoff = resolveCanUseInternalRuntimeHandoff(client);
@@ -924,67 +927,35 @@ export const agentHandlers: GatewayRequestHandlers = {
       keys: agentDedupeKeys,
     });
     if (cached) {
-      if (cached.ok && isAcceptedAgentDedupePayload(cached.payload)) {
-        const cachedRunId =
-          typeof cached.payload.runId === "string" && cached.payload.runId.trim()
-            ? cached.payload.runId.trim()
-            : runId;
-        const cachedSessionKey =
-          typeof cached.payload.sessionKey === "string" && cached.payload.sessionKey.trim()
-            ? cached.payload.sessionKey.trim()
-            : undefined;
-        respond(
-          true,
-          {
-            runId: cachedRunId,
-            status: "in_flight" as const,
-            ...(cachedSessionKey ? { sessionKey: cachedSessionKey } : {}),
-          },
-          undefined,
-          {
-            cached: true,
-            runId: cachedRunId,
-          },
-        );
-        return;
-      }
       respond(cached.ok, cached.payload, cached.error, {
         cached: true,
       });
       return;
     }
+    const activeRun = context.chatAbortControllers.get(idem);
+    if (activeRun) {
+      respond(true, { runId: idem, status: "in_flight" }, undefined, {
+        cached: true,
+        runId: idem,
+      });
+      return;
+    }
     let agentDedupeReserved = false;
     let agentRunAccepted = false;
-    const ownerConnId = typeof client?.connId === "string" ? client.connId : undefined;
-    const ownerDeviceId =
-      typeof client?.connect?.device?.id === "string" ? client.connect.device.id : undefined;
-    const reservePreAcceptedAgentDedupe = (sessionKey?: string) => {
-      if (agentDedupeReserved || !sessionKey) {
+    const reserveExecApprovalFollowupDedupe = () => {
+      if (agentDedupeReserved || !execApprovalFollowupApprovalId) {
         return;
       }
-      const acceptedAt = Date.now();
-      const pendingTimeoutMs = resolveAgentTimeoutMs({
-        cfg,
-        overrideSeconds: typeof request.timeout === "number" ? request.timeout : undefined,
-      });
       setGatewayDedupeEntries({
         dedupe: context.dedupe,
         keys: agentDedupeKeys,
         entry: {
-          ts: acceptedAt,
+          ts: Date.now(),
           ok: true,
           payload: {
             runId,
             status: "accepted" as const,
-            sessionKey,
-            acceptedAt,
-            dedupeKeys: agentDedupeKeys,
-            expiresAtMs: resolveAgentRunExpiresAtMs({
-              now: acceptedAt,
-              timeoutMs: pendingTimeoutMs,
-            }),
-            ownerConnId,
-            ownerDeviceId,
+            acceptedAt: Date.now(),
           },
         },
       });
@@ -992,18 +963,6 @@ export const agentHandlers: GatewayRequestHandlers = {
     };
     const clearUnacceptedExecApprovalFollowupDedupe = () => {
       if (!agentDedupeReserved || agentRunAccepted) {
-        return;
-      }
-      const reservedEntry = readGatewayDedupeEntry({
-        dedupe: context.dedupe,
-        keys: agentDedupeKeys,
-      });
-      if (
-        isPreRegistrationAbortedAgentDedupeEntryForSession({
-          entry: reservedEntry,
-          runId,
-        })
-      ) {
         return;
       }
       deleteGatewayDedupeEntries({
@@ -1015,6 +974,94 @@ export const agentHandlers: GatewayRequestHandlers = {
     const normalizedAttachments = normalizeRpcAttachmentsToChatAttachments(request.attachments);
     const requestedBestEffortDeliver =
       typeof request.bestEffortDeliver === "boolean" ? request.bestEffortDeliver : undefined;
+
+    let message = (request.message ?? "").trim();
+    if (!isRawModelRun) {
+      message = annotateInterSessionPromptText(message, inputProvenance);
+    }
+    let images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+    let imageOrder: PromptImageOrderEntry[] = [];
+    if (normalizedAttachments.length > 0) {
+      const requestedSessionKeyRaw =
+        typeof request.sessionKey === "string" && request.sessionKey.trim()
+          ? request.sessionKey.trim()
+          : undefined;
+
+      let baseProvider: string | undefined;
+      let baseModel: string | undefined;
+      if (requestedSessionKeyRaw) {
+        const {
+          cfg: sessCfg,
+          entry: sessEntry,
+          agentId: sessionAgentId,
+        } = loadSessionEntry(requestedSessionKeyRaw);
+        const modelRef = resolveSessionModelRef(sessCfg, sessEntry, sessionAgentId);
+        baseProvider = modelRef.provider;
+        baseModel = modelRef.model;
+      }
+      const effectiveProvider = providerOverride || baseProvider;
+      const effectiveModel = modelOverride || baseModel;
+      const supportsInlineImages = await resolveGatewayModelSupportsImages({
+        loadGatewayModelCatalog: context.loadGatewayModelCatalog,
+        provider: effectiveProvider,
+        model: effectiveModel,
+      });
+
+      try {
+        const parsed = await parseMessageWithAttachments(message, normalizedAttachments, {
+          maxBytes: resolveChatAttachmentMaxBytes(cfg),
+          log: context.logGateway,
+          supportsInlineImages,
+          // agent.run does not yet wire a ctx.MediaPaths stage path, so reject
+          // non-image attachments explicitly (UnsupportedAttachmentError)
+          // instead of saving them where the agent cannot reach them.
+          acceptNonImage: false,
+        });
+        message = parsed.message.trim();
+        images = parsed.images;
+        imageOrder = parsed.imageOrder;
+        // offloadedRefs are appended as text markers to `message`; the agent
+        // runner will resolve them via detectAndLoadPromptImages.
+      } catch (err) {
+        // MediaOffloadError indicates a server-side storage fault (ENOSPC, EPERM,
+        // etc.). Map it to UNAVAILABLE so clients can retry without treating it as
+        // a bad request. All other errors are input-validation failures → 4xx.
+        logAttachmentFailure(context.logGateway, "agent attachment parse failed", err);
+        const isServerFault = err instanceof MediaOffloadError;
+        respond(
+          false,
+          undefined,
+          errorShape(
+            isServerFault ? ErrorCodes.UNAVAILABLE : ErrorCodes.INVALID_REQUEST,
+            String(err),
+          ),
+        );
+        return;
+      }
+    }
+
+    // Accept internal non-delivery sources (heartbeat, cron, webhook) as valid
+    // channel hints so subagent spawns from those parent runs are not rejected.
+    const isKnownGatewayChannel = (value: string): boolean =>
+      isGatewayMessageChannel(value) || isInternalNonDeliveryChannel(value);
+    const channelHints = [request.channel, request.replyChannel]
+      .filter((value): value is string => typeof value === "string")
+      .map((value) => value.trim())
+      .filter(Boolean);
+    for (const rawChannel of channelHints) {
+      const normalized = normalizeMessageChannel(rawChannel);
+      if (normalized && normalized !== "last" && !isKnownGatewayChannel(normalized)) {
+        respond(
+          false,
+          undefined,
+          errorShape(
+            ErrorCodes.INVALID_REQUEST,
+            `invalid agent params: unknown channel: ${normalized}`,
+          ),
+        );
+        return;
+      }
+    }
 
     const knownAgents = listAgentIds(cfg);
     const agentIdRaw = normalizeOptionalString(request.agentId) ?? "";
@@ -1069,11 +1116,9 @@ export const agentHandlers: GatewayRequestHandlers = {
         return;
       }
     }
-    // Reserve the run before awaited attachment/session/delivery work so duplicate calls dedupe and
-    // pre-registration chat.abort can be made durable by idempotency key.
-    const preAcceptedReservedSessionKey = requestedSessionKey;
-    reservePreAcceptedAgentDedupe(preAcceptedReservedSessionKey);
-
+    // Exec approval followups can retry with a fresh nonce for the same approval id.
+    // Reserve the stable alias before awaited session/delivery work so overlaps dedupe.
+    reserveExecApprovalFollowupDedupe();
     try {
       let message = (request.message ?? "").trim();
       if (!isRawModelRun) {
@@ -1317,22 +1362,31 @@ export const agentHandlers: GatewayRequestHandlers = {
       }
 
       if (requestedSessionKey) {
-        const { cfg, storePath, entry, canonicalKey } = loadSessionEntry(requestedSessionKey);
+        const loadedSession = loadSessionEntry(requestedSessionKey);
+        const { cfg, entry, canonicalKey, agentId: sessionAgentId, databasePath } = loadedSession;
         cfgForAgent = cfg;
         const now = Date.now();
+        const routingInfo = readSqliteSessionRoutingInfo({
+          agentId: sessionAgentId,
+          sessionKey: canonicalKey,
+        });
         const resetPolicy = resolveSessionResetPolicy({
           sessionCfg: cfg.session,
-          resetType: resolveSessionResetType({ sessionKey: canonicalKey }),
+          resetType: resolveSessionResetType({
+            sessionKey: canonicalKey,
+            sessionScope: routingInfo?.sessionScope,
+            chatType: routingInfo?.chatType,
+          }),
           resetOverride: resolveChannelResetConfig({
             sessionCfg: cfg.session,
-            channel: entry?.lastChannel ?? entry?.channel ?? request.channel,
+            channel: routingInfo?.channel ?? entry?.channel ?? request.channel,
           }),
         });
         const lifecycleTimestamps = entry
           ? resolveSessionLifecycleTimestamps({
               entry,
-              storePath,
               agentId: resolveAgentIdFromSessionKey(canonicalKey),
+              databasePath,
             })
           : undefined;
         const freshness = entry
@@ -1343,24 +1397,17 @@ export const agentHandlers: GatewayRequestHandlers = {
               policy: resetPolicy,
             })
           : undefined;
-        let failedSessionTranscriptMissing = false;
-        if (entry?.status === "failed" && entry.sessionId?.trim()) {
-          try {
-            const sessionPathOpts = resolveSessionFilePathOptions({
-              storePath,
-              agentId: resolveAgentIdFromSessionKey(canonicalKey),
-            });
-            failedSessionTranscriptMissing = !existsSync(
-              resolveSessionFilePath(entry.sessionId, entry, sessionPathOpts),
-            );
-          } catch {
-            failedSessionTranscriptMissing = true;
-          }
-        }
+        const failedSessionMissingTranscript =
+          entry?.status === "failed" &&
+          !failedSessionTranscriptExists({
+            entry,
+            agentId: sessionAgentId,
+            databasePath,
+          });
         const canReuseSession =
           Boolean(entry?.sessionId) &&
           (freshness?.fresh ?? false) &&
-          !failedSessionTranscriptMissing;
+          !failedSessionMissingTranscript;
         const usableRequestedSessionId =
           requestedSessionId && (!entry?.sessionId || canReuseSession)
             ? requestedSessionId
@@ -1372,12 +1419,17 @@ export const agentHandlers: GatewayRequestHandlers = {
           !entry ||
           (!canReuseSession && !usableRequestedSessionId) ||
           Boolean(usableRequestedSessionId && entry?.sessionId !== usableRequestedSessionId);
-        const rotatedSessionId = Boolean(entry?.sessionId && entry.sessionId !== sessionId);
         const touchInteraction =
           request.bootstrapContextRunKind !== "cron" &&
           request.bootstrapContextRunKind !== "heartbeat" &&
           !request.internalEvents?.length;
+        const labelValue = normalizeOptionalString(request.label) || entry?.label;
+        const pluginOwnerId =
+          entry === undefined
+            ? normalizeOptionalString(client?.internal?.pluginRuntimeOwnerId)
+            : normalizeOptionalString(entry.pluginOwnerId);
         const sessionAgent = resolveAgentIdFromSessionKey(canonicalKey);
+        const rotatedSessionId = Boolean(entry?.sessionId && entry.sessionId !== sessionId);
         type AgentSessionPatchBuild = {
           patch: Partial<SessionEntry>;
           spawnedBy: string | undefined;
@@ -1386,14 +1438,18 @@ export const agentHandlers: GatewayRequestHandlers = {
           groupSpace: string | undefined;
           freshSessionRotatedSinceLoad: boolean;
         };
-        const requestDeliveryHint = normalizeDeliveryContext({
-          channel: request.channel?.trim(),
-          to: request.to?.trim(),
-          accountId: request.accountId?.trim(),
-          // Pass threadId directly — normalizeDeliveryContext handles both
-          // string and numeric threadIds (e.g., Matrix uses integers).
-          threadId: request.threadId,
-        });
+        const requestHasDeliveryTarget =
+          Boolean(request.to?.trim()) || request.threadId !== undefined;
+        const requestDeliveryHint = requestHasDeliveryTarget
+          ? normalizeDeliveryContext({
+              channel: request.channel?.trim(),
+              to: request.to?.trim(),
+              accountId: request.accountId?.trim(),
+              // Pass threadId directly: normalizeDeliveryContext handles both
+              // string and numeric threadIds (e.g., Matrix uses integers).
+              threadId: request.threadId,
+            })
+          : undefined;
         const buildSessionPatch = (
           freshEntry: SessionEntry | undefined,
         ): AgentSessionPatchBuild => {
@@ -1410,52 +1466,55 @@ export const agentHandlers: GatewayRequestHandlers = {
           ) {
             try {
               const parentEntry = loadSessionEntry(freshSpawnedBy)?.entry;
-              inheritedGroup = normalizeTrustedGroupMetadata({
+              const parentGroupKey = parseGroupKey(freshSpawnedBy);
+              const parentGroup = normalizeTrustedGroupMetadata({
                 groupId: parentEntry?.groupId,
                 groupChannel: parentEntry?.groupChannel,
                 groupSpace: parentEntry?.space,
+              });
+              inheritedGroup = normalizeTrustedGroupMetadata({
+                groupId: parentGroup.groupId ?? parentGroupKey?.id,
+                groupChannel: parentGroup.groupChannel,
+                groupSpace: parentGroup.groupSpace,
               });
             } catch {
               inheritedGroup = undefined;
             }
           }
           const trustedGroup = resolveTrustedGroupMetadata({
-            sessionKey: canonicalKey,
-            spawnedBy: freshSpawnedBy,
             stored: storedGroup,
             inherited: inheritedGroup,
+            typedGroupId:
+              routingInfo?.chatType === "group" || routingInfo?.chatType === "channel"
+                ? routingInfo.conversationPeerId
+                : parseGroupKey(canonicalKey)?.id,
           });
-          const validatedGroup = trustedGroup.groupId
-            ? resolveTrustedGroupId({
-                groupId: trustedGroup.groupId,
-                sessionKey: canonicalKey,
-                spawnedBy: freshSpawnedBy,
-              })
-            : undefined;
+          const trustRequestSelectors =
+            Boolean(trustedGroup.groupId) &&
+            requestGroupMatchesTrusted({
+              requestGroupId: normalizedSpawned.groupId,
+              trustedGroupId: trustedGroup.groupId,
+            });
           const nextGroup =
-            validatedGroup?.dropped === true
+            !trustedGroup.groupId || !trustRequestSelectors
               ? {
                   groupId: undefined,
                   groupChannel: undefined,
                   groupSpace: undefined,
                 }
-              : (() => {
-                  const trustRequestSelectors =
-                    Boolean(trustedGroup.groupId) &&
-                    requestGroupMatchesTrusted({
-                      requestGroupId: normalizedSpawned.groupId,
-                      trustedGroupId: trustedGroup.groupId,
-                    });
-                  return {
-                    groupId: trustedGroup.groupId,
-                    groupChannel:
-                      trustedGroup.groupChannel ??
-                      (trustRequestSelectors ? normalizedSpawned.groupChannel : undefined),
-                    groupSpace:
-                      trustedGroup.groupSpace ??
-                      (trustRequestSelectors ? normalizedSpawned.groupSpace : undefined),
-                  };
-                })();
+              : {
+                  groupId:
+                    storedGroup.groupId ??
+                    inheritedGroup?.groupId ??
+                    normalizedSpawned.groupId ??
+                    trustedGroup.groupId,
+                  groupChannel:
+                    trustedGroup.groupChannel ??
+                    (trustRequestSelectors ? normalizedSpawned.groupChannel : undefined),
+                  groupSpace:
+                    trustedGroup.groupSpace ??
+                    (trustRequestSelectors ? normalizedSpawned.groupSpace : undefined),
+                };
 
           const deliveryFields = normalizeSessionDeliveryFields(freshEntry);
           // When the session has no delivery context yet (e.g. a freshly-spawned
@@ -1468,12 +1527,15 @@ export const agentHandlers: GatewayRequestHandlers = {
             route: deliveryFields.route,
             deliveryContext: effectiveDelivery,
           });
-          const labelValue = normalizeOptionalString(request.label) || freshEntry?.label;
-          const channelValue = freshEntry?.channel ?? request.channel?.trim();
-          const pluginOwnerId =
+          const freshLabelValue = normalizeOptionalString(request.label) || freshEntry?.label;
+          const channelValue =
+            effectiveDeliveryFields.deliveryContext?.channel ??
+            freshEntry?.channel ??
+            request.channel?.trim();
+          const freshPluginOwnerId =
             freshEntry === undefined
               ? normalizeOptionalString(client?.internal?.pluginRuntimeOwnerId)
-              : undefined;
+              : normalizeOptionalString(freshEntry.pluginOwnerId);
           const freshSessionRotatedSinceLoad = Boolean(
             entry?.sessionId && freshEntry?.sessionId && freshEntry.sessionId !== entry.sessionId,
           );
@@ -1498,13 +1560,13 @@ export const agentHandlers: GatewayRequestHandlers = {
             ...(effectiveDeliveryFields.lastThreadId != null
               ? { lastThreadId: effectiveDeliveryFields.lastThreadId }
               : {}),
-            ...(labelValue ? { label: labelValue } : {}),
+            ...(freshLabelValue ? { label: freshLabelValue } : {}),
             ...(freshSpawnedBy ? { spawnedBy: freshSpawnedBy } : {}),
             ...(channelValue ? { channel: channelValue } : {}),
             groupId: nextGroup.groupId,
             groupChannel: nextGroup.groupChannel,
             space: nextGroup.groupSpace,
-            ...(pluginOwnerId ? { pluginOwnerId } : {}),
+            ...(freshPluginOwnerId ? { pluginOwnerId: freshPluginOwnerId } : {}),
             ...(shouldClearRotatedState
               ? {
                   status: undefined,
@@ -1532,66 +1594,37 @@ export const agentHandlers: GatewayRequestHandlers = {
         resolvedSessionKey = canonicalSessionKey;
         const agentId = resolveAgentIdFromSessionKey(canonicalSessionKey);
         const mainSessionKey = resolveAgentMainSessionKey({ cfg, agentId });
-        // Legacy stores may lack sessionStartedAt entirely. Pre-compute a
-        // JSONL-transcript-derived candidate outside the store lock; the
-        // updater below only writes it when the freshly-loaded store still
-        // lacks the field, so a concurrent writer that sets it cannot be
-        // clobbered (the #5369 stale-writeback class).
         const recoveredSessionStartedAt: number | undefined =
           !isNewSession && entry !== undefined && entry.sessionStartedAt === undefined
             ? resolveSessionLifecycleTimestamps({
                 entry,
-                storePath,
                 agentId,
+                databasePath,
               }).sessionStartedAt
             : undefined;
-        if (storePath && !suppressVisibleSessionEffects) {
-          const requestedStoreKey = requestedSessionKey;
-          let deniedBySendPolicy = false;
-          const persisted = await updateSessionStore(storePath, (store) => {
-            const { primaryKey } = migrateAndPruneGatewaySessionStoreKey({
-              cfg,
-              key: requestedStoreKey,
-              store,
-            });
-            const freshEntry = store[primaryKey];
-            patchBuild = buildSessionPatch(freshEntry);
-            const effectivePatch =
-              recoveredSessionStartedAt !== undefined &&
-              freshEntry?.sessionStartedAt === undefined &&
-              freshEntry?.sessionId === entry?.sessionId
-                ? { ...patchBuild.patch, sessionStartedAt: recoveredSessionStartedAt }
-                : patchBuild.patch;
-            const merged = mergeSessionEntry(freshEntry, effectivePatch);
-            const sendPolicy =
-              request.deliver === true
-                ? resolveSendPolicy({
-                    cfg,
-                    entry: merged,
-                    sessionKey: canonicalKey,
-                    channel: merged?.channel,
-                    chatType: merged?.chatType,
-                  })
-                : "allow";
-            if (sendPolicy === "deny") {
-              deniedBySendPolicy = true;
-              return merged;
-            }
-            store[primaryKey] = merged;
-            return merged;
+        if (!suppressVisibleSessionEffects) {
+          let freshEntry =
+            getSessionEntry({
+              agentId: sessionAgentId,
+              path: databasePath,
+              sessionKey: canonicalSessionKey,
+            }) ?? entry;
+          patchBuild = buildSessionPatch(freshEntry);
+          const effectivePatch =
+            recoveredSessionStartedAt !== undefined &&
+            freshEntry?.sessionStartedAt === undefined &&
+            freshEntry?.sessionId === entry?.sessionId
+              ? { ...patchBuild.patch, sessionStartedAt: recoveredSessionStartedAt }
+              : patchBuild.patch;
+          const merged = mergeSessionEntry(freshEntry, effectivePatch);
+          upsertSessionEntry({
+            agentId: sessionAgentId,
+            path: databasePath,
+            sessionKey: canonicalSessionKey,
+            entry: merged,
           });
-          if (persisted) {
-            sessionEntry = persisted;
-            resolvedSessionId = sessionEntry.sessionId;
-          }
-          if (deniedBySendPolicy) {
-            respond(
-              false,
-              undefined,
-              errorShape(ErrorCodes.INVALID_REQUEST, "send blocked by session policy"),
-            );
-            return;
-          }
+          sessionEntry = merged;
+          resolvedSessionId = merged.sessionId;
         }
         spawnedByValue = patchBuild.spawnedBy;
         resolvedGroupId = patchBuild.groupId;
@@ -1601,7 +1634,6 @@ export const agentHandlers: GatewayRequestHandlers = {
           !suppressVisibleSessionEffects &&
           isNewSession &&
           resolvedSessionId &&
-          storePath &&
           !patchBuild.freshSessionRotatedSinceLoad
         ) {
           const previousSessionId = rotatedSessionId ? entry?.sessionId : undefined;
@@ -1609,11 +1641,8 @@ export const agentHandlers: GatewayRequestHandlers = {
             cfg,
             sessionKey: canonicalSessionKey,
             sessionId: resolvedSessionId,
-            storePath,
-            sessionFile: sessionEntry?.sessionFile,
             agentId,
             previousSessionId,
-            previousSessionFile: previousSessionId ? entry?.sessionFile : undefined,
             previousEndReason: previousSessionId
               ? (freshness?.staleReason ??
                 (usableRequestedSessionId && entry?.sessionId !== usableRequestedSessionId
@@ -1809,26 +1838,6 @@ export const agentHandlers: GatewayRequestHandlers = {
 
       const deliver = request.deliver === true && resolvedChannel !== INTERNAL_MESSAGE_CHANNEL;
 
-      const preRegistrationAbort = readGatewayDedupeEntry({
-        dedupe: context.dedupe,
-        keys: agentDedupeKeys,
-      });
-      if (
-        isPreRegistrationAbortedAgentDedupeEntryForSession({
-          entry: preRegistrationAbort,
-          runId,
-          sessionKey: resolvedSessionKey,
-          alternateSessionKeys: [preAcceptedReservedSessionKey, requestedSessionKey],
-        })
-      ) {
-        agentRunAccepted = true;
-        respond(true, preRegistrationAbort?.payload, undefined, {
-          cached: true,
-          runId,
-        });
-        return;
-      }
-
       // Register before the accepted ack so an immediate chat.abort/sessions.abort
       // cannot race the active-run entry. Agent RPC runs use the agent timeout;
       // chat.send keeps the shorter chat cleanup cap.
@@ -1857,15 +1866,15 @@ export const agentHandlers: GatewayRequestHandlers = {
         timeoutMs,
         now,
         expiresAtMs: resolveAgentRunExpiresAtMs({ now, timeoutMs }),
-        ownerConnId,
-        ownerDeviceId,
+        ownerConnId: typeof client?.connId === "string" ? client.connId : undefined,
+        ownerDeviceId:
+          typeof client?.connect?.device?.id === "string" ? client.connect.device.id : undefined,
         providerId: activeModelProvider,
         authProviderId: activeAuthProvider,
         kind: "agent",
       });
-      const existingRunAbort = context.chatAbortControllers.get(runId);
-      if (!activeRunAbort.registered && existingRunAbort) {
-        agentRunAccepted = existingRunAbort.kind === "agent";
+      if (!activeRunAbort.registered && context.chatAbortControllers.has(runId)) {
+        agentRunAccepted = true;
         respond(true, { runId, status: "in_flight" as const }, undefined, {
           cached: true,
           runId,
@@ -1875,15 +1884,8 @@ export const agentHandlers: GatewayRequestHandlers = {
 
       const accepted = {
         runId,
-        sessionKey: resolvedSessionKey,
         status: "accepted" as const,
         acceptedAt: Date.now(),
-      };
-      const acceptedDedupePayload = {
-        ...accepted,
-        dedupeKeys: agentDedupeKeys,
-        ownerConnId,
-        ownerDeviceId,
       };
       agentRunAccepted = true;
       // Store an in-flight ack so retries do not spawn a second run.
@@ -1893,7 +1895,7 @@ export const agentHandlers: GatewayRequestHandlers = {
         entry: {
           ts: Date.now(),
           ok: true,
-          payload: acceptedDedupePayload,
+          payload: accepted,
         },
       });
       respond(true, accepted, undefined, { runId });
@@ -1906,30 +1908,6 @@ export const agentHandlers: GatewayRequestHandlers = {
 
         let dispatched = false;
         try {
-          if (activeRunAbort.controller.signal.aborted) {
-            const stopReason = resolveAbortedAgentStopReason(activeRunAbort.entry);
-            setAbortedAgentDedupeEntries({
-              dedupe: context.dedupe,
-              keys: agentDedupeKeys,
-              runId,
-              stopReason,
-            });
-            respond(
-              true,
-              {
-                runId,
-                status: "timeout" as const,
-                summary: "aborted",
-                stopReason,
-                timeoutPhase: "queue" as const,
-                providerStarted: false,
-              },
-              undefined,
-              { runId },
-            );
-            return;
-          }
-
           if (resolvedSessionKey) {
             await reactivateCompletedSubagentSession({
               sessionKey: resolvedSessionKey,
@@ -2061,10 +2039,11 @@ export const agentHandlers: GatewayRequestHandlers = {
               disableMessageTool: request.disableMessageTool,
               suppressPromptPersistence:
                 requestedPromptPersistenceSuppression ||
-                shouldSuppressAgentPromptPersistence({
+                shouldSuppressPromptPersistenceForAgentRun({
                   inputProvenance,
                   internalEvents: request.internalEvents,
                 }),
+              initialVfsEntries: request.initialVfsEntries,
               cleanupBundleMcpOnRunEnd: request.cleanupBundleMcpOnRunEnd,
               abortSignal: activeRunAbort.controller.signal,
               onActiveModelSelected: ({ provider }) => {
@@ -2081,9 +2060,11 @@ export const agentHandlers: GatewayRequestHandlers = {
                 spawnedBy: spawnedByValue,
                 workspaceDir: sessionEntry?.spawnedWorkspaceDir,
               }),
+              senderIsOwner,
               allowModelOverride,
             },
             runId,
+            idempotencyKey: idem,
             dedupeKeys: agentDedupeKeys,
             abortController: activeRunAbort.controller,
             respond,
@@ -2225,8 +2206,6 @@ export const agentHandlers: GatewayRequestHandlers = {
         stopReason: cachedGatewaySnapshot.stopReason,
         livenessState: cachedGatewaySnapshot.livenessState,
         yielded: cachedGatewaySnapshot.yielded,
-        timeoutPhase: cachedGatewaySnapshot.timeoutPhase,
-        providerStarted: cachedGatewaySnapshot.providerStarted,
       });
       return;
     }
@@ -2269,12 +2248,9 @@ export const agentHandlers: GatewayRequestHandlers = {
     }
 
     if (!snapshot) {
-      const activeRunRegistered = activeChatEntry !== undefined;
       respond(true, {
         runId,
         status: "timeout",
-        timeoutPhase: activeRunRegistered ? "gateway_draining" : "queue",
-        ...(activeRunRegistered ? {} : { providerStarted: false }),
       });
       return;
     }
@@ -2287,8 +2263,6 @@ export const agentHandlers: GatewayRequestHandlers = {
       stopReason: snapshot.stopReason,
       livenessState: snapshot.livenessState,
       yielded: snapshot.yielded,
-      timeoutPhase: snapshot.timeoutPhase,
-      providerStarted: snapshot.providerStarted,
     });
   },
 };

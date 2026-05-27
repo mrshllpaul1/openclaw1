@@ -194,10 +194,22 @@ describe("irc inbound behavior", () => {
       sendReply: vi.fn(async () => {}),
     });
 
-    const assembledRequest = (
-      coreRuntime.channel.turn.runAssembled as unknown as { mock: { calls: unknown[][] } }
-    ).mock.calls[0]?.[0] as { replyPipeline?: unknown } | undefined;
-    expect(assembledRequest?.replyPipeline).toEqual({});
+    expect(coreRuntime.channel.turn.runPrepared).toHaveBeenCalledWith(
+      expect.objectContaining({
+        channel: "irc",
+        accountId: "default",
+        routeSessionKey: expect.any(String),
+      }),
+    );
+    expect(coreRuntime.channel.session.recordInboundSession).toHaveBeenCalledTimes(1);
+    expect(coreRuntime.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ctx: expect.objectContaining({
+          Provider: "irc",
+          AccountId: "default",
+        }),
+      }),
+    );
   });
 
   it("uses channel:# prefix for group channel From and OriginatingTo fields", async () => {
@@ -236,7 +248,7 @@ describe("irc inbound behavior", () => {
       }
     ).mock.calls[0]?.[0] as Record<string, unknown> | undefined;
     expect(
-      (coreRuntime.channel.turn.runAssembled as unknown as { mock: { calls: unknown[][] } }).mock
+      (coreRuntime.channel.turn.runPrepared as unknown as { mock: { calls: unknown[][] } }).mock
         .calls.length,
     ).toBe(1);
     expect(runtime.log).not.toHaveBeenCalled();

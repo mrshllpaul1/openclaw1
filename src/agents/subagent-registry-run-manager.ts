@@ -579,9 +579,6 @@ export function createSubagentRunManager(params: {
     params.clearPendingLifecycleError(runId);
     const entry = params.runs.get(runId);
     if (entry) {
-      if (shouldDeleteAttachments(entry)) {
-        void safeRemoveAttachmentsDir(entry);
-      }
       void params.notifyContextEngineSubagentEnded({
         childSessionKey: entry.childSessionKey,
         reason: "released",
@@ -669,9 +666,6 @@ export function createSubagentRunManager(params: {
             childSessionKey: entry.childSessionKey,
           });
         });
-        if (shouldDeleteAttachments(entry)) {
-          void safeRemoveAttachmentsDir(entry);
-        }
         params.completeCleanupBookkeeping({
           runId: entry.runId,
           entry,

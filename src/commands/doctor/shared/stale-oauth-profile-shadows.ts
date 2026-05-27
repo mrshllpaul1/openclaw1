@@ -5,20 +5,23 @@ import {
   resolveDefaultAgentDir,
   listAgentEntries,
 } from "../../../agents/agent-scope.js";
-import { AUTH_STORE_LOCK_OPTIONS } from "../../../agents/auth-profiles/constants.js";
 import {
   areOAuthCredentialsEquivalent,
   hasUsableOAuthCredential,
   isSafeToAdoptMainStoreOAuthIdentity,
 } from "../../../agents/auth-profiles/oauth-shared.js";
-import { resolveAuthStorePath } from "../../../agents/auth-profiles/paths.js";
+import {
+  resolveAuthProfileStoreKey,
+  resolveAuthStorePath,
+} from "../../../agents/auth-profiles/paths.js";
 import { loadPersistedAuthProfileStore } from "../../../agents/auth-profiles/persisted.js";
+import { readAuthProfileStorePayloadResultReadOnly } from "../../../agents/auth-profiles/sqlite-storage.js";
 import { saveAuthProfileStore } from "../../../agents/auth-profiles/store.js";
 import type { AuthProfileStore, OAuthCredential } from "../../../agents/auth-profiles/types.js";
 import { resolveStateDir } from "../../../config/paths.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
-import { withFileLock } from "../../../infra/file-lock.js";
 import { isRecord } from "../../../shared/record-coerce.js";
+import { withOpenClawStateLock } from "../../../state/openclaw-state-lock.js";
 import { shortenHomePath } from "../../../utils.js";
 
 type StaleOAuthProfileShadow = {
@@ -26,6 +29,18 @@ type StaleOAuthProfileShadow = {
   authPath: string;
   profileId: string;
 };
+
+const AUTH_STORE_REPAIR_LOCK_OPTIONS = {
+  retries: {
+    retries: 5,
+    factor: 1.2,
+    minTimeout: 50,
+    maxTimeout: 500,
+    randomize: true,
+  },
+  scope: "auth-profile-store.repair",
+  stale: 30_000,
+} as const;
 
 const LEGACY_OAUTH_REF_SOURCE = "openclaw-credentials";
 const LEGACY_OAUTH_REF_PROVIDER = "openai-codex";
@@ -40,7 +55,17 @@ function isLegacyOAuthRef(value: unknown): boolean {
   );
 }
 
-async function loadRawAuthProfileStore(authPath: string): Promise<Record<string, unknown> | null> {
+async function loadRawAuthProfileStore(params: {
+  agentDir: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<Record<string, unknown> | null> {
+  const storeKey = resolveAuthProfileStoreKey(params.agentDir, params.env);
+  const sqlitePayload = readAuthProfileStorePayloadResultReadOnly(storeKey, { env: params.env });
+  if (sqlitePayload.exists && isRecord(sqlitePayload.value)) {
+    return sqlitePayload.value;
+  }
+
+  const authPath = resolveAuthStorePath(params.agentDir);
   try {
     const raw = JSON.parse(await fs.readFile(authPath, "utf8")) as unknown;
     return isRecord(raw) ? raw : null;
@@ -64,15 +89,6 @@ function hasLegacyOAuthSidecarRef(raw: Record<string, unknown> | null, profileId
     profile.provider === LEGACY_OAUTH_REF_PROVIDER &&
     isLegacyOAuthRef(profile.oauthRef)
   );
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.lstat(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function collectStateAgentDirs(env: NodeJS.ProcessEnv): Promise<string[]> {
@@ -135,18 +151,18 @@ export async function scanStaleOAuthProfileShadows(params: {
   const now = params.now ?? Date.now();
   const mainAgentDir = resolveDefaultAgentDir({}, env);
   const mainAuthPath = path.resolve(resolveAuthStorePath(mainAgentDir));
-  const mainStore = loadPersistedAuthProfileStore(mainAgentDir);
+  const mainStore = loadPersistedAuthProfileStore(mainAgentDir, { env });
   if (!mainStore) {
     return [];
   }
   const hits: StaleOAuthProfileShadow[] = [];
   for (const agentDir of await collectCandidateAgentDirs(params.cfg, env)) {
     const authPath = path.resolve(resolveAuthStorePath(agentDir));
-    if (authPath === mainAuthPath || !(await pathExists(authPath))) {
+    if (authPath === mainAuthPath) {
       continue;
     }
-    const rawLocalStore = await loadRawAuthProfileStore(authPath);
-    const localStore = loadPersistedAuthProfileStore(agentDir);
+    const rawLocalStore = await loadRawAuthProfileStore({ agentDir, env });
+    const localStore = loadPersistedAuthProfileStore(agentDir, { env });
     if (!localStore) {
       continue;
     }
@@ -218,21 +234,28 @@ function formatProfileList(profileIds: string[]): string {
 
 async function repairStaleOAuthProfilesForAgent(params: {
   agentDir: string;
+  env: NodeJS.ProcessEnv;
   mainStore: AuthProfileStore;
   profileIds: Set<string>;
   now: number;
 }): Promise<
   { status: "changed"; removedProfileIds: string[] } | { status: "missing" | "unchanged" }
 > {
-  return await withFileLock(
+  return await withOpenClawStateLock(
     resolveAuthStorePath(params.agentDir),
-    AUTH_STORE_LOCK_OPTIONS,
+    {
+      ...AUTH_STORE_REPAIR_LOCK_OPTIONS,
+      env: params.env,
+    },
     async () => {
-      const store = loadPersistedAuthProfileStore(params.agentDir);
+      const store = loadPersistedAuthProfileStore(params.agentDir, { env: params.env });
       if (!store) {
         return { status: "missing" };
       }
-      const rawStore = await loadRawAuthProfileStore(resolveAuthStorePath(params.agentDir));
+      const rawStore = await loadRawAuthProfileStore({
+        agentDir: params.agentDir,
+        env: params.env,
+      });
       const profileIds = new Set(
         [...params.profileIds].filter(
           (profileId) => !hasLegacyOAuthSidecarRef(rawStore, profileId),
@@ -250,7 +273,7 @@ async function repairStaleOAuthProfilesForAgent(params: {
       if (result.removedProfileIds.length === 0) {
         return { status: "unchanged" };
       }
-      saveAuthProfileStore(result.store, params.agentDir);
+      saveAuthProfileStore(result.store, params.agentDir, { env: params.env });
       return {
         status: "changed",
         removedProfileIds: result.removedProfileIds,
@@ -286,7 +309,7 @@ export async function repairStaleOAuthProfileShadows(params: {
     byAgentDir.set(hit.agentDir, existing);
   }
   for (const [agentDir, agentHits] of byAgentDir) {
-    const mainStore = loadPersistedAuthProfileStore(resolveDefaultAgentDir({}, env));
+    const mainStore = loadPersistedAuthProfileStore(resolveDefaultAgentDir({}, env), { env });
     if (!mainStore) {
       continue;
     }
@@ -294,6 +317,7 @@ export async function repairStaleOAuthProfileShadows(params: {
     try {
       const repair = await repairStaleOAuthProfilesForAgent({
         agentDir,
+        env,
         mainStore,
         profileIds,
         now,

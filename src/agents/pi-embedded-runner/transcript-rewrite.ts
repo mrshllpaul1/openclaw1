@@ -1,5 +1,3 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type {
   TranscriptRewriteReplacement,
   TranscriptRewriteRequest,
@@ -7,21 +5,31 @@ import type {
 } from "../../context-engine/types.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
-import { getRawSessionAppendMessage } from "../session-raw-append-message.js";
+import type { AgentMessage } from "../agent-core-contract.js";
+import type { SessionManager } from "../transcript/session-transcript-contract.js";
 import {
-  acquireSessionWriteLock,
-  type SessionWriteLockAcquireTimeoutConfig,
-  resolveSessionWriteLockOptions,
-} from "../session-write-lock.js";
+  persistTranscriptStateMutationForSession,
+  readTranscriptStateForSession,
+  type TranscriptState,
+} from "../transcript/transcript-state.js";
 import { log } from "./logger.js";
-import {
-  persistTranscriptStateMutation,
-  readTranscriptFileState,
-  type TranscriptFileState,
-} from "./transcript-file-state.js";
 
-type SessionManagerLike = ReturnType<typeof SessionManager.open>;
-type SessionBranchEntry = ReturnType<SessionManagerLike["getBranch"]>[number];
+type SessionBranchEntry = ReturnType<TranscriptState["getBranch"]>[number];
+type SessionManagerLike = Pick<
+  SessionManager,
+  | "appendCompaction"
+  | "appendCustomEntry"
+  | "appendCustomMessageEntry"
+  | "appendLabelChange"
+  | "appendMessage"
+  | "appendModelChange"
+  | "appendSessionInfo"
+  | "appendThinkingLevelChange"
+  | "branch"
+  | "branchWithSummary"
+  | "getBranch"
+  | "resetLeaf"
+>;
 
 function estimateMessageBytes(message: AgentMessage): number {
   return Buffer.byteLength(JSON.stringify(message), "utf8");
@@ -37,64 +45,8 @@ function remapEntryId(
   return rewrittenEntryIds.get(entryId) ?? entryId;
 }
 
-function appendBranchEntry(params: {
-  sessionManager: SessionManagerLike;
-  entry: SessionBranchEntry;
-  rewrittenEntryIds: ReadonlyMap<string, string>;
-  appendMessage: SessionManagerLike["appendMessage"];
-}): string {
-  const { sessionManager, entry, rewrittenEntryIds, appendMessage } = params;
-  if (entry.type === "message") {
-    return appendMessage(entry.message as Parameters<typeof sessionManager.appendMessage>[0]);
-  }
-  if (entry.type === "compaction") {
-    return sessionManager.appendCompaction(
-      entry.summary,
-      remapEntryId(entry.firstKeptEntryId, rewrittenEntryIds) ?? entry.firstKeptEntryId,
-      entry.tokensBefore,
-      entry.details,
-      entry.fromHook,
-    );
-  }
-  if (entry.type === "thinking_level_change") {
-    return sessionManager.appendThinkingLevelChange(entry.thinkingLevel);
-  }
-  if (entry.type === "model_change") {
-    return sessionManager.appendModelChange(entry.provider, entry.modelId);
-  }
-  if (entry.type === "custom") {
-    return sessionManager.appendCustomEntry(entry.customType, entry.data);
-  }
-  if (entry.type === "custom_message") {
-    return sessionManager.appendCustomMessageEntry(
-      entry.customType,
-      entry.content,
-      entry.display,
-      entry.details,
-    );
-  }
-  if (entry.type === "session_info") {
-    if (entry.name) {
-      return sessionManager.appendSessionInfo(entry.name);
-    }
-    return sessionManager.appendSessionInfo("");
-  }
-  if (entry.type === "branch_summary") {
-    return sessionManager.branchWithSummary(
-      remapEntryId(entry.parentId, rewrittenEntryIds),
-      entry.summary,
-      entry.details,
-      entry.fromHook,
-    );
-  }
-  return sessionManager.appendLabelChange(
-    remapEntryId(entry.targetId, rewrittenEntryIds) ?? entry.targetId,
-    entry.label,
-  );
-}
-
 function appendTranscriptStateBranchEntry(params: {
-  state: TranscriptFileState;
+  state: TranscriptState;
   entry: SessionBranchEntry;
   rewrittenEntryIds: ReadonlyMap<string, string>;
 }): SessionBranchEntry {
@@ -145,10 +97,60 @@ function appendTranscriptStateBranchEntry(params: {
   );
 }
 
-/**
- * Safely rewrites transcript message entries on the active branch by branching
- * from the first rewritten message's parent and re-appending the suffix.
- */
+function appendSessionManagerBranchEntry(params: {
+  sessionManager: SessionManagerLike;
+  entry: SessionBranchEntry;
+  rewrittenEntryIds: ReadonlyMap<string, string>;
+}): string {
+  const { sessionManager, entry, rewrittenEntryIds } = params;
+  if (entry.type === "message") {
+    return sessionManager.appendMessage(
+      entry.message as Parameters<SessionManager["appendMessage"]>[0],
+    );
+  }
+  if (entry.type === "compaction") {
+    return sessionManager.appendCompaction(
+      entry.summary,
+      remapEntryId(entry.firstKeptEntryId, rewrittenEntryIds) ?? entry.firstKeptEntryId,
+      entry.tokensBefore,
+      entry.details,
+      entry.fromHook,
+    );
+  }
+  if (entry.type === "thinking_level_change") {
+    return sessionManager.appendThinkingLevelChange(entry.thinkingLevel);
+  }
+  if (entry.type === "model_change") {
+    return sessionManager.appendModelChange(entry.provider, entry.modelId);
+  }
+  if (entry.type === "custom") {
+    return sessionManager.appendCustomEntry(entry.customType, entry.data);
+  }
+  if (entry.type === "custom_message") {
+    return sessionManager.appendCustomMessageEntry(
+      entry.customType,
+      entry.content,
+      entry.display,
+      entry.details,
+    );
+  }
+  if (entry.type === "session_info") {
+    return sessionManager.appendSessionInfo(entry.name ?? "");
+  }
+  if (entry.type === "branch_summary") {
+    return sessionManager.branchWithSummary(
+      remapEntryId(entry.parentId, rewrittenEntryIds),
+      entry.summary,
+      entry.details,
+      entry.fromHook,
+    );
+  }
+  return sessionManager.appendLabelChange(
+    remapEntryId(entry.targetId, rewrittenEntryIds) ?? entry.targetId,
+    entry.label,
+  );
+}
+
 export function rewriteTranscriptEntriesInSessionManager(params: {
   sessionManager: SessionManagerLike;
   replacements: TranscriptRewriteReplacement[];
@@ -179,8 +181,7 @@ export function rewriteTranscriptEntriesInSessionManager(params: {
 
   const matchedIndices: number[] = [];
   let bytesFreed = 0;
-
-  for (let index = 0; index < branch.length; index++) {
+  for (let index = 0; index < branch.length; index += 1) {
     const entry = branch[index];
     if (entry.type !== "message") {
       continue;
@@ -189,10 +190,11 @@ export function rewriteTranscriptEntriesInSessionManager(params: {
     if (!replacement) {
       continue;
     }
-    const originalBytes = estimateMessageBytes(entry.message);
-    const replacementBytes = estimateMessageBytes(replacement);
     matchedIndices.push(index);
-    bytesFreed += Math.max(0, originalBytes - replacementBytes);
+    bytesFreed += Math.max(
+      0,
+      estimateMessageBytes(entry.message) - estimateMessageBytes(replacement),
+    );
   }
 
   if (matchedIndices.length === 0) {
@@ -207,7 +209,6 @@ export function rewriteTranscriptEntriesInSessionManager(params: {
   const firstMatchedEntry = branch[matchedIndices[0]] as
     | Extract<SessionBranchEntry, { type: "message" }>
     | undefined;
-  // matchedIndices only contains indices of branch "message" entries.
   if (!firstMatchedEntry) {
     return {
       changed: false,
@@ -223,22 +224,20 @@ export function rewriteTranscriptEntriesInSessionManager(params: {
     params.sessionManager.branch(firstMatchedEntry.parentId);
   }
 
-  // Maintenance rewrites should preserve the exact requested history without
-  // re-running persistence hooks or size truncation on replayed messages.
-  const appendMessage = getRawSessionAppendMessage(params.sessionManager);
   const rewrittenEntryIds = new Map<string, string>();
-  for (let index = matchedIndices[0]; index < branch.length; index++) {
+  for (let index = matchedIndices[0]; index < branch.length; index += 1) {
     const entry = branch[index];
     const replacement = entry.type === "message" ? replacementsById.get(entry.id) : undefined;
     const newEntryId =
       replacement === undefined
-        ? appendBranchEntry({
+        ? appendSessionManagerBranchEntry({
             sessionManager: params.sessionManager,
             entry,
             rewrittenEntryIds,
-            appendMessage,
           })
-        : appendMessage(replacement as Parameters<typeof params.sessionManager.appendMessage>[0]);
+        : params.sessionManager.appendMessage(
+            replacement as Parameters<SessionManager["appendMessage"]>[0],
+          );
     rewrittenEntryIds.set(entry.id, newEntryId);
   }
 
@@ -250,10 +249,13 @@ export function rewriteTranscriptEntriesInSessionManager(params: {
 }
 
 export function rewriteTranscriptEntriesInState(params: {
-  state: TranscriptFileState;
+  state: TranscriptState;
   replacements: TranscriptRewriteReplacement[];
   allowedRewriteSuffixEntryIds?: string[];
-}): TranscriptRewriteResult & { appendedEntries: SessionBranchEntry[] } {
+}): TranscriptRewriteResult & {
+  appendedEntries: SessionBranchEntry[];
+  supersededEntryIds: string[];
+} {
   const replacementsById = new Map(
     params.replacements
       .filter((replacement) => replacement.entryId.trim().length > 0)
@@ -266,6 +268,7 @@ export function rewriteTranscriptEntriesInState(params: {
       rewrittenEntries: 0,
       reason: "no replacements requested",
       appendedEntries: [],
+      supersededEntryIds: [],
     };
   }
 
@@ -277,6 +280,7 @@ export function rewriteTranscriptEntriesInState(params: {
       rewrittenEntries: 0,
       reason: "empty session",
       appendedEntries: [],
+      supersededEntryIds: [],
     };
   }
 
@@ -305,6 +309,7 @@ export function rewriteTranscriptEntriesInState(params: {
       rewrittenEntries: 0,
       reason: "no matching message entries",
       appendedEntries: [],
+      supersededEntryIds: [],
     };
   }
 
@@ -318,6 +323,7 @@ export function rewriteTranscriptEntriesInState(params: {
       rewrittenEntries: 0,
       reason: "invalid first rewrite target",
       appendedEntries: [],
+      supersededEntryIds: [],
     };
   }
 
@@ -333,6 +339,7 @@ export function rewriteTranscriptEntriesInState(params: {
         rewrittenEntries: 0,
         reason: "rewrite suffix guard failed",
         appendedEntries: [],
+        supersededEntryIds: [],
       };
     }
   }
@@ -365,27 +372,28 @@ export function rewriteTranscriptEntriesInState(params: {
     bytesFreed,
     rewrittenEntries: matchedIndices.length,
     appendedEntries,
+    supersededEntryIds: branch.slice(matchedIndices[0]).map((entry) => entry.id),
   };
 }
 
 /**
- * Open a transcript file, rewrite message entries on the active branch, and
- * emit a transcript update when the active branch changed.
+ * Rewrite message entries on the active SQLite transcript branch and emit a
+ * transcript update when the active branch changed.
  */
-export async function rewriteTranscriptEntriesInSessionFile(params: {
-  sessionFile: string;
-  sessionId?: string;
+export async function rewriteTranscriptEntriesInSqliteTranscript(params: {
+  agentId: string;
+  path?: string;
+  sessionId: string;
   sessionKey?: string;
   request: TranscriptRewriteRequest;
-  config?: SessionWriteLockAcquireTimeoutConfig;
+  config?: unknown;
 }): Promise<TranscriptRewriteResult> {
-  let sessionLock: Awaited<ReturnType<typeof acquireSessionWriteLock>> | undefined;
   try {
-    sessionLock = await acquireSessionWriteLock({
-      sessionFile: params.sessionFile,
-      ...resolveSessionWriteLockOptions(params.config),
+    const state = await readTranscriptStateForSession({
+      agentId: params.agentId,
+      path: params.path,
+      sessionId: params.sessionId,
     });
-    const state = await readTranscriptFileState(params.sessionFile);
     const result = rewriteTranscriptEntriesInState({
       state,
       replacements: params.request.replacements,
@@ -394,13 +402,17 @@ export async function rewriteTranscriptEntriesInSessionFile(params: {
         : {}),
     });
     if (result.changed) {
-      await persistTranscriptStateMutation({
-        sessionFile: params.sessionFile,
+      await persistTranscriptStateMutationForSession({
+        agentId: params.agentId,
+        path: params.path,
+        sessionId: params.sessionId,
         state,
         appendedEntries: result.appendedEntries,
+        supersededMessageIdempotencyEventIds: result.supersededEntryIds,
       });
       emitSessionTranscriptUpdate({
-        sessionFile: params.sessionFile,
+        agentId: params.agentId,
+        sessionId: params.sessionId,
         sessionKey: params.sessionKey,
       });
       log.info(
@@ -420,7 +432,5 @@ export async function rewriteTranscriptEntriesInSessionFile(params: {
       rewrittenEntries: 0,
       reason,
     };
-  } finally {
-    await sessionLock?.release();
   }
 }

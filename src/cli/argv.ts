@@ -386,3 +386,11 @@ export function shouldMigrateStateFromPath(path: string[]): boolean {
 export function shouldMigrateState(argv: string[]): boolean {
   return shouldMigrateStateFromPath(getCommandPathWithRootOptions(argv, 2));
 }
+
+export function shouldRunConfigPreflightFromPath(path: string[]): boolean {
+  return shouldMigrateStateFromPath(path);
+}
+
+export function shouldRunConfigPreflight(argv: string[]): boolean {
+  return shouldRunConfigPreflightFromPath(getCommandPathWithRootOptions(argv, 2));
+}

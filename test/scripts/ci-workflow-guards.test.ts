@@ -11,15 +11,11 @@ describe("ci workflow guards", () => {
 
     for (const workflowPath of workflowPaths) {
       const workflow = readFileSync(workflowPath, "utf8");
-      const fetchTimeouts = workflow.match(
-        /timeout --signal=TERM[^\n]* 30s git -C "\$workdir"/g,
-      );
+      const fetchTimeouts = workflow.match(/timeout --signal=TERM[^\n]* 30s git -C "\$workdir"/g);
 
       expect(fetchTimeouts?.length, workflowPath).toBeGreaterThan(0);
       expect(fetchTimeouts, workflowPath).toEqual(
-        fetchTimeouts?.map(
-          () => 'timeout --signal=TERM --kill-after=10s 30s git -C "$workdir"',
-        ),
+        fetchTimeouts?.map(() => 'timeout --signal=TERM --kill-after=10s 30s git -C "$workdir"'),
       );
     }
   });
@@ -44,5 +40,12 @@ describe("ci workflow guards", () => {
     expect(workflow).toContain(
       "OPENCLAW_DOCS_SYNC_CLAWHUB_REPO: ${{ github.workspace }}/clawhub-source",
     );
+  });
+
+  it("runs dependency guards in full local checks", () => {
+    const checkScript = readFileSync("scripts/check.mjs", "utf8");
+
+    expect(checkScript).toContain('args: ["deps:pins:check"]');
+    expect(checkScript).toContain('args: ["deps:patches:check"]');
   });
 });

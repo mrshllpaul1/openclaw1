@@ -126,10 +126,13 @@ export async function runCodexAppServerSideQuestion(
     };
   } = {},
 ): Promise<AgentHarnessSideQuestionResult> {
-  const binding = await readCodexAppServerBinding(params.sessionFile, {
-    agentDir: params.agentDir,
-    config: params.cfg,
-  });
+  const binding = await readCodexAppServerBinding(
+    { sessionKey: params.sessionKey, sessionId: params.sessionId },
+    {
+      agentDir: params.agentDir,
+      config: params.cfg,
+    },
+  );
   if (!binding?.threadId) {
     throw new Error(
       "Codex /btw needs an active Codex thread. Send a normal message first, then try /btw again.",
@@ -492,7 +495,6 @@ function buildSideRunAttemptParams(
     modelId: params.model,
     model: params.runtimeModel ?? ({ id: params.model, provider: params.provider } as never),
     sessionId: params.sessionId,
-    sessionFile: params.sessionFile,
     sessionKey: params.sessionKey,
     agentId: params.agentId,
     ...(params.messageChannel ? { messageChannel: params.messageChannel } : {}),

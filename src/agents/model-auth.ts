@@ -1,5 +1,3 @@
-import path from "node:path";
-import { type Api, type Model } from "@earendil-works/pi-ai";
 import { formatCliCommand } from "../cli/command-format.js";
 import { getRuntimeConfigSnapshot } from "../config/config.js";
 import type { ModelProviderAuthMode, ModelProviderConfig } from "../config/types.js";
@@ -31,7 +29,8 @@ import {
   listProfilesForProvider,
   resolveApiKeyForProfile,
   resolveAuthProfileOrder,
-  resolveAuthStorePathForDisplay,
+  resolveAuthProfileStoreAgentDir,
+  resolveAuthProfileStoreLocationForDisplay,
 } from "./auth-profiles.js";
 import * as cliCredentials from "./cli-credentials.js";
 import {
@@ -51,6 +50,7 @@ import {
 } from "./model-auth-markers.js";
 import { type ResolvedProviderAuth } from "./model-auth-runtime-shared.js";
 import { normalizeProviderId } from "./model-selection.js";
+import { type Api, type Model } from "./pi-ai-contract.js";
 import { resolveProviderAuthAliasMap } from "./provider-auth-aliases.js";
 
 export {
@@ -206,7 +206,7 @@ export function resolveUsableCustomProviderApiKey(params: {
       source: resolveEnvSourceLabel({
         applied,
         envVars: [envVarName],
-        label: `${envVarName} (models.json secretref)`,
+        label: `${envVarName} (stored model catalog secretref)`,
       }),
     };
   }
@@ -216,7 +216,7 @@ export function resolveUsableCustomProviderApiKey(params: {
     return null;
   }
   if (!isNonSecretApiKeyMarker(customKey)) {
-    return { apiKey: customKey, source: "models.json" };
+    return { apiKey: customKey, source: "stored model catalog" };
   }
   if (isKnownEnvApiKeyMarker(customKey)) {
     const envValue = normalizeOptionalSecretInput((params.env ?? process.env)[customKey]);
@@ -229,7 +229,7 @@ export function resolveUsableCustomProviderApiKey(params: {
       source: resolveEnvSourceLabel({
         applied,
         envVars: [customKey],
-        label: `${customKey} (models.json marker)`,
+        label: `${customKey} (stored model catalog marker)`,
       }),
     };
   }
@@ -242,7 +242,7 @@ export function resolveUsableCustomProviderApiKey(params: {
   ) {
     return {
       apiKey: customProviderConfig.api === "ollama" ? customKey : CUSTOM_LOCAL_AUTH_MARKER,
-      source: "models.json (local marker)",
+      source: "stored model catalog (local marker)",
     };
   }
   return null;
@@ -894,12 +894,12 @@ export async function resolveApiKeyForProvider(params: {
     }
   }
 
-  const authStorePath = resolveAuthStorePathForDisplay(agentDir);
-  const resolvedAgentDir = path.dirname(authStorePath);
+  const authStoreLocation = resolveAuthProfileStoreLocationForDisplay(params.agentDir);
+  const resolvedAgentDir = resolveAuthProfileStoreAgentDir(params.agentDir);
   throw new Error(
     [
       `No API key found for provider "${provider}".`,
-      `Auth store: ${authStorePath} (agentDir: ${resolvedAgentDir}).`,
+      `Auth store: ${authStoreLocation} (agentDir: ${resolvedAgentDir}).`,
       `Configure auth for this agent (${formatCliCommand("openclaw agents add <id>")}) or copy only portable static auth profiles from the main agentDir.`,
     ].join(" "),
   );

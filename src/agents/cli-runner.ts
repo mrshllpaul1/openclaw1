@@ -1,39 +1,32 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ReplyPayload } from "../auto-reply/reply-payload.js";
 import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
+import { appendSessionTranscriptMessage } from "../config/sessions/transcript-append.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { buildAgentHookContextChannelFields } from "../plugins/hook-agent-context.js";
 import { resolveBlockMessage } from "../plugins/hook-decision-types.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
-import {
-  loadCliSessionContextEngineMessages,
-  loadCliSessionHistoryMessages,
-} from "./cli-runner/session-history.js";
+import { DEFAULT_AGENT_ID } from "../routing/session-key.js";
+import type { AgentMessage } from "./agent-core-contract.js";
+import { loadCliSessionHistoryMessages } from "./cli-runner/session-history.js";
 import type { PreparedCliRunContext, RunCliAgentParams } from "./cli-runner/types.js";
 import { FailoverError, isFailoverError, resolveFailoverStatus } from "./failover-error.js";
 import {
-  bootstrapHarnessContextEngine,
   finalizeHarnessContextEngineTurn,
   runHarnessContextEngineMaintenance,
 } from "./harness/context-engine-lifecycle.js";
 import { buildAgentHookContext } from "./harness/hook-context.js";
 import { buildAgentHookConversationMessages } from "./harness/hook-history.js";
 import {
-  awaitAgentHarnessAgentEndHook,
   runAgentHarnessAgentEndHook,
   runAgentHarnessLlmInputHook,
   runAgentHarnessLlmOutputHook,
+  awaitAgentHarnessAgentEndHook,
 } from "./harness/lifecycle-hook-helpers.js";
 import { classifyFailoverReason, isFailoverErrorMessage } from "./pi-embedded-helpers.js";
 import type { EmbeddedPiRunResult } from "./pi-embedded-runner.js";
 
 const log = createSubsystemLogger("agents/cli-runner");
-
-function flushSessionManagerFile(sessionManager: SessionManager): void {
-  (sessionManager as unknown as { _rewriteFile?: () => void })["_rewriteFile"]?.();
-}
 
 function buildHandledReplyPayloads(reply?: ReplyPayload) {
   const normalized = reply ?? { text: SILENT_REPLY_TOKEN };
@@ -111,6 +104,13 @@ function buildCliContextEngineAssistantMessage(params: {
 
 type CliAgentEndHookParams = Parameters<typeof runAgentHarnessAgentEndHook>[0];
 
+function buildCliTranscriptScope(params: RunCliAgentParams) {
+  return {
+    agentId: params.agentId ?? DEFAULT_AGENT_ID,
+    sessionId: params.sessionId,
+  };
+}
+
 function shouldAwaitCliAgentEndHook(params: RunCliAgentParams): boolean {
   return !params.messageChannel && !params.messageProvider;
 }
@@ -132,10 +132,10 @@ async function persistApprovedCliUserTurnTranscript(params: RunCliAgentParams): 
   }
 
   const target = {
-    transcriptPath: params.sessionFile,
     sessionId: params.sessionId,
-    agentId: params.agentId,
-    ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
+    sessionKey: params.sessionKey ?? params.sessionId,
+    sessionEntry: params.sessionEntry,
+    agentId: params.agentId ?? "main",
     cwd: params.workspaceDir,
     ...(params.config ? { config: params.config } : {}),
   };
@@ -184,7 +184,6 @@ async function finalizeCliContextEngineTurn(params: {
     );
   }
 
-  let deferredTurnMaintenance: Promise<void> | undefined;
   const result = await finalizeHarnessContextEngineTurn({
     contextEngine: context.contextEngine,
     promptError: false,
@@ -192,22 +191,15 @@ async function finalizeCliContextEngineTurn(params: {
     yieldAborted: false,
     sessionIdUsed: runParams.sessionId,
     sessionKey: runParams.sessionKey,
-    sessionFile: runParams.sessionFile,
+    transcriptScope: buildCliTranscriptScope(runParams),
     messagesSnapshot: [...prePromptMessages, ...turnMessages],
     prePromptMessageCount: prePromptMessages.length,
     config: context.contextEngineConfig,
     runMaintenance: async (maintenanceParams) =>
-      await runHarnessContextEngineMaintenance({
-        ...maintenanceParams,
-        onDeferredMaintenance: (promise) => {
-          deferredTurnMaintenance = promise;
-        },
-      }),
+      await runHarnessContextEngineMaintenance(maintenanceParams),
     warn: (message) => log.warn(message),
   });
-  if (result.postTurnFinalizationSucceeded && deferredTurnMaintenance) {
-    context.contextEngineDeferredTurnMaintenance = deferredTurnMaintenance;
-  }
+  void result;
 }
 
 export async function runCliAgent(params: RunCliAgentParams): Promise<EmbeddedPiRunResult> {
@@ -286,16 +278,15 @@ export async function runPreparedCliAgent(
   const hasLlmOutputHooks = hookRunner?.hasHooks("llm_output") === true;
   const hasAgentEndHooks = hookRunner?.hasHooks("agent_end") === true;
   const hasBeforeAgentRunHooks = hookRunner?.hasHooks("before_agent_run") === true;
-  const needsHookHistory = hasLlmInputHooks || hasAgentEndHooks || hasBeforeAgentRunHooks;
-  const historyMessages = needsHookHistory
-    ? await loadCliSessionHistoryMessages({
-        sessionId: params.sessionId,
-        sessionFile: params.sessionFile,
-        sessionKey: params.sessionKey,
-        agentId: params.agentId,
-        config: params.config,
-      })
-    : [];
+  const historyMessages =
+    hasLlmInputHooks || hasAgentEndHooks || hasBeforeAgentRunHooks
+      ? await loadCliSessionHistoryMessages({
+          sessionId: params.sessionId,
+          sessionKey: params.sessionKey,
+          agentId: params.agentId,
+          config: params.config,
+        })
+      : [];
   const llmInputEvent = {
     runId: params.runId,
     sessionId: params.sessionId,
@@ -402,20 +393,24 @@ export async function runPreparedCliAgent(
   }): Promise<void> => {
     try {
       const nowMs = Date.now();
-      const sessionManager = SessionManager.open(params.sessionFile);
-      sessionManager.appendMessage({
-        role: "user",
-        content: [{ type: "text", text: block.message }],
-        timestamp: nowMs,
-        idempotencyKey: `hook-block:before_agent_run:user:${params.runId}`,
-        __openclaw: {
-          beforeAgentRunBlocked: {
-            blockedBy: block.pluginId,
-            blockedAt: nowMs,
+      await appendSessionTranscriptMessage({
+        agentId: params.agentId ?? DEFAULT_AGENT_ID,
+        sessionId: params.sessionId,
+        cwd: params.workspaceDir,
+        now: nowMs,
+        message: {
+          role: "user",
+          content: [{ type: "text", text: block.message }],
+          timestamp: nowMs,
+          idempotencyKey: `hook-block:before_agent_run:user:${params.runId}`,
+          __openclaw: {
+            beforeAgentRunBlocked: {
+              blockedBy: block.pluginId,
+              blockedAt: nowMs,
+            },
           },
         },
-      } as Parameters<typeof sessionManager.appendMessage>[0]);
-      flushSessionManagerFile(sessionManager);
+      });
     } catch (err) {
       log.warn(
         `before_agent_run block: failed to persist redacted CLI user message: ${formatErrorMessage(
@@ -557,9 +552,6 @@ export async function runPreparedCliAgent(
                   ...(context.extraSystemPromptHash
                     ? { extraSystemPromptHash: context.extraSystemPromptHash }
                     : {}),
-                  ...(context.promptToolNamesHash
-                    ? { promptToolNamesHash: context.promptToolNamesHash }
-                    : {}),
                   ...(context.preparedBackend.mcpConfigHash
                     ? { mcpConfigHash: context.preparedBackend.mcpConfigHash }
                     : {}),
@@ -576,25 +568,6 @@ export async function runPreparedCliAgent(
 
   // Try with the provided CLI session ID first
   try {
-    await bootstrapHarnessContextEngine({
-      hadSessionFile: context.hadSessionFile,
-      contextEngine: context.contextEngine,
-      sessionId: params.sessionId,
-      sessionKey: params.sessionKey,
-      sessionFile: params.sessionFile,
-      config: context.contextEngineConfig,
-      warn: (message) => log.warn(message),
-    });
-    const contextEngineHistoryMessages = context.contextEngine
-      ? await loadCliSessionContextEngineMessages({
-          sessionId: params.sessionId,
-          sessionFile: params.sessionFile,
-          sessionKey: params.sessionKey,
-          agentId: params.agentId,
-          config: params.config,
-        })
-      : [];
-
     if (hasBeforeAgentRunHooks && hookRunner) {
       let beforeRunResult:
         | Awaited<ReturnType<NonNullable<typeof hookRunner>["runBeforeAgentRun"]>>
@@ -622,7 +595,7 @@ export async function runPreparedCliAgent(
           message: blockMessage,
           pluginId: "before_agent_run",
         });
-        await runCliAgentEndHook(params, {
+        runAgentHarnessAgentEndHook({
           event: buildBlockedAgentEndEvent(blockMessage),
           ctx: hookContext,
           hookRunner,
@@ -639,7 +612,7 @@ export async function runPreparedCliAgent(
           message: blockMessage,
           pluginId: beforeRunResult?.pluginId ?? "unknown",
         });
-        await runCliAgentEndHook(params, {
+        runAgentHarnessAgentEndHook({
           event: buildBlockedAgentEndEvent(blockMessage),
           ctx: hookContext,
           hookRunner,
@@ -658,15 +631,8 @@ export async function runPreparedCliAgent(
       const { output, lastAssistant } = await executeCliAttempt(
         context.reusableCliSession.sessionId,
       );
-      const assistantText = output.text.trim();
       const effectiveCliSessionId = output.sessionId ?? context.reusableCliSession.sessionId;
-      await finalizeCliContextEngineTurn({
-        context,
-        historyMessages: context.contextEngine ? contextEngineHistoryMessages : historyMessages,
-        assistantText,
-        output,
-      });
-      await runCliAgentEndHook(params, {
+      runAgentHarnessAgentEndHook({
         event: {
           messages: buildAgentEndMessages(lastAssistant),
           success: true,
@@ -682,23 +648,14 @@ export async function runPreparedCliAgent(
         // Check if this is a session expired error and we have a session to clear
         if (err.reason === "session_expired" && retryableSessionId && params.sessionKey) {
           // Clear the expired session ID from the session entry
-          // This requires access to the session store, which we don't have here
+          // This requires access to the persisted session row, which we don't have here
           // We'll need to modify the caller to handle this case
 
           // For now, retry without the session ID to create a new session
           try {
             const { output, lastAssistant } = await executeCliAttempt(undefined);
-            const assistantText = output.text.trim();
             const effectiveCliSessionId = output.sessionId;
-            await finalizeCliContextEngineTurn({
-              context,
-              historyMessages: context.contextEngine
-                ? contextEngineHistoryMessages
-                : historyMessages,
-              assistantText,
-              output,
-            });
-            await runCliAgentEndHook(params, {
+            runAgentHarnessAgentEndHook({
               event: {
                 messages: buildAgentEndMessages(lastAssistant),
                 success: true,
@@ -710,7 +667,7 @@ export async function runPreparedCliAgent(
             return buildCliRunResult({ output, effectiveCliSessionId });
           } catch (retryErr) {
             const retryMessage = formatErrorMessage(retryErr);
-            await runCliAgentEndHook(params, {
+            runAgentHarnessAgentEndHook({
               event: buildFailedAgentEndEvent(retryMessage),
               ctx: hookContext,
               hookRunner,
@@ -718,7 +675,7 @@ export async function runPreparedCliAgent(
             return toCliRunFailure(retryErr);
           }
         }
-        await runCliAgentEndHook(params, {
+        runAgentHarnessAgentEndHook({
           event: buildFailedAgentEndEvent(formatErrorMessage(err)),
           ctx: hookContext,
           hookRunner,
@@ -726,7 +683,7 @@ export async function runPreparedCliAgent(
         throw err;
       }
       const message = formatErrorMessage(err);
-      await runCliAgentEndHook(params, {
+      runAgentHarnessAgentEndHook({
         event: buildFailedAgentEndEvent(message),
         ctx: hookContext,
         hookRunner,
@@ -750,7 +707,6 @@ export function buildRunClaudeCliAgentParams(params: RunClaudeCliAgentParams): R
     sessionEntry: params.sessionEntry,
     agentId: params.agentId,
     trigger: params.trigger,
-    sessionFile: params.sessionFile,
     workspaceDir: params.workspaceDir,
     config: params.config,
     prompt: params.prompt,
@@ -770,6 +726,7 @@ export function buildRunClaudeCliAgentParams(params: RunClaudeCliAgentParams): R
     // Ignore it here so the compatibility wrapper does not accidentally resume
     // an incompatible Claude session on the generic runner path.
     images: params.images,
+    senderIsOwner: params.senderIsOwner,
     messageChannel: params.messageChannel,
     messageProvider: params.messageProvider,
   };

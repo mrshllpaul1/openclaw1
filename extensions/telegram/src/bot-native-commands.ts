@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import path from "node:path";
 import type { Bot, Context } from "grammy";
 import {
   loadModelCatalog,
@@ -37,10 +36,10 @@ import { danger, logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import { getChildLogger } from "openclaw/plugin-sdk/runtime-env";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 import {
-  loadSessionStore,
-  resolveAndPersistSessionFile,
-  resolveSessionStoreEntry,
-  resolveSessionTranscriptPathInDir,
+  getSessionEntry,
+  listSessionEntries,
+  resolveAndPersistSessionTranscriptScope,
+  resolveSessionRowEntry,
   resolveStorePath,
 } from "openclaw/plugin-sdk/session-store-runtime";
 import {
@@ -172,41 +171,32 @@ function resolveTelegramProgressPlaceholder(command: {
   return text ? text : null;
 }
 
-async function resolveTelegramCommandSessionFile(params: {
+async function resolveTelegramCommandTranscriptScope(params: {
   cfg: OpenClawConfig;
   agentId: string;
   sessionKey: string;
   threadId?: string | number;
-}): Promise<{ sessionId?: string; sessionFile?: string; authProfileId?: string }> {
+}): Promise<{ sessionId?: string; authProfileId?: string }> {
   const sessionKey = params.sessionKey.trim();
   if (!sessionKey) {
     return {};
   }
   try {
-    const storePath = resolveStorePath(params.cfg.session?.store, { agentId: params.agentId });
-    const store = loadSessionStore(storePath);
-    const resolved = resolveSessionStoreEntry({ store, sessionKey });
+    const existing = getSessionEntry({ agentId: params.agentId, sessionKey });
+    const resolved = resolveSessionRowEntry({
+      entries: existing ? { [sessionKey]: existing } : {},
+      sessionKey,
+    });
     const sessionId = resolved.existing?.sessionId?.trim() || randomUUID();
     const authProfileId = normalizeOptionalString(resolved.existing?.authProfileOverride);
-    const sessionsDir = path.dirname(storePath);
-    const fallbackSessionFile = resolveSessionTranscriptPathInDir(
-      sessionId,
-      sessionsDir,
-      params.threadId,
-    );
-    const persisted = await resolveAndPersistSessionFile({
+    const scope = await resolveAndPersistSessionTranscriptScope({
       sessionId,
       sessionKey: resolved.normalizedKey,
-      sessionStore: store,
-      storePath,
       sessionEntry: resolved.existing,
       agentId: params.agentId,
-      sessionsDir,
-      fallbackSessionFile,
     });
     return {
-      sessionId,
-      sessionFile: persisted.sessionFile,
+      sessionId: scope.sessionId,
       ...(authProfileId ? { authProfileId } : {}),
     };
   } catch {
@@ -223,13 +213,17 @@ function resolveTelegramCommandMenuModelContext(params: {
     return {};
   }
   try {
-    const storePath = resolveStorePath(params.cfg.session?.store, { agentId: params.agentId });
     const defaultModel = resolveDefaultModelForAgent({
       cfg: params.cfg,
       agentId: params.agentId,
     });
-    const store = loadSessionStore(storePath);
-    const entry = resolveSessionStoreEntry({ store, sessionKey: params.sessionKey }).existing;
+    const store = Object.fromEntries(
+      listSessionEntries({ agentId: params.agentId }).map(({ sessionKey, entry }) => [
+        sessionKey,
+        entry,
+      ]),
+    );
+    const entry = getSessionEntry({ agentId: params.agentId, sessionKey: params.sessionKey });
     const thinkingLevel = normalizeOptionalString(entry?.thinkingLevel);
     if (entry?.modelOverrideSource === "auto" && normalizeOptionalString(entry.modelOverride)) {
       return {
@@ -1440,7 +1434,7 @@ export const registerTelegramNativeCommands = ({
           }
         }
 
-        const sessionFileContext = await resolveTelegramCommandSessionFile({
+        const transcriptScopeContext = await resolveTelegramCommandTranscriptScope({
           cfg: runtimeCfg,
           agentId: route.agentId,
           sessionKey: targetSessionKey,
@@ -1456,10 +1450,9 @@ export const registerTelegramNativeCommands = ({
             isAuthorizedSender: commandAuthorized,
             senderIsOwner,
             sessionKey: targetSessionKey,
-            sessionId: sessionFileContext.sessionId,
-            sessionFile: sessionFileContext.sessionFile,
+            sessionId: transcriptScopeContext.sessionId,
             authProfileId:
-              sessionFileContext.authProfileId ?? targetSessionEntry?.authProfileOverride,
+              transcriptScopeContext.authProfileId ?? targetSessionEntry?.authProfileOverride,
             commandBody,
             config: runtimeCfg,
             from,
@@ -1507,7 +1500,7 @@ export const registerTelegramNativeCommands = ({
               linkPreview: runtimeTelegramCfg.linkPreview,
               buttons: telegramResultData?.buttons,
             });
-            recordSentMessage(chatId, progressMessageId, runtimeCfg);
+            recordSentMessage(chatId, progressMessageId, { accountId });
             emitTelegramMessageSentHooks({
               sessionKeyForInternalHooks: targetSessionKey,
               chatId: String(chatId),
