@@ -978,7 +978,7 @@ describe("runMemoryFlushIfNeeded", () => {
     expect(compactCall.contextTokenBudget).toBe(258_000);
   });
 
-  it("uses inherited reserveTokensFloor for Codex-runtime preflight projection with empty agent compaction", async () => {
+  it("uses inherited reserveTokensFloor for preflight projection with empty agent compaction", async () => {
     clearMemoryPluginState();
     const sessionEntry: SessionEntry = {
       sessionId: "session",
@@ -998,7 +998,7 @@ describe("runMemoryFlushIfNeeded", () => {
             {
               id: "codex-worker",
               model: { primary: "openai/gpt-5.5" },
-              models: { "openai/gpt-5.5": { agentRuntime: { id: "codex" } } },
+              models: { "openai/gpt-5.5": { agentRuntime: { id: "pi" } } },
               compaction: {},
             },
           ],
