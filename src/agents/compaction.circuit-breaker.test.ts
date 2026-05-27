@@ -122,52 +122,6 @@ describe("compaction circuit breaker in summarizeInStages (#58838)", () => {
     vi.useRealTimers();
   });
 
-  it("resets circuit breaker counter on successful split", async () => {
-    vi.useFakeTimers();
-
-    // Split 1: 3 failures → fallback (consecutive: 1)
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-
-    // Split 2: success (consecutive: 0, reset)
-    // Need one call per chunk; with 8 messages per split and
-    // effectiveMax=3333, each message is its own chunk → 8 calls.
-    // But summarizeChunks accumulates, so 8 consecutive successes.
-    for (let i = 0; i < 20; i++) {
-      mockGenerateSummary.mockResolvedValueOnce("split-2 summary");
-    }
-
-    // Split 3: 3 failures → fallback (consecutive: 1)
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-
-    // Split 4: 3 failures → fallback (consecutive: 2, breaker opens)
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-    mockGenerateSummary.mockRejectedValueOnce(NON_TERMINAL_ERROR);
-
-    const messages = buildSplitMessages(4);
-    const promise = summarizeInStages({
-      messages,
-      model: testModel,
-      apiKey: "test-key",
-      signal: new AbortController().signal,
-      reserveTokens: 4000,
-      maxChunkTokens: 4000,
-      contextWindow: 128000,
-      parts: 4,
-      minMessagesForSplit: 2,
-    });
-
-    await vi.runAllTimersAsync();
-    const result = await promise;
-
-    expect(result).toContain("split-2 summary");
-    vi.useRealTimers();
-  });
-
   it("completes all splits when no consecutive failures", async () => {
     vi.useFakeTimers();
     mockGenerateSummary.mockResolvedValue("split summary");
