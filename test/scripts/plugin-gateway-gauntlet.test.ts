@@ -332,9 +332,7 @@ describe("plugin gateway gauntlet helpers", () => {
   it("does not count prebuild setup as gauntlet work", () => {
     expect(hasGauntletWorkRows([])).toBe(false);
     expect(hasGauntletWorkRows([{ phase: "prebuild" }])).toBe(false);
-    expect(hasGauntletWorkRows([{ phase: "prebuild" }, { phase: "lifecycle:install" }])).toBe(
-      true,
-    );
+    expect(hasGauntletWorkRows([{ phase: "prebuild" }, { phase: "lifecycle:install" }])).toBe(true);
     expect(hasGauntletWorkRows([{ phase: "slash:help" }])).toBe(true);
     expect(hasGauntletWorkRows([{ phase: "qa:rpc" }])).toBe(true);
   });

@@ -3,10 +3,10 @@ import type { Context, Model } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { createDeepInfraAnthropicCacheWrapper } from "./cache-wrapper.js";
 
-function capturePayload(params: {
-  modelId: string;
-  initialPayload: Record<string, unknown>;
-}): { captured: Record<string, unknown>; baseCalls: number } {
+function capturePayload(params: { modelId: string; initialPayload: Record<string, unknown> }): {
+  captured: Record<string, unknown>;
+  baseCalls: number;
+} {
   let captured: Record<string, unknown> = {};
   let baseCalls = 0;
   const baseStreamFn: StreamFn = (_model, _context, options) => {
