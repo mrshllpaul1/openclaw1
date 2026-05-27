@@ -47,10 +47,12 @@ type RawTranscriptReseedReason =
   | "system-prompt"
   | "mcp"
   | "missing-transcript"
+  | "orphaned-tool-use"
   | "session-expired";
 
 const RAW_TRANSCRIPT_RESEED_ALLOWED_REASONS = new Set<RawTranscriptReseedReason>([
   "missing-transcript",
+  "orphaned-tool-use",
   "system-prompt",
   "mcp",
   "session-expired",
