@@ -265,6 +265,7 @@ export function createCronPromptExecutor(params: {
             });
             return {
               fastMode: fastModeState.mode,
+              fastModeAutoOnSeconds: fastModeState.fastAutoOnSeconds,
             };
           })(),
           verboseLevel: params.resolvedVerboseLevel,

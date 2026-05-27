@@ -115,6 +115,9 @@ function swiftStoredPropertyName(structName: string, key: string): string {
 }
 
 function swiftInitializerName(structName: string, key: string): string {
+  if (structName === "ChatSendParams" && key === "fastMode") {
+    return "fastmodevalue";
+  }
   if (structName === "ChatSendParams" && key === "fast_seconds") {
     return "fastseconds";
   }
@@ -419,7 +422,7 @@ function emitStructCompatibilityInitializer(
   const delegatedArgs = Object.keys(props).map((key) => {
     const propName = swiftInitializerName(name, key);
     if (key === "fastMode") {
-      return "            fastmode: fastmode.map { AnyCodable($0) }";
+      return "            fastmodevalue: fastmode.map { AnyCodable($0) }";
     }
     if (key === "fast_seconds") {
       return `            ${propName}: nil`;

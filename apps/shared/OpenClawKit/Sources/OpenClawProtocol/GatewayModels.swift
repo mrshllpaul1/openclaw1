@@ -6402,7 +6402,7 @@ public struct ChatSendParams: Codable, Sendable {
         sessionid: String?,
         message: String,
         thinking: String?,
-        fastmode: AnyCodable?,
+        fastmodevalue: AnyCodable?,
         fastautoonseconds: Int?,
         deliver: Bool?,
         originatingchannel: String?,
@@ -6419,7 +6419,7 @@ public struct ChatSendParams: Codable, Sendable {
         self.sessionid = sessionid
         self.message = message
         self.thinking = thinking
-        self.fastmodevalue = fastmode
+        self.fastmodevalue = fastmodevalue
         self.fastautoonseconds = fastautoonseconds
         self.deliver = deliver
         self.originatingchannel = originatingchannel
@@ -6456,7 +6456,7 @@ public struct ChatSendParams: Codable, Sendable {
             sessionid: sessionid,
             message: message,
             thinking: thinking,
-            fastmode: fastmode.map { AnyCodable($0) },
+            fastmodevalue: fastmode.map { AnyCodable($0) },
             fastautoonseconds: fastautoonseconds,
             deliver: deliver,
             originatingchannel: originatingchannel,

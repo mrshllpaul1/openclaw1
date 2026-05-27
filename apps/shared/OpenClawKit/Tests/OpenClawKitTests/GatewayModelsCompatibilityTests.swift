@@ -33,13 +33,37 @@ struct GatewayModelsCompatibilityTests {
     }
 
     @Test
+    func chatSendFastModeNilInitializerRemainsUnambiguous() throws {
+        let params = ChatSendParams(
+            sessionkey: "session",
+            sessionid: nil,
+            message: "hello",
+            thinking: nil,
+            fastmode: nil,
+            fastautoonseconds: nil,
+            deliver: nil,
+            originatingchannel: nil,
+            originatingto: nil,
+            originatingaccountid: nil,
+            originatingthreadid: nil,
+            attachments: nil,
+            timeoutms: nil,
+            systeminputprovenance: nil,
+            systemprovenancereceipt: nil,
+            idempotencykey: "id"
+        )
+
+        #expect(params.fastmode == nil)
+    }
+
+    @Test
     func chatSendFastModeRawInitializerEncodesAuto() throws {
         let params = ChatSendParams(
             sessionkey: "session",
             sessionid: nil,
             message: "hello",
             thinking: nil,
-            fastmode: AnyCodable("auto"),
+            fastmodevalue: AnyCodable("auto"),
             fastautoonseconds: nil,
             deliver: nil,
             originatingchannel: nil,
