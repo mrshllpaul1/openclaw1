@@ -176,7 +176,6 @@ async function resolveHelloWithModelDefaults(params: {
   agentCfg?: { reasoningDefault?: "off" | "on" | "stream" };
   cfg?: Parameters<typeof resolveReplyDirectives>[0]["cfg"];
   commandAuthorized?: boolean;
-  hasOneTurnModelOverride?: boolean;
   provider?: string;
   model?: string;
   ctx?: Parameters<typeof buildTestCtx>[0];
@@ -228,7 +227,6 @@ async function resolveHelloWithModelDefaults(params: {
     provider: params.provider ?? "openai",
     model: params.model ?? "gpt-4o-mini",
     hasResolvedHeartbeatModelOverride: false,
-    hasOneTurnModelOverride: params.hasOneTurnModelOverride,
     typing: makeTypingController(),
     opts: undefined,
     skillFilter: undefined,
@@ -348,21 +346,6 @@ describe("resolveReplyDirectives", () => {
       enabled: sessionEntry?.sessionId === "target-session",
     }));
     mocks.resolveReplyExecOverrides.mockReturnValue(undefined);
-  });
-
-  it("passes one-turn model override state into model selection", async () => {
-    await resolveHelloWithModelDefaults({
-      defaultThinking: "off",
-      defaultReasoning: "on",
-      provider: "openai",
-      model: "gpt-4o-mini",
-      hasOneTurnModelOverride: true,
-    });
-
-    const modelSelectionInput = mockCallInput(mocks.createModelSelectionState);
-    expect(modelSelectionInput.provider).toBe("openai");
-    expect(modelSelectionInput.model).toBe("gpt-4o-mini");
-    expect(modelSelectionInput.hasOneTurnModelOverride).toBe(true);
   });
 
   it("clears mixed non-deny exec mode directives from unmentioned group messages", async () => {
