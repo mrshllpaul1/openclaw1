@@ -9,17 +9,25 @@ function readString(value: Record<string, unknown>, key: string): string | undef
 
 export function resolveSubagentThinkingOverride(params: {
   cfg: OpenClawConfig;
+  requesterAgentConfig?: unknown;
   targetAgentConfig?: unknown;
   thinkingOverrideRaw?: string;
+  callerThinkingRaw?: string;
 }) {
+  const requesterSubagents = asOptionalObjectRecord(
+    asOptionalObjectRecord(params.requesterAgentConfig)?.subagents,
+  );
   const targetSubagents = asOptionalObjectRecord(
     asOptionalObjectRecord(params.targetAgentConfig)?.subagents,
   );
   const defaultSubagents = asOptionalObjectRecord(params.cfg.agents?.defaults?.subagents);
   const resolvedThinkingDefaultRaw =
-    readString(targetSubagents ?? {}, "thinking") ?? readString(defaultSubagents ?? {}, "thinking");
+    readString(requesterSubagents ?? {}, "thinking") ??
+    readString(targetSubagents ?? {}, "thinking") ??
+    readString(defaultSubagents ?? {}, "thinking");
 
-  const thinkingCandidateRaw = params.thinkingOverrideRaw || resolvedThinkingDefaultRaw;
+  const thinkingCandidateRaw =
+    params.thinkingOverrideRaw || resolvedThinkingDefaultRaw || params.callerThinkingRaw;
   if (!thinkingCandidateRaw) {
     return {
       status: "ok" as const,
@@ -40,7 +48,7 @@ export function resolveSubagentThinkingOverride(params: {
     status: "ok" as const,
     thinkingOverride: normalizedThinking,
     initialSessionPatch: {
-      thinkingLevel: normalizedThinking === "off" ? null : normalizedThinking,
+      thinkingLevel: normalizedThinking,
     },
   };
 }
