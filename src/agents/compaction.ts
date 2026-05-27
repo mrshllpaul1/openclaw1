@@ -510,7 +510,7 @@ export async function summarizeWithFallback(params: {
 
   // Final fallback: use best available partial summary, otherwise generic note
   if (partialSummaryFallback) {
-    return { text: partialSummaryFallback, isGenericFallback: true };
+    return { text: partialSummaryFallback, isGenericFallback: false };
   }
   return {
     text:
