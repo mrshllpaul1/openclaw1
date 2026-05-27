@@ -631,6 +631,22 @@ async function listNewManagedNpmRootPackageDirs(params: {
     .toSorted((left, right) => left.localeCompare(right));
 }
 
+async function readInstalledPackageManifestVersion(params: {
+  runtime: Awaited<ReturnType<typeof loadPluginInstallRuntime>>;
+  packageDir: string;
+}): Promise<string | null> {
+  const manifestPath = path.join(params.packageDir, "package.json");
+  if (!(await params.runtime.fileExists(manifestPath))) {
+    return null;
+  }
+  try {
+    const manifest = await params.runtime.readJsonFile<PackageManifest>(manifestPath);
+    return typeof manifest.version === "string" ? manifest.version : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveTrustedNpmPackPackageName(packageName: string | undefined):
   | {
       ok: true;
@@ -722,10 +738,17 @@ async function installPluginFromManagedNpmRoot(
   const expectedNpmResolution = reusableNewerDependency?.resolution ?? params.npmResolution;
   const managedDependencySpec = reusableNewerDependency?.dependencySpec ?? params.dependencySpec;
   const installedNewerDependency = reusableNewerDependency?.installed;
+  const installedNewerPackageVersion = reusableNewerDependency
+    ? await readInstalledPackageManifestVersion({
+        runtime,
+        packageDir: installRoot,
+      })
+    : null;
   if (
     reusableNewerDependency &&
     installedNewerDependency?.version === reusableNewerDependency.dependencySpec &&
-    installedNewerDependency.integrity
+    installedNewerDependency.integrity &&
+    installedNewerPackageVersion === reusableNewerDependency.dependencySpec
   ) {
     logger.warn?.(
       `Keeping newer installed ${params.packageName}@${installedNewerDependency.version} instead of downgrading to ${params.npmResolution.version}.`,
