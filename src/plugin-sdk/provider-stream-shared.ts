@@ -48,6 +48,7 @@ function couldStillBePlainTextToolCall(text: string, toolNames: Set<string>): bo
   return (
     trimmed.length === 0 ||
     couldStillBeBracketedToolCall(trimmed, toolNames) ||
+    couldStillBeXmlishFunctionToolCall(trimmed, toolNames) ||
     couldStillBeHarmonyToolCall(trimmed, toolNames)
   );
 }
@@ -68,6 +69,10 @@ function isToolNameChar(char: string | undefined): boolean {
   return Boolean(char && /[A-Za-z0-9_-]/.test(char));
 }
 
+function isXmlishNameChar(char: string | undefined): boolean {
+  return Boolean(char && /[A-Za-z0-9_.:-]/.test(char));
+}
+
 function hasToolNamePrefix(toolNames: Set<string>, prefix: string): boolean {
   for (const toolName of toolNames) {
     if (toolName.startsWith(prefix)) {
@@ -83,6 +88,17 @@ function couldStillBeJsonPayload(text: string, start: number): boolean {
     cursor += 1;
   }
   return cursor >= text.length || text[cursor] === "{";
+}
+
+function couldStillBeXmlishParameterPayload(text: string, start: number): boolean {
+  let cursor = start;
+  while (cursor < text.length && /\s/.test(text[cursor] ?? "")) {
+    cursor += 1;
+  }
+  if (cursor >= text.length) {
+    return true;
+  }
+  return matchesLiteralPrefix(text.slice(cursor).toLowerCase(), "<parameter=");
 }
 
 function couldStillBeBracketedToolCall(text: string, toolNames: Set<string>): boolean {
@@ -109,7 +125,10 @@ function couldStillBeBracketedToolCall(text: string, toolNames: Set<string>): bo
     if (text[cursor] !== "]") {
       return false;
     }
-    return couldStillBeJsonPayload(text, cursor + 1);
+    return (
+      couldStillBeJsonPayload(text, cursor + 1) ||
+      couldStillBeXmlishParameterPayload(text, cursor + 1)
+    );
   }
 
   let cursor = 1;
@@ -135,12 +154,46 @@ function couldStillBeBracketedToolCall(text: string, toolNames: Set<string>): bo
     if (cursor + 1 >= text.length) {
       return true;
     }
-    return couldStillBeJsonPayload(text, text[cursor + 1] === "\n" ? cursor + 2 : cursor + 1);
+    const payloadStart = text[cursor + 1] === "\n" ? cursor + 2 : cursor + 1;
+    return (
+      couldStillBeJsonPayload(text, payloadStart) ||
+      couldStillBeXmlishParameterPayload(text, payloadStart)
+    );
   }
   if (text[cursor] !== "\n") {
     return false;
   }
-  return couldStillBeJsonPayload(text, cursor + 1);
+  return (
+    couldStillBeJsonPayload(text, cursor + 1) ||
+    couldStillBeXmlishParameterPayload(text, cursor + 1)
+  );
+}
+
+function couldStillBeXmlishFunctionToolCall(text: string, toolNames: Set<string>): boolean {
+  const marker = "<function=";
+  const lowerText = text.toLowerCase();
+  if (!matchesLiteralPrefix(lowerText, marker)) {
+    return false;
+  }
+  if (text.length <= marker.length) {
+    return true;
+  }
+
+  let cursor = marker.length;
+  while (isXmlishNameChar(text[cursor])) {
+    cursor += 1;
+  }
+  const name = text.slice(marker.length, cursor);
+  if (!name || !hasToolNamePrefix(toolNames, name)) {
+    return false;
+  }
+  if (cursor >= text.length) {
+    return true;
+  }
+  if (text[cursor] !== ">") {
+    return false;
+  }
+  return couldStillBeXmlishParameterPayload(text, cursor + 1);
 }
 
 function couldStillBeHarmonyToolCall(text: string, toolNames: Set<string>): boolean {

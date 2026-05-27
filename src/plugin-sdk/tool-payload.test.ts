@@ -121,6 +121,84 @@ describe("parseStandalonePlainTextToolCallBlocks", () => {
     ]);
   });
 
+  it("parses serialized parameter XML tool calls", () => {
+    const firstRaw = [
+      "[tool:exec]",
+      "<parameter=command>",
+      'cat /proc/mounts 2>/dev/null | grep -i "libra|rav|openclaw" | head -20',
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const secondRaw = [
+      "<function=exec>",
+      "<parameter=command>",
+      'find / -maxdepth 4 -type d \\( -name "ravdb" -o -name "librav" \\) 2>/dev/null | head -20',
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const raw = [firstRaw, "", secondRaw].join("\n");
+    const blocks = parseStandalonePlainTextToolCallBlocks(raw, {
+      allowedToolNames: ["exec"],
+    });
+
+    expect(blocks).toEqual([
+      {
+        name: "exec",
+        arguments: {
+          command: 'cat /proc/mounts 2>/dev/null | grep -i "libra|rav|openclaw" | head -20',
+        },
+        start: 0,
+        end: firstRaw.length,
+        raw: firstRaw,
+      },
+      {
+        name: "exec",
+        arguments: {
+          command:
+            'find / -maxdepth 4 -type d \\( -name "ravdb" -o -name "librav" \\) 2>/dev/null | head -20',
+        },
+        start: firstRaw.length + 2,
+        end: raw.length,
+        raw: secondRaw,
+      },
+    ]);
+  });
+
+  it("preserves whitespace inside serialized XML parameter values", () => {
+    const raw = [
+      "<function=write>",
+      "<parameter=content>",
+      "  first line",
+      "  second line",
+      "",
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const blocks = parseStandalonePlainTextToolCallBlocks(raw, {
+      allowedToolNames: ["write"],
+    });
+
+    expect(blocks?.[0]?.arguments).toEqual({
+      content: "  first line\n  second line\n",
+    });
+  });
+
+  it("finds XML parameter close tags without lowercased string offsets", () => {
+    const dottedCapitalI = "\u0130";
+    const raw = [
+      "<function=write>",
+      "<parameter=content>",
+      dottedCapitalI,
+      "</parameter>",
+      "</function>",
+    ].join("\n");
+    const blocks = parseStandalonePlainTextToolCallBlocks(raw, {
+      allowedToolNames: ["write"],
+    });
+
+    expect(blocks?.[0]?.arguments).toEqual({ content: dottedCapitalI });
+  });
+
   it("respects allowed tool names for Harmony calls", () => {
     const blocks = parseStandalonePlainTextToolCallBlocks(
       'commentary to=write code {"path":"/tmp/file.txt","content":"x"}',
@@ -183,5 +261,21 @@ describe("stripPlainTextToolCallBlocks", () => {
         ].join("\n"),
       ),
     ).toBe("before\n\nafter");
+  });
+
+  it("keeps legacy bracketed XML parameter blocks scrubbed", () => {
+    expect(
+      stripPlainTextToolCallBlocks(
+        [
+          "before",
+          "[exec]",
+          "<parameter=command>",
+          "pwd",
+          "</parameter>",
+          "</function>",
+          "after",
+        ].join("\n"),
+      ),
+    ).toBe("before\nafter");
   });
 });
