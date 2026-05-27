@@ -219,6 +219,33 @@ export function createTelegramBotCore(
     }
   });
 
+  const resolveFinalButtonAckText = (data?: string | null) => {
+    const value = data?.trim();
+    if (value === "Proceed" || value === "action:proceed") {
+      return "Proceeding...";
+    }
+    if (value === "Status, including recommended next steps?" || value === "action:status") {
+      return "Checking status...";
+    }
+    if (
+      value === "Provide recommendation" ||
+      value === "action:recommend" ||
+      value === "action:recommendation"
+    ) {
+      return "Preparing recommendation...";
+    }
+    return null;
+  };
+
+  bot.use(async (ctx, next) => {
+    const callback = ctx.update?.callback_query;
+    const ackText = resolveFinalButtonAckText(callback?.data);
+    if (callback?.id && ackText) {
+      await Promise.allSettled([bot.api.answerCallbackQuery(callback.id, { text: ackText })]);
+    }
+    await next();
+  });
+
   bot.use(botRuntime.sequentialize(getTelegramSequentialKey));
 
   const rawUpdateLogger = createSubsystemLogger("gateway/channels/telegram/raw-update");
