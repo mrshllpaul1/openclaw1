@@ -27,7 +27,7 @@ console.log('Expected: All splits succeed, merge is called\n');
 console.log('=== Running Vitest Tests ===\n');
 
 // Run the actual tests
-const { execSync } = await import('child_process');
+const { execSync } = await import('node:child_process');
 try {
   const output = execSync(
     'pnpm test src/agents/compaction.circuit-breaker.test.ts',
