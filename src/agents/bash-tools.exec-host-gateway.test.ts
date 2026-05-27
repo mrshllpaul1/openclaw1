@@ -838,6 +838,300 @@ EOF`,
     }
   });
 
+  it("fails closed for cwd-changing shell script chains", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-shell-script-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "run.sh"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh run.sh",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh run.sh",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult?.details.status).toBe("failed");
+      expect(JSON.stringify(result.pendingResult)).toContain(
+        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
+      );
+      expect(runExecProcessMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell script chains", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-script-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "./run.sh"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh -c ./run.sh",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh -c ./run.sh",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult?.details.status).toBe("failed");
+      expect(JSON.stringify(result.pendingResult)).toContain(
+        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
+      );
+      expect(runExecProcessMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell env script chains", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-env-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "env ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh -c 'env ./run.sh'",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh -c 'env ./run.sh'",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult?.details.status).toBe("failed");
+      expect(JSON.stringify(result.pendingResult)).toContain(
+        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
+      );
+      expect(runExecProcessMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell source script chains", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-source-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", ". ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh -c '. ./run.sh'",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh -c '. ./run.sh'",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult?.details.status).toBe("failed");
+      expect(JSON.stringify(result.pendingResult)).toContain(
+        "SYSTEM_RUN_DENIED: approval cannot safely bind this interpreter/runtime command",
+      );
+      expect(runExecProcessMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell exec script chains", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-exec-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "exec ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh -c 'exec ./run.sh'",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh -c 'exec ./run.sh'",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult?.details.status).toBe("failed");
+      expect(JSON.stringify(result.pendingResult)).toContain(
+        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
+      );
+      expect(runExecProcessMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell exec env script chains", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-exec-env-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "exec env ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh -c 'exec env ./run.sh'",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh -c 'exec env ./run.sh'",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult?.details.status).toBe("failed");
+      expect(JSON.stringify(result.pendingResult)).toContain(
+        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
+      );
+      expect(runExecProcessMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell command script chains", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-command-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "command ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh -c 'command ./run.sh'",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh -c 'command ./run.sh'",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult?.details.status).toBe("failed");
+      expect(JSON.stringify(result.pendingResult)).toContain(
+        "SYSTEM_RUN_DENIED: approval requires an existing script operand",
+      );
+      expect(runExecProcessMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("allows cwd-changing chains without mutable script operands", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-non-script-"));
     try {
@@ -868,6 +1162,44 @@ EOF`,
       expect(result.pendingResult).toBeUndefined();
       expect(result.deniedResult).toBeUndefined();
       expect(result.execCommandOverride).toBe("cd other && ls");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("allows cwd-changing inline shell chains without mutable script operands", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-gateway-cwd-inline-echo-"));
+    try {
+      fs.mkdirSync(path.join(tmp, "other"));
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "echo ok"] },
+        ],
+        segmentAllowlistEntries: [
+          { pattern: "cd *", source: "allow-always" },
+          { pattern: "sh *", source: "allow-always" },
+        ],
+      });
+      buildEnforcedShellCommandMock.mockReturnValue({
+        ok: true,
+        command: "cd other && sh -c 'echo ok'",
+      });
+      hasDurableExecApprovalMock.mockReturnValue(true);
+      requiresExecApprovalMock.mockReturnValue(false);
+
+      const result = await runGatewayAllowlist({
+        command: "cd other && sh -c 'echo ok'",
+        workdir: tmp,
+        ask: "on-miss",
+      });
+
+      expect(result.pendingResult).toBeUndefined();
+      expect(result.deniedResult).toBeUndefined();
+      expect(result.execCommandOverride).toBe("cd other && sh -c 'echo ok'");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

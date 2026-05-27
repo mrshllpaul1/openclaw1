@@ -870,6 +870,398 @@ describe("executeNodeHostCommand", () => {
     );
   });
 
+  it("fails closed for cwd-changing shell script chains before node approval", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-node-cwd-shell-script-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      resolveExecHostApprovalContextMock.mockReturnValue({
+        approvals: { allowlist: [], file: { version: 1, agents: {} } },
+        hostSecurity: "allowlist",
+        hostAsk: "on-miss",
+        askFallback: "deny",
+      });
+      parsePreparedSystemRunPayloadMock.mockReturnValue({
+        plan: {
+          ...preparedPlan,
+          argv: ["/bin/sh", "-lc", "cd other && sh run.sh"],
+          cwd: tmp,
+          commandText: "/bin/sh -lc 'cd other && sh run.sh'",
+          commandPreview: "cd other && sh run.sh",
+          mutableFileOperand: null,
+        },
+      });
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "run.sh"] },
+        ],
+        segmentAllowlistEntries: [],
+      });
+
+      const result = await executeNodeHostCommand({
+        command: "cd other && sh run.sh",
+        workdir: tmp,
+        env: {},
+        security: "allowlist",
+        ask: "on-miss",
+        defaultTimeoutSec: 30,
+        approvalRunningNoticeMs: 0,
+        warnings: [],
+        agentId: "requested-agent",
+        sessionKey: "requested-session",
+      });
+
+      expect(result.details?.status).toBe("failed");
+      expect(JSON.stringify(result.content)).toContain(
+        "SYSTEM_RUN_DENIED: node exec approval requires system.run.prepare to return mutable script operand binding",
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell script chains before node approval", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-node-cwd-inline-script-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      resolveExecHostApprovalContextMock.mockReturnValue({
+        approvals: { allowlist: [], file: { version: 1, agents: {} } },
+        hostSecurity: "allowlist",
+        hostAsk: "on-miss",
+        askFallback: "deny",
+      });
+      parsePreparedSystemRunPayloadMock.mockReturnValue({
+        plan: {
+          ...preparedPlan,
+          argv: ["/bin/sh", "-lc", "cd other && sh -c ./run.sh"],
+          cwd: tmp,
+          commandText: "/bin/sh -lc 'cd other && sh -c ./run.sh'",
+          commandPreview: "cd other && sh -c ./run.sh",
+          mutableFileOperand: null,
+        },
+      });
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "./run.sh"] },
+        ],
+        segmentAllowlistEntries: [],
+      });
+
+      const result = await executeNodeHostCommand({
+        command: "cd other && sh -c ./run.sh",
+        workdir: tmp,
+        env: {},
+        security: "allowlist",
+        ask: "on-miss",
+        defaultTimeoutSec: 30,
+        approvalRunningNoticeMs: 0,
+        warnings: [],
+        agentId: "requested-agent",
+        sessionKey: "requested-session",
+      });
+
+      expect(result.details?.status).toBe("failed");
+      expect(JSON.stringify(result.content)).toContain(
+        "SYSTEM_RUN_DENIED: node exec approval requires system.run.prepare to return mutable script operand binding",
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell env script chains before node approval", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-node-cwd-inline-env-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      resolveExecHostApprovalContextMock.mockReturnValue({
+        approvals: { allowlist: [], file: { version: 1, agents: {} } },
+        hostSecurity: "allowlist",
+        hostAsk: "on-miss",
+        askFallback: "deny",
+      });
+      parsePreparedSystemRunPayloadMock.mockReturnValue({
+        plan: {
+          ...preparedPlan,
+          argv: ["/bin/sh", "-lc", "cd other && sh -c 'env ./run.sh'"],
+          cwd: tmp,
+          commandText: "/bin/sh -lc \"cd other && sh -c 'env ./run.sh'\"",
+          commandPreview: "cd other && sh -c 'env ./run.sh'",
+          mutableFileOperand: null,
+        },
+      });
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "env ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [],
+      });
+
+      const result = await executeNodeHostCommand({
+        command: "cd other && sh -c 'env ./run.sh'",
+        workdir: tmp,
+        env: {},
+        security: "allowlist",
+        ask: "on-miss",
+        defaultTimeoutSec: 30,
+        approvalRunningNoticeMs: 0,
+        warnings: [],
+        agentId: "requested-agent",
+        sessionKey: "requested-session",
+      });
+
+      expect(result.details?.status).toBe("failed");
+      expect(JSON.stringify(result.content)).toContain(
+        "SYSTEM_RUN_DENIED: node exec approval requires system.run.prepare to return mutable script operand binding",
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell source script chains before node approval", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-node-cwd-inline-source-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      resolveExecHostApprovalContextMock.mockReturnValue({
+        approvals: { allowlist: [], file: { version: 1, agents: {} } },
+        hostSecurity: "allowlist",
+        hostAsk: "on-miss",
+        askFallback: "deny",
+      });
+      parsePreparedSystemRunPayloadMock.mockReturnValue({
+        plan: {
+          ...preparedPlan,
+          argv: ["/bin/sh", "-lc", "cd other && sh -c '. ./run.sh'"],
+          cwd: tmp,
+          commandText: "/bin/sh -lc \"cd other && sh -c '. ./run.sh'\"",
+          commandPreview: "cd other && sh -c '. ./run.sh'",
+          mutableFileOperand: null,
+        },
+      });
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", ". ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [],
+      });
+
+      const result = await executeNodeHostCommand({
+        command: "cd other && sh -c '. ./run.sh'",
+        workdir: tmp,
+        env: {},
+        security: "allowlist",
+        ask: "on-miss",
+        defaultTimeoutSec: 30,
+        approvalRunningNoticeMs: 0,
+        warnings: [],
+        agentId: "requested-agent",
+        sessionKey: "requested-session",
+      });
+
+      expect(result.details?.status).toBe("failed");
+      expect(JSON.stringify(result.content)).toContain(
+        "SYSTEM_RUN_DENIED: node exec approval requires system.run.prepare to return mutable script operand binding",
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell exec script chains before node approval", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-node-cwd-inline-exec-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      resolveExecHostApprovalContextMock.mockReturnValue({
+        approvals: { allowlist: [], file: { version: 1, agents: {} } },
+        hostSecurity: "allowlist",
+        hostAsk: "on-miss",
+        askFallback: "deny",
+      });
+      parsePreparedSystemRunPayloadMock.mockReturnValue({
+        plan: {
+          ...preparedPlan,
+          argv: ["/bin/sh", "-lc", "cd other && sh -c 'exec ./run.sh'"],
+          cwd: tmp,
+          commandText: "/bin/sh -lc \"cd other && sh -c 'exec ./run.sh'\"",
+          commandPreview: "cd other && sh -c 'exec ./run.sh'",
+          mutableFileOperand: null,
+        },
+      });
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "exec ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [],
+      });
+
+      const result = await executeNodeHostCommand({
+        command: "cd other && sh -c 'exec ./run.sh'",
+        workdir: tmp,
+        env: {},
+        security: "allowlist",
+        ask: "on-miss",
+        defaultTimeoutSec: 30,
+        approvalRunningNoticeMs: 0,
+        warnings: [],
+        agentId: "requested-agent",
+        sessionKey: "requested-session",
+      });
+
+      expect(result.details?.status).toBe("failed");
+      expect(JSON.stringify(result.content)).toContain(
+        "SYSTEM_RUN_DENIED: node exec approval requires system.run.prepare to return mutable script operand binding",
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell exec env script chains before node approval", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-node-cwd-inline-exec-env-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      resolveExecHostApprovalContextMock.mockReturnValue({
+        approvals: { allowlist: [], file: { version: 1, agents: {} } },
+        hostSecurity: "allowlist",
+        hostAsk: "on-miss",
+        askFallback: "deny",
+      });
+      parsePreparedSystemRunPayloadMock.mockReturnValue({
+        plan: {
+          ...preparedPlan,
+          argv: ["/bin/sh", "-lc", "cd other && sh -c 'exec env ./run.sh'"],
+          cwd: tmp,
+          commandText: "/bin/sh -lc \"cd other && sh -c 'exec env ./run.sh'\"",
+          commandPreview: "cd other && sh -c 'exec env ./run.sh'",
+          mutableFileOperand: null,
+        },
+      });
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "exec env ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [],
+      });
+
+      const result = await executeNodeHostCommand({
+        command: "cd other && sh -c 'exec env ./run.sh'",
+        workdir: tmp,
+        env: {},
+        security: "allowlist",
+        ask: "on-miss",
+        defaultTimeoutSec: 30,
+        approvalRunningNoticeMs: 0,
+        warnings: [],
+        agentId: "requested-agent",
+        sessionKey: "requested-session",
+      });
+
+      expect(result.details?.status).toBe("failed");
+      expect(JSON.stringify(result.content)).toContain(
+        "SYSTEM_RUN_DENIED: node exec approval requires system.run.prepare to return mutable script operand binding",
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed for cwd-changing inline shell command script chains before node approval", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-node-cwd-inline-command-"));
+    try {
+      const otherDir = path.join(tmp, "other");
+      fs.mkdirSync(otherDir);
+      fs.writeFileSync(path.join(otherDir, "run.sh"), "#!/bin/sh\necho other\n");
+      resolveExecHostApprovalContextMock.mockReturnValue({
+        approvals: { allowlist: [], file: { version: 1, agents: {} } },
+        hostSecurity: "allowlist",
+        hostAsk: "on-miss",
+        askFallback: "deny",
+      });
+      parsePreparedSystemRunPayloadMock.mockReturnValue({
+        plan: {
+          ...preparedPlan,
+          argv: ["/bin/sh", "-lc", "cd other && sh -c 'command ./run.sh'"],
+          cwd: tmp,
+          commandText: "/bin/sh -lc \"cd other && sh -c 'command ./run.sh'\"",
+          commandPreview: "cd other && sh -c 'command ./run.sh'",
+          mutableFileOperand: null,
+        },
+      });
+      evaluateShellAllowlistMock.mockReturnValue({
+        allowlistMatches: [],
+        analysisOk: true,
+        allowlistSatisfied: true,
+        segments: [
+          { resolution: null, argv: ["cd", "other"] },
+          { resolution: null, argv: ["sh", "-c", "command ./run.sh"] },
+        ],
+        segmentAllowlistEntries: [],
+      });
+
+      const result = await executeNodeHostCommand({
+        command: "cd other && sh -c 'command ./run.sh'",
+        workdir: tmp,
+        env: {},
+        security: "allowlist",
+        ask: "on-miss",
+        defaultTimeoutSec: 30,
+        approvalRunningNoticeMs: 0,
+        warnings: [],
+        agentId: "requested-agent",
+        sessionKey: "requested-session",
+      });
+
+      expect(result.details?.status).toBe("failed");
+      expect(JSON.stringify(result.content)).toContain(
+        "SYSTEM_RUN_DENIED: node exec approval requires system.run.prepare to return mutable script operand binding",
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("requests human approval when node auto-review asks on an approval miss", async () => {
     const warnings: string[] = [];
     defaultExecAutoReviewerMock.mockResolvedValueOnce({

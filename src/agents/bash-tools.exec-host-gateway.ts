@@ -404,6 +404,7 @@ export async function processGatewayAllowlist(
   const mutableScriptApprovalBindings = resolveMutableScriptApprovalBindings({
     cwd: params.workdir,
     segments: allowlistEval.segments,
+    segmentGroups: allowlistEval.segmentGroups,
   });
   const requiresMutableScriptApproval =
     (!mutableScriptApprovalBindings.ok || mutableScriptApprovalBindings.bindings.length > 0) &&

@@ -335,6 +335,7 @@ export async function analyzeNodeApprovalRequirement(params: {
   const localMutableScriptApprovalBindings = resolveMutableScriptApprovalBindings({
     cwd: params.prepared.cwd ?? params.request.workdir,
     segments: baseAllowlistEval.segments,
+    segmentGroups: baseAllowlistEval.segmentGroups,
   });
   let mutableScriptApprovalBindings:
     | { ok: true; bindings: MutableScriptApprovalBinding[] }
