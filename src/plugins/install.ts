@@ -495,6 +495,7 @@ async function resolveReusableNewerManagedDependency(params: {
   packageName: string;
   requestedResolution: NpmSpecResolution;
   mode: "install" | "update";
+  timeoutMs: number;
 }): Promise<{
   dependencySpec: string;
   installed: ManagedNpmRootInstalledDependency | null;
@@ -505,18 +506,22 @@ async function resolveReusableNewerManagedDependency(params: {
     return null;
   }
   let dependencySpec: string | undefined;
-  let installed: ManagedNpmRootInstalledDependency | null;
+  let installed: ManagedNpmRootInstalledDependency | null = null;
   try {
     dependencySpec = await readManagedNpmRootDependencySpec({
       npmRoot: params.npmRoot,
       packageName: params.packageName,
     });
+  } catch {
+    return null;
+  }
+  try {
     installed = await readManagedNpmRootInstalledDependency({
       npmRoot: params.npmRoot,
       packageName: params.packageName,
     });
   } catch {
-    return null;
+    installed = null;
   }
   if (!dependencySpec) {
     return null;
@@ -524,15 +529,40 @@ async function resolveReusableNewerManagedDependency(params: {
   if (compareNpmSemver(dependencySpec, requestedVersion) <= 0) {
     return null;
   }
+  const preservedSpec = `${params.packageName}@${dependencySpec}`;
+  let preservedResolution: NpmSpecResolution = {
+    name: params.requestedResolution.name ?? params.packageName,
+    version: dependencySpec,
+    resolvedSpec: preservedSpec,
+  };
+  if (installed?.version === dependencySpec) {
+    if (installed.integrity) {
+      preservedResolution = {
+        ...preservedResolution,
+        integrity: installed.integrity,
+      };
+    }
+  } else {
+    const metadataResult = await resolveNpmSpecMetadata({
+      spec: preservedSpec,
+      timeoutMs: params.timeoutMs,
+    });
+    preservedResolution = metadataResult.ok
+      ? metadataResult.metadata
+      : {
+          name: params.requestedResolution.name ?? params.packageName,
+          version: dependencySpec,
+          resolvedSpec: preservedSpec,
+        };
+  }
   return {
     dependencySpec,
     installed,
     resolution: {
-      ...params.requestedResolution,
-      name: params.requestedResolution.name ?? params.packageName,
+      ...preservedResolution,
+      name: preservedResolution.name ?? params.packageName,
       version: dependencySpec,
-      resolvedSpec: `${params.packageName}@${dependencySpec}`,
-      ...(installed?.integrity ? { integrity: installed.integrity } : {}),
+      resolvedSpec: preservedResolution.resolvedSpec ?? preservedSpec,
     },
   };
 }
@@ -679,6 +709,7 @@ async function installPluginFromManagedNpmRoot(
     packageName: params.packageName,
     requestedResolution: params.npmResolution,
     mode: effectiveMode,
+    timeoutMs,
   });
   const expectedNpmResolution = reusableNewerDependency?.resolution ?? params.npmResolution;
   const managedDependencySpec = reusableNewerDependency?.dependencySpec ?? params.dependencySpec;
