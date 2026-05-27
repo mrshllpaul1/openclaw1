@@ -92,12 +92,28 @@ const DOAS_STANDALONE_OPTIONS = new Set(["-L", "-n", "-s"]);
 const EXEC_OPTIONS_WITH_VALUE = new Set(["-a"]);
 const EXEC_STANDALONE_OPTIONS = new Set(["-c", "-l"]);
 
+export function envAssignmentName(token: string): string | null {
+  return /^([A-Za-z_][A-Za-z0-9_]*)=/u.exec(token)?.[1] ?? null;
+}
+
 export function isEnvAssignmentToken(token: string): boolean {
-  return /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(token);
+  return envAssignmentName(token) !== null;
+}
+
+export function shellAssignmentName(token: string): string | null {
+  return /^([A-Za-z_][A-Za-z0-9_]*)(?:\+)?=/u.exec(token)?.[1] ?? null;
 }
 
 function optionName(token: string): string {
   return token.split("=", 1)[0] ?? token;
+}
+
+export function envInvocationChangesPath(argv: readonly string[]): boolean {
+  if (normalizeExecutableToken(argv[0] ?? "") !== "env") {
+    return false;
+  }
+  const parsed = parseEnvInvocationPrelude(Array.from(argv));
+  return parsed?.pathMutation ?? false;
 }
 
 type ParsedCarrierOption = {
@@ -193,23 +209,40 @@ function findParsedCarrierOption(
   return options.find((option) => names.has(option.name));
 }
 
+type ResolvedEnvSplitPayload = {
+  argv: string[];
+  pathMutation: boolean;
+};
+
 function resolveEnvSplitPayload(
   payload: string,
   trailingArgv: string[],
   depth: number,
-): string[] | null {
+): ResolvedEnvSplitPayload | null {
   const innerArgv = splitShellArgs(payload);
   if (!innerArgv || innerArgv.length === 0) {
     return null;
   }
   const carriedArgv = [...innerArgv, ...trailingArgv];
-  return resolveEnvCarriedArgv(["env", ...carriedArgv], depth + 1) ?? carriedArgv;
+  const nestedEnvArgv = ["env", ...carriedArgv];
+  const parsed = parseEnvInvocationPrelude(nestedEnvArgv, depth + 1);
+  if (!parsed) {
+    return {
+      argv: carriedArgv,
+      pathMutation: false,
+    };
+  }
+  return {
+    argv: parsed.splitArgv ?? nestedEnvArgv.slice(parsed.commandIndex),
+    pathMutation: parsed.pathMutation,
+  };
 }
 
 export type ParsedEnvInvocationPrelude = {
   assignmentKeys: string[];
   commandIndex: number;
   splitArgv?: string[];
+  pathMutation: boolean;
   usesModifiers: boolean;
 };
 
@@ -222,6 +255,7 @@ export function parseEnvInvocationPrelude(
   }
   let usesModifiers = false;
   const assignmentKeys: string[] = [];
+  let pathMutation = false;
   for (let index = 1; index < argv.length; index += 1) {
     const token = argv[index] ?? "";
     if (!token) {
@@ -231,13 +265,15 @@ export function parseEnvInvocationPrelude(
       usesModifiers = true;
       const delimiter = token.indexOf("=");
       if (delimiter > 0) {
-        assignmentKeys.push(token.slice(0, delimiter));
+        const key = token.slice(0, delimiter);
+        assignmentKeys.push(key);
+        pathMutation = pathMutation || key.toUpperCase() === "PATH";
       }
       continue;
     }
     if (token === "--" || token === "-") {
       return index + 1 < argv.length
-        ? { assignmentKeys, commandIndex: index + 1, usesModifiers }
+        ? { assignmentKeys, commandIndex: index + 1, pathMutation, usesModifiers }
         : null;
     }
     if (token.startsWith("-")) {
@@ -246,6 +282,7 @@ export function parseEnvInvocationPrelude(
         return null;
       }
       usesModifiers = true;
+      pathMutation = pathMutation || option.some((parsedOption) => parsedOption.name === "-P");
       const splitStringOption = findParsedCarrierOption(option, ENV_SPLIT_STRING_OPTIONS);
       if (splitStringOption) {
         const payloadIndex = splitStringOption.inlineValue === undefined ? index + 1 : index;
@@ -259,7 +296,8 @@ export function parseEnvInvocationPrelude(
           ? {
               assignmentKeys,
               commandIndex: trailingIndex,
-              splitArgv,
+              splitArgv: splitArgv.argv,
+              pathMutation: pathMutation || splitArgv.pathMutation,
               usesModifiers,
             }
           : null;
@@ -270,7 +308,7 @@ export function parseEnvInvocationPrelude(
       }
       continue;
     }
-    return { assignmentKeys, commandIndex: index, usesModifiers };
+    return { assignmentKeys, commandIndex: index, pathMutation, usesModifiers };
   }
   return null;
 }

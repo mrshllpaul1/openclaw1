@@ -705,6 +705,7 @@ export type ExecAllowlistAnalysis = {
   allowlistSatisfied: boolean;
   allowlistMatches: ExecAllowlistEntry[];
   segments: ExecCommandSegment[];
+  segmentGroups: ExecCommandSegment[][];
   segmentAllowlistEntries: Array<ExecAllowlistEntry | null>;
   segmentSatisfiedBy: ExecSegmentSatisfiedBy[];
 };
@@ -1107,6 +1108,7 @@ export function evaluateShellAllowlist(
     allowlistSatisfied: false,
     allowlistMatches: [],
     segments: [],
+    segmentGroups: [],
     segmentAllowlistEntries: [],
     segmentSatisfiedBy: [],
   });
@@ -1136,6 +1138,7 @@ export function evaluateShellAllowlist(
       allowlistSatisfied: evaluation.allowlistSatisfied,
       allowlistMatches: evaluation.allowlistMatches,
       segments: analysis.segments,
+      segmentGroups: analysis.chains ?? [analysis.segments],
       segmentAllowlistEntries: evaluation.segmentAllowlistEntries,
       segmentSatisfiedBy: evaluation.segmentSatisfiedBy,
     };
@@ -1166,11 +1169,13 @@ export function evaluateShellAllowlist(
   }>;
   const allowlistMatches: ExecAllowlistEntry[] = [];
   const segments: ExecCommandSegment[] = [];
+  const segmentGroups: ExecCommandSegment[][] = [];
   const segmentAllowlistEntries: Array<ExecAllowlistEntry | null> = [];
   const segmentSatisfiedBy: ExecSegmentSatisfiedBy[] = [];
 
   for (const { analysis, evaluation } of finalizedEvaluations) {
     segments.push(...analysis.segments);
+    segmentGroups.push(analysis.segments);
     allowlistMatches.push(...evaluation.allowlistMatches);
     segmentAllowlistEntries.push(...evaluation.segmentAllowlistEntries);
     segmentSatisfiedBy.push(...evaluation.segmentSatisfiedBy);
@@ -1180,6 +1185,7 @@ export function evaluateShellAllowlist(
         allowlistSatisfied: false,
         allowlistMatches,
         segments,
+        segmentGroups,
         segmentAllowlistEntries,
         segmentSatisfiedBy,
       };
@@ -1191,6 +1197,7 @@ export function evaluateShellAllowlist(
     allowlistSatisfied: true,
     allowlistMatches,
     segments,
+    segmentGroups,
     segmentAllowlistEntries,
     segmentSatisfiedBy,
   };
