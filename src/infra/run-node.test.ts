@@ -59,6 +59,8 @@ const DIST_RUNTIME_EXTENSION_SKILL = "dist-runtime/extensions/demo/skills/SKILL.
 const DIST_OPENCLAW_ALIAS_PACKAGE = "dist/extensions/node_modules/openclaw/package.json";
 const DIST_OPENCLAW_ALIAS_PLUGIN_SDK_INDEX =
   "dist/extensions/node_modules/openclaw/plugin-sdk/index.js";
+const DIST_OPENCLAW_ALIAS_PLUGIN_SDK_STRING_COERCE =
+  "dist/extensions/node_modules/openclaw/plugin-sdk/string-coerce-runtime.js";
 const DIFFS_PACKAGE = "extensions/diffs/package.json";
 const DIFFS_VIEWER_RUNTIME_SOURCE = "extensions/diffs/assets/viewer-runtime.js";
 const DIST_DIFFS_VIEWER_RUNTIME = "dist/extensions/diffs/assets/viewer-runtime.js";
@@ -123,6 +125,11 @@ function createFakeProcess() {
   }) as unknown as NodeJS.Process;
 }
 
+// Launcher plumbing tests do not need the real runtime artifact copier.
+async function skipRuntimePostBuild(): Promise<void> {
+  return;
+}
+
 function firstMockCall<T extends unknown[]>(mock: { mock: { calls: T[] } }): T | undefined {
   return mock.mock.calls[0];
 }
@@ -185,18 +192,22 @@ async function expectPathMissing(targetPath: string): Promise<void> {
 }
 
 async function writeProjectFiles(tmp: string, files: Record<string, string>) {
-  for (const [relativePath, contents] of Object.entries(files)) {
-    const absolutePath = resolvePath(tmp, relativePath);
-    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-    await fs.writeFile(absolutePath, contents, "utf-8");
-  }
+  await Promise.all(
+    Object.entries(files).map(async ([relativePath, contents]) => {
+      const absolutePath = resolvePath(tmp, relativePath);
+      await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+      await fs.writeFile(absolutePath, contents, "utf-8");
+    }),
+  );
 }
 
 async function touchProjectFiles(tmp: string, relativePaths: string[], time: Date) {
-  for (const relativePath of relativePaths) {
-    const absolutePath = resolvePath(tmp, relativePath);
-    await fs.utimes(absolutePath, time, time);
-  }
+  await Promise.all(
+    relativePaths.map(async (relativePath) => {
+      const absolutePath = resolvePath(tmp, relativePath);
+      await fs.utimes(absolutePath, time, time);
+    }),
+  );
 }
 
 async function setupTrackedProject(
@@ -397,6 +408,7 @@ describe("run-node script", () => {
             OPENCLAW_RUNNER_LOG: "0",
           },
           spawn,
+          runRuntimePostBuild: skipRuntimePostBuild,
           execPath: process.execPath,
           platform: process.platform,
         });
@@ -489,6 +501,7 @@ describe("run-node script", () => {
           OPENCLAW_RUNNER_LOG: "0",
         },
         spawn,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
       });
@@ -545,6 +558,7 @@ describe("run-node script", () => {
         spawn,
         stderr: mutedStream,
         stdout: mutedStream,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
       } as Parameters<typeof runNodeMain>[0] & { stdout: NodeJS.WriteStream });
@@ -556,6 +570,69 @@ describe("run-node script", () => {
       expect(spawnCalls.at(-1)?.args).toEqual(["openclaw.mjs", "status"]);
       expect(spawnCalls.at(-1)?.env.OPENCLAW_RUN_NODE_OUTPUT_LOG).toBe(outputPath);
       expect(spawnCalls.at(-1)?.stdio).toEqual(["inherit", "pipe", "pipe"]);
+    });
+  });
+
+  it("routes local build stdout to stderr before JSON command output", async () => {
+    await withTempDir({ prefix: "openclaw-run-node-" }, async (tmp) => {
+      await writeRuntimePostBuildScaffold(tmp);
+      const outputPath = path.join(tmp, ".artifacts", "run-node", "output.log");
+      const spawn = (_cmd: string, args: string[]) => {
+        if (args[0] === "scripts/bundled-plugin-assets.mjs") {
+          return createPipedExitedProcess({
+            stdout: "asset stdout\n",
+            stderr: "asset stderr\n",
+          });
+        }
+        if (args[0] === "scripts/tsdown-build.mjs") {
+          return createPipedExitedProcess({
+            stdout: "build stdout\n",
+            stderr: "build stderr\n",
+          });
+        }
+        return createPipedExitedProcess({ stdout: '{"plugins":[]}\n' });
+      };
+      const stdoutChunks: string[] = [];
+      const stderrChunks: string[] = [];
+      const stdout = {
+        write: (chunk: string | Buffer) => {
+          stdoutChunks.push(String(chunk));
+          return true;
+        },
+      } as unknown as NodeJS.WriteStream;
+      const stderr = {
+        write: (chunk: string | Buffer) => {
+          stderrChunks.push(String(chunk));
+          return true;
+        },
+      } as unknown as NodeJS.WriteStream;
+
+      const exitCode = await runNodeMain({
+        cwd: tmp,
+        args: ["plugins", "list", "--json"],
+        env: {
+          ...process.env,
+          OPENCLAW_FORCE_BUILD: "1",
+          OPENCLAW_RUNNER_LOG: "0",
+          OPENCLAW_RUN_NODE_OUTPUT_LOG: outputPath,
+        },
+        spawn,
+        stdout,
+        stderr,
+        runRuntimePostBuild: skipRuntimePostBuild,
+        execPath: process.execPath,
+        platform: process.platform,
+      } as Parameters<typeof runNodeMain>[0] & {
+        stdout: NodeJS.WriteStream;
+        stderr: NodeJS.WriteStream;
+      });
+
+      expect(exitCode).toBe(0);
+      expect(stdoutChunks.join("")).toBe('{"plugins":[]}\n');
+      expect(stderrChunks.join("")).toContain("asset stdout\n");
+      expect(stderrChunks.join("")).toContain("asset stderr\n");
+      expect(stderrChunks.join("")).toContain("build stdout\n");
+      expect(stderrChunks.join("")).toContain("build stderr\n");
     });
   });
 
@@ -598,6 +675,7 @@ describe("run-node script", () => {
         spawn,
         stderr,
         stdout,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
       } as Parameters<typeof runNodeMain>[0] & { stdout: NodeJS.WriteStream });
@@ -655,6 +733,7 @@ describe("run-node script", () => {
         },
         spawn,
         spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
         process: createFakeProcess(),
@@ -714,6 +793,7 @@ describe("run-node script", () => {
         },
         spawn,
         spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
         process: createFakeProcess(),
@@ -756,6 +836,7 @@ describe("run-node script", () => {
         },
         spawn,
         spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
       });
@@ -790,6 +871,7 @@ describe("run-node script", () => {
         spawn,
         stderr: mutedStream,
         stdout: mutedStream,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
       } as Parameters<typeof runNodeMain>[0] & { stdout: NodeJS.WriteStream });
@@ -822,6 +904,7 @@ describe("run-node script", () => {
         spawn,
         stderr: mutedStream,
         stdout: mutedStream,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
         platform: process.platform,
       } as Parameters<typeof runNodeMain>[0] & { stdout: NodeJS.WriteStream });
@@ -847,7 +930,12 @@ describe("run-node script", () => {
         gitHead: "abc123\n",
         gitStatus: "",
       });
-      const exitCode = await runStatusCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runStatusCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([statusCommandSpawn()]);
@@ -876,7 +964,12 @@ describe("run-node script", () => {
         gitHead: "abc123\n",
         gitStatus: "",
       });
-      const exitCode = await runQaCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runQaCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([
@@ -909,7 +1002,12 @@ describe("run-node script", () => {
         gitHead: "abc123\n",
         gitStatus: "",
       });
-      const exitCode = await runQaCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runQaCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([
@@ -1462,6 +1560,7 @@ describe("run-node script", () => {
         },
         process: fakeProcess,
         spawn,
+        runRuntimePostBuild: skipRuntimePostBuild,
         execPath: process.execPath,
       });
 
@@ -1494,7 +1593,12 @@ describe("run-node script", () => {
       });
 
       const { spawnCalls, spawn, spawnSync } = createSpawnRecorder();
-      const exitCode = await runStatusCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runStatusCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([
@@ -1561,7 +1665,12 @@ describe("run-node script", () => {
         gitHead: "def456\n",
         gitStatus: "",
       });
-      const exitCode = await runStatusCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runStatusCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([
@@ -1622,7 +1731,12 @@ describe("run-node script", () => {
         gitHead: "abc123\n",
         gitStatus: ` M ${EXTENSION_README}\n`,
       });
-      const exitCode = await runStatusCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runStatusCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([statusCommandSpawn()]);
@@ -2081,6 +2195,62 @@ describe("run-node script", () => {
     });
   });
 
+  it("does not require private OpenClaw SDK dist files that package exports omit", async () => {
+    await withTempDir({ prefix: "openclaw-run-node-" }, async (tmp) => {
+      await setupTrackedProject(tmp, {
+        files: {
+          [ROOT_SRC]: "export const value = 1;\n",
+          [ROOT_PACKAGE]: JSON.stringify(
+            {
+              name: "openclaw-test",
+              exports: {
+                "./plugin-sdk": "./dist/plugin-sdk/index.js",
+                "./plugin-sdk/string-coerce-runtime": "./dist/plugin-sdk/string-coerce-runtime.js",
+              },
+            },
+            null,
+            2,
+          ),
+          [DIST_PLUGIN_SDK_INDEX]: "export * from './core.js';\n",
+          "dist/plugin-sdk/string-coerce-runtime.js": "export const publicRuntime = true;\n",
+          "dist/plugin-sdk/ssrf-runtime-internal.js": "export const internal = true;\n",
+          [DIST_OPENCLAW_ALIAS_PACKAGE]:
+            '{"name":"openclaw","type":"module","exports":{"./plugin-sdk":"./plugin-sdk/index.js","./plugin-sdk/string-coerce-runtime":"./plugin-sdk/string-coerce-runtime.js"}}\n',
+          [DIST_OPENCLAW_ALIAS_PLUGIN_SDK_INDEX]:
+            "export * from '../../../../plugin-sdk/index.js';\n",
+          [DIST_OPENCLAW_ALIAS_PLUGIN_SDK_STRING_COERCE]:
+            "export * from '../../../../plugin-sdk/string-coerce-runtime.js';\n",
+          [RUNTIME_POSTBUILD_STAMP]: '{"head":"abc123"}\n',
+        },
+        buildPaths: [
+          ROOT_SRC,
+          ROOT_PACKAGE,
+          DIST_ENTRY,
+          DIST_PLUGIN_SDK_INDEX,
+          "dist/plugin-sdk/string-coerce-runtime.js",
+          "dist/plugin-sdk/ssrf-runtime-internal.js",
+          DIST_OPENCLAW_ALIAS_PACKAGE,
+          DIST_OPENCLAW_ALIAS_PLUGIN_SDK_INDEX,
+          DIST_OPENCLAW_ALIAS_PLUGIN_SDK_STRING_COERCE,
+          BUILD_STAMP,
+          RUNTIME_POSTBUILD_STAMP,
+        ],
+      });
+
+      const requirement = resolveRuntimePostBuildRequirement(
+        createBuildRequirementDeps(tmp, {
+          gitHead: "abc123\n",
+          gitStatus: "",
+        }),
+      );
+
+      expect(requirement).toEqual({
+        shouldSync: false,
+        reason: "clean",
+      });
+    });
+  });
+
   it("reports missing static runtime postbuild asset outputs when runtime stamps match HEAD", async () => {
     await withTempDir({ prefix: "openclaw-run-node-" }, async (tmp) => {
       await setupTrackedProject(tmp, {
@@ -2455,7 +2625,12 @@ describe("run-node script", () => {
       });
 
       const { spawnCalls, spawn, spawnSync } = createSpawnRecorder();
-      const exitCode = await runStatusCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runStatusCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([statusCommandSpawn()]);
@@ -2478,7 +2653,12 @@ describe("run-node script", () => {
         gitHead: "abc123\n",
         gitStatus: "",
       });
-      const exitCode = await runStatusCommand({ tmp, spawn, spawnSync });
+      const exitCode = await runStatusCommand({
+        tmp,
+        spawn,
+        spawnSync,
+        runRuntimePostBuild: skipRuntimePostBuild,
+      });
 
       expect(exitCode).toBe(0);
       expect(spawnCalls).toEqual([
