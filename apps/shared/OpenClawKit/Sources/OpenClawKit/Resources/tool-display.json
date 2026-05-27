@@ -448,12 +448,12 @@
         "start": {
           "label": "start",
           "detailKeys": [
-            "providerId",
             "sessionId",
             "title",
-            "meetingUrl",
-            "guildId",
-            "channelId"
+            "providerId",
+            "accountId",
+            "channelId",
+            "meetingUrl"
           ]
         },
         "stop": {
@@ -468,10 +468,10 @@
         "import": {
           "label": "import",
           "detailKeys": [
-            "providerId",
             "sessionId",
             "title",
-            "meetingUrl"
+            "providerId",
+            "speakerLabel"
           ]
         },
         "summarize": {

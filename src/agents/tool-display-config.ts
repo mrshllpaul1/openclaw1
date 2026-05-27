@@ -315,7 +315,7 @@ export const TOOL_DISPLAY_CONFIG: ToolDisplayConfig = {
       actions: {
         start: {
           label: "start",
-          detailKeys: ["providerId", "sessionId", "title", "meetingUrl", "guildId", "channelId"],
+          detailKeys: ["sessionId", "title", "providerId", "accountId", "channelId", "meetingUrl"],
         },
         stop: {
           label: "stop",
@@ -326,7 +326,7 @@ export const TOOL_DISPLAY_CONFIG: ToolDisplayConfig = {
         },
         import: {
           label: "import",
-          detailKeys: ["providerId", "sessionId", "title", "meetingUrl"],
+          detailKeys: ["sessionId", "title", "providerId", "speakerLabel"],
         },
         summarize: {
           label: "summarize",
